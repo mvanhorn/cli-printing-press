@@ -106,7 +106,11 @@ extension_for() {
 SLUG="$(safe_slug "$URL")"
 [[ -n "$SLUG" ]] || SLUG="docs"
 BASE="$CACHE_ROOT/${SLUG}-${URL_HASH:0:16}"
-META_FILE="$BASE.meta"
+RAW_META_FILE="$BASE.meta"
+# Each output representation keeps its own metadata so a cache hit returns the
+# representation this invocation asked for, not the previous caller's.
+META_FILE="$RAW_META_FILE"
+[[ "$WANT_MD" == "false" ]] || META_FILE="$BASE.md.meta"
 
 cache_fresh() {
   local file="$1"
@@ -174,13 +178,17 @@ RAW_FILE="$BASE.$ext"
 mv "$BODY_TMP" "$RAW_FILE"
 BODY_TMP=""
 
+raw_meta="$(
+  printf 'path=%s\n' "$RAW_FILE"
+  printf 'status=%s\n' "$status"
+  printf 'content_type=%s\n' "$content_type"
+  printf 'effective_url=%s\n' "$effective_url"
+)"
+# The raw capture was just overwritten, so its metadata must follow it.
+printf '%s\n' "$raw_meta" > "$RAW_META_FILE"
+
 if [[ "$status" != "200" ]]; then
-  {
-    printf 'path=%s\n' "$RAW_FILE"
-    printf 'status=%s\n' "$status"
-    printf 'content_type=%s\n' "$content_type"
-    printf 'effective_url=%s\n' "$effective_url"
-  } > "$META_FILE"
+  printf '%s\n' "$raw_meta" > "$META_FILE"
   echo "fetch-docs: HTTP $status for $URL (body: $RAW_FILE, final: $effective_url)" >&2
   exit 22
 fi
@@ -209,11 +217,16 @@ if [[ "$WANT_MD" == "true" && "$ext" != "md" && "$ext" != "mdx" ]]; then
   fi
 fi
 
-{
-  printf 'path=%s\n' "$OUT_FILE"
-  printf 'status=%s\n' "$status"
-  printf 'content_type=%s\n' "$content_type"
-  printf 'effective_url=%s\n' "$effective_url"
-} > "$META_FILE"
+if [[ "$WANT_MD" == "true" && "$OUT_FILE" == "$RAW_FILE" && "$ext" != "md" && "$ext" != "mdx" ]]; then
+  # Do not cache a raw fallback as the --md result; the next --md call retries conversion.
+  rm -f "$META_FILE"
+else
+  {
+    printf 'path=%s\n' "$OUT_FILE"
+    printf 'status=%s\n' "$status"
+    printf 'content_type=%s\n' "$content_type"
+    printf 'effective_url=%s\n' "$effective_url"
+  } > "$META_FILE"
+fi
 
 print_result "$OUT_FILE" "$status" "$content_type" "$effective_url"
