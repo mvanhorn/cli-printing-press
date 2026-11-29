@@ -1,0 +1,117 @@
+schema: pp-cartridge/v2
+name: amazon-orders
+version: "2.0.0"
+description: Amazon buyer order history, order details, shipment tracking, and transactions via your logged-in browser session
+category: commerce
+homepage: https://www.amazon.com
+domains:
+  - amazon.com
+  - www.amazon.com
+transport: browser
+trust:
+  allowed_hosts:
+    - www.amazon.com
+    - amazon.com
+  read_only: true
+auth:
+  strategy: browser_cookie
+  domains:
+    - .amazon.com
+commands:
+  list:
+    description: List recent Amazon orders from your logged-in browser session
+    driver: http
+    transport: browser
+    method: GET
+    url: https://www.amazon.com/your-orders/orders
+    parser: html
+    params:
+      timeFilter:
+        type: string
+        default: months-3
+        description: Time window (months-3, last30days, year-2026, year-2025, archived)
+      startIndex:
+        type: string
+        default: "0"
+        description: Pagination offset (0, 10, 20, ...)
+    query:
+      timeFilter: "{timeFilter}"
+      startIndex: "{startIndex}"
+    extract_rules:
+      item_selector: div.order-card, div.js-order-card
+      fields:
+        order_id:
+          regex: '((?:\d{3}-\d{7}-\d{7}|D\d{2}-\d{7}-\d{7}))'
+        placed:
+          regex: 'ORDER PLACED\s+([A-Za-z]+\s+\d{1,2},\s+\d{4})'
+        total:
+          regex: '(\$[\d,]+\.\d{2})'
+        status:
+          regex: '((?:Delivered|Arriving|Out for delivery|Shipped|Cancelled)[^|\n]{0,40})'
+        title:
+          selector: a[href*="/dp/"], a[href*="/gp/product/"]
+        url:
+          selector: a[href*="/your-orders/order-details"]
+          attr: href
+          prefix: https://www.amazon.com
+    compact_fields:
+      - order_id
+      - placed
+      - total
+      - status
+      - title
+      - url
+    sync_default: true
+    lake_projection:
+      entity: order
+      key: order_id
+      title: title
+      summary: status
+      url: url
+      timestamp: placed
+  detail:
+    description: Fetch full HTML details for a specific Amazon order ID
+    driver: http
+    transport: browser
+    method: GET
+    url: https://www.amazon.com/your-orders/order-details
+    parser: html
+    params:
+      orderID:
+        type: string
+        required: true
+        description: Amazon order ID (XXX-XXXXXXX-XXXXXXX)
+    query:
+      orderID: "{orderID}"
+    extract_rules:
+      fields:
+        order_id:
+          regex: '((?:\d{3}-\d{7}-\d{7}|D\d{2}-\d{7}-\d{7}))'
+        total:
+          regex: 'Grand Total:?\s*(\$[\d,]+\.\d{2})'
+        title:
+          selector: a[href*="/dp/"], a[href*="/gp/product/"]
+        status:
+          regex: '((?:Delivered|Arriving|Out for delivery|Shipped|Cancelled)[^|\n]{0,60})'
+  track:
+    description: Check package tracking status for an Amazon order
+    driver: http
+    transport: browser
+    method: GET
+    url: https://www.amazon.com/gp/your-account/ship-track
+    parser: html
+    params:
+      orderId:
+        type: string
+        required: true
+        description: Amazon order ID (XXX-XXXXXXX-XXXXXXX)
+    query:
+      orderId: "{orderId}"
+    extract_rules:
+      fields:
+        status:
+          selector: h1, .pt-promise-main-slot
+        carrier:
+          regex: '((?:UPS|USPS|FedEx|AMZL|Amazon)[^|\n]{0,40})'
+        tracking_id:
+          regex: 'Tracking ID:?\s*([A-Z0-9-]+)'

@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -71,6 +72,10 @@ func (e *ExecError) Error() string {
 	return strings.Join(parts, " | ")
 }
 
+// AutoHealFunc attempts a single bounded read-only repair when Execute detects
+// upstream endpoint or schema drift (ClassDrift) and returns the healed cartridge.
+type AutoHealFunc func(ctx context.Context, c *Cartridge, cmdName string, driftErr *ExecError) (*Cartridge, error)
+
 // RunOptions configures a single cartridge command invocation.
 type RunOptions struct {
 	Params         map[string]string
@@ -82,6 +87,9 @@ type RunOptions struct {
 	StrictLock     bool
 	SkipLockVerify bool
 	ViaBrowse      bool
+	ViaTransport   TransportMode
+	NoAutoHeal     bool
+	AutoHeal       AutoHealFunc
 	Timeout        time.Duration
 	HTTPClient     *http.Client
 	Journal        *Journal
@@ -97,12 +105,73 @@ type RunResult struct {
 	LatencyMS  int64  `json:"latency_ms"`
 	RowCount   int    `json:"row_count"`
 	AuthSource string `json:"auth_source,omitempty"`
+	AutoHealed bool   `json:"auto_healed,omitempty"`
+	HealNote   string `json:"heal_note,omitempty"`
 	Data       any    `json:"data"`
 }
 
+// EffectiveTransport selects the transport for an HTTP/GraphQL cartridge command
+// or step. Explicit CLI --via overrides take precedence, then step/command/cartridge
+// transport declarations, then browser-first auto selection for browser_cookie auth.
+func EffectiveTransport(c *Cartridge, cmd CommandSpec, step *StepSpec, opts RunOptions) TransportMode {
+	if t := TransportMode(strings.ToLower(strings.TrimSpace(string(opts.ViaTransport)))); t != "" {
+		return t
+	}
+	if opts.ViaBrowse {
+		return TransportBrowse
+	}
+	if step != nil && step.Transport != "" {
+		return TransportMode(strings.ToLower(strings.TrimSpace(string(step.Transport))))
+	}
+	if cmd.Transport != "" {
+		return TransportMode(strings.ToLower(strings.TrimSpace(string(cmd.Transport))))
+	}
+	if c != nil && c.Transport != "" {
+		return TransportMode(strings.ToLower(strings.TrimSpace(string(c.Transport))))
+	}
+	if c != nil && strings.EqualFold(strings.TrimSpace(c.Auth.Strategy), AuthStrategyBrowserCookie) {
+		if opts.HTTPClient != nil {
+			return TransportHTTP
+		}
+		if _, err := findArdiaBinary(); err == nil {
+			return TransportBrowser
+		}
+		if _, err := findOpenCodeBrowseBinary(); err == nil {
+			return TransportBrowser
+		}
+	}
+	return TransportHTTP
+}
+
 // Execute runs a named command on a validated Cartridge, enforcing host
-// allowlists, mutation guards, dry-run semantics, field compaction, and journaling.
+// allowlists, mutation guards, dry-run semantics, field compaction, journaling,
+// and single-shot automatic self-healing on read-only drift.
 func Execute(ctx context.Context, c *Cartridge, cmdName string, opts RunOptions) (*RunResult, error) {
+	res, err := executeOnce(ctx, c, cmdName, opts)
+	if err == nil || opts.DryRun || opts.NoAutoHeal || opts.AutoHeal == nil || c == nil || c.IsMutating(cmdName) {
+		return res, err
+	}
+	driftErr, isExecErr := errors.AsType[*ExecError](err)
+	if !isExecErr || driftErr.Class != ClassDrift {
+		return nil, err
+	}
+	healed, healErr := opts.AutoHeal(ctx, c, cmdName, driftErr)
+	if healErr != nil || healed == nil {
+		return nil, err
+	}
+	retryOpts := opts
+	retryOpts.NoAutoHeal = true
+	retryOpts.AutoHeal = nil
+	healedRes, retryErr := executeOnce(ctx, healed, cmdName, retryOpts)
+	if retryErr != nil {
+		return nil, retryErr
+	}
+	healedRes.AutoHealed = true
+	healedRes.HealNote = fmt.Sprintf("auto-healed after drift (%s)", truncate(driftErr.Message, 120))
+	return healedRes, nil
+}
+
+func executeOnce(ctx context.Context, c *Cartridge, cmdName string, opts RunOptions) (*RunResult, error) {
 	if c == nil {
 		return nil, &ExecError{Code: ExitUsage, Class: ClassUsage, Message: "cartridge is nil"}
 	}
@@ -137,6 +206,9 @@ func Execute(ctx context.Context, c *Cartridge, cmdName string, opts RunOptions)
 	timeout := opts.Timeout
 	if timeout <= 0 {
 		timeout = 20 * time.Second
+		if len(cmd.Steps) > 1 || EffectiveTransport(c, cmd, nil, opts) != TransportHTTP {
+			timeout = 45 * time.Second
+		}
 	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -151,20 +223,18 @@ func Execute(ctx context.Context, c *Cartridge, cmdName string, opts RunOptions)
 		execErr    error
 	)
 
-	switch driver {
-	case DriverHTTP, DriverGraphQL:
-		if opts.ViaBrowse {
-			data, httpStatus, authSource, execErr = executeViaOpenCodeBrowse(runCtx, c, cmdName, cmd, resolvedParams, opts)
-		} else {
-			data, httpStatus, authSource, execErr = executeHTTP(runCtx, c, cmd, resolvedParams, opts)
-		}
-	case DriverLocalSQLite:
+	switch {
+	case len(cmd.Steps) > 0:
+		data, httpStatus, authSource, execErr = executeSteps(runCtx, c, cmdName, cmd, resolvedParams, opts)
+	case driver == DriverHTTP || driver == DriverGraphQL:
+		data, httpStatus, authSource, execErr = executeSingleHTTPCommand(runCtx, c, cmdName, cmd, resolvedParams, opts)
+	case driver == DriverLocalSQLite:
 		data, execErr = executeLocalSQLite(runCtx, cmd, resolvedParams, opts)
 		authSource = "local-sqlite"
-	case DriverLocalFiles:
+	case driver == DriverLocalFiles:
 		data, execErr = executeLocalFiles(cmd, resolvedParams, opts)
 		authSource = "local-files"
-	case DriverOSAutomation:
+	case driver == DriverOSAutomation:
 		data, execErr = executeOSAutomation(runCtx, cmd, resolvedParams, opts)
 		authSource = "os-automation"
 	default:
@@ -197,7 +267,7 @@ func Execute(ctx context.Context, c *Cartridge, cmdName string, opts RunOptions)
 	}
 
 	if !opts.DryRun {
-		if cmd.Extract != "" && (driver == DriverHTTP || driver == DriverGraphQL) {
+		if cmd.Extract != "" && (len(cmd.Steps) > 0 || driver == DriverHTTP || driver == DriverGraphQL) {
 			extracted := ExtractPath(data, cmd.Extract)
 			if extracted == nil && data != nil {
 				driftErr := &ExecError{
@@ -290,72 +360,268 @@ func renderTemplate(tmpl string, params map[string]string, urlEscape bool) strin
 	return out
 }
 
-func executeHTTP(ctx context.Context, c *Cartridge, cmd CommandSpec, params map[string]string, opts RunOptions) (any, int, string, error) {
-	rawURL := renderTemplate(cmd.URL, params, true)
-	parsedURL, err := url.Parse(rawURL)
-	if err != nil || parsedURL.Hostname() == "" {
-		return nil, 0, "", &ExecError{Code: ExitUsage, Class: ClassUsage, Message: fmt.Sprintf("invalid rendered url %q", rawURL)}
+func executeSingleHTTPCommand(ctx context.Context, c *Cartridge, cmdName string, cmd CommandSpec, params map[string]string, opts RunOptions) (any, int, string, error) {
+	driver := EffectiveDriver(cmd)
+	spec, err := buildHTTPRequestSpec(c, driver, cmd.URL, cmd.Method, cmd.Query, cmd.Headers, cmd.Body, cmd.GraphQLQuery, cmd.PersistedQuery, cmd.Parser, params)
+	if err != nil {
+		return nil, 0, "", err
 	}
-	if !c.HostAllowed(parsedURL.Hostname()) {
-		return nil, 0, "", &ExecError{
-			Code:    ExitUsage,
-			Class:   ClassBlocked,
-			Message: fmt.Sprintf("outbound host %q blocked by trust.allowed_hosts (%v)", parsedURL.Hostname(), c.Trust.AllowedHosts),
+	transport := EffectiveTransport(c, cmd, nil, opts)
+	if opts.DryRun {
+		return buildDryRunPreview(c, spec, transport, cmd.Parser), 0, dryRunAuthSource(transport), nil
+	}
+	rawBody, status, authSource, err := dispatchHTTPRequest(ctx, c, cmdName, spec, transport, opts, nil)
+	if err != nil {
+		return nil, status, authSource, err
+	}
+	parsed, err := ParseResponse(rawBody, cmd.Parser, cmd.ExtractRules)
+	if err != nil {
+		return nil, status, authSource, &ExecError{
+			Code:       ExitAPI,
+			HTTPStatus: status,
+			Class:      ClassDrift,
+			Message:    fmt.Sprintf("parsing response from %s.%s: %v", c.Name, cmdName, err),
 		}
 	}
+	if driver == DriverGraphQL {
+		if driftErr := detectGraphQLDrift(c, cmdName, status, parsed); driftErr != nil {
+			return nil, status, authSource, driftErr
+		}
+	}
+	return parsed, status, authSource, nil
+}
 
-	q := parsedURL.Query()
-	for k, v := range cmd.Query {
-		rendered := renderTemplate(v, params, false)
-		if rendered != "" {
-			q.Set(k, rendered)
-		}
-	}
-	parsedURL.RawQuery = q.Encode()
-
-	method := strings.ToUpper(strings.TrimSpace(cmd.Method))
-	if method == "" {
-		if EffectiveDriver(cmd) == DriverGraphQL {
-			method = http.MethodPost
-		} else {
-			method = http.MethodGet
-		}
-	}
-
-	var bodyBytes []byte
-	contentType := ""
-	if EffectiveDriver(cmd) == DriverGraphQL {
-		payload := map[string]any{
-			"variables": params,
-		}
-		if cmd.GraphQLQuery != "" {
-			payload["query"] = cmd.GraphQLQuery
-		}
-		if cmd.PersistedQuery != "" {
-			payload["operationName"] = cmd.PersistedQuery
-		}
-		bodyBytes, err = json.Marshal(payload)
-		if err != nil {
-			return nil, 0, "", err
-		}
-		contentType = "application/json"
-	} else if strings.TrimSpace(cmd.Body) != "" {
-		bodyBytes = []byte(renderTemplate(cmd.Body, params, false))
-		contentType = "application/json"
-	}
+func executeSteps(ctx context.Context, c *Cartridge, cmdName string, cmd CommandSpec, initialParams map[string]string, opts RunOptions) (any, int, string, error) {
+	params := make(map[string]string, len(initialParams)+8)
+	maps.Copy(params, initialParams)
 
 	if opts.DryRun {
-		preview := map[string]any{
-			"method":        method,
-			"url":           parsedURL.String(),
-			"allowed_hosts": c.Trust.AllowedHosts,
-			"auth_strategy": c.Auth.Strategy,
+		previews := make([]any, 0, len(cmd.Steps))
+		for i, step := range cmd.Steps {
+			stepDriver := EffectiveStepDriver(step)
+			spec, err := buildHTTPRequestSpec(c, stepDriver, step.URL, step.Method, step.Query, step.Headers, step.Body, step.GraphQLQuery, step.PersistedQuery, step.Parser, params)
+			if err != nil {
+				return nil, 0, "", err
+			}
+			transport := EffectiveTransport(c, cmd, &step, opts)
+			entry := buildDryRunPreview(c, spec, transport, step.Parser)
+			entry["step"] = stepLabel(step, i)
+			if len(step.Save) > 0 {
+				entry["save"] = step.Save
+			}
+			if len(step.SaveRegex) > 0 {
+				entry["save_regex"] = step.SaveRegex
+			}
+			previews = append(previews, entry)
 		}
-		if len(bodyBytes) > 0 {
-			preview["body"] = string(bodyBytes)
-		}
-		return preview, 0, "dry-run", nil
+		return map[string]any{"steps": previews}, 0, "dry-run", nil
 	}
+
+	var (
+		lastData       any
+		lastStatus     int
+		lastAuthSource string
+		sharedArdia    ardiaStepSession
+	)
+	defer sharedArdia.close()
+
+	for i, step := range cmd.Steps {
+		label := stepLabel(step, i)
+		stepDriver := EffectiveStepDriver(step)
+		spec, err := buildHTTPRequestSpec(c, stepDriver, step.URL, step.Method, step.Query, step.Headers, step.Body, step.GraphQLQuery, step.PersistedQuery, step.Parser, params)
+		if err != nil {
+			if step.Optional {
+				continue
+			}
+			return nil, 0, lastAuthSource, wrapStepError(label, err)
+		}
+		transport := EffectiveTransport(c, cmd, &step, opts)
+		rawBody, status, authSource, err := dispatchHTTPRequest(ctx, c, cmdName, spec, transport, opts, &sharedArdia)
+		if err != nil {
+			if step.Optional {
+				continue
+			}
+			return nil, status, authSource, wrapStepError(label, err)
+		}
+		lastStatus = status
+		lastAuthSource = authSource
+
+		parsed, err := ParseResponse(rawBody, step.Parser, step.ExtractRules)
+		if err != nil {
+			if step.Optional {
+				continue
+			}
+			return nil, status, authSource, &ExecError{
+				Code:       ExitAPI,
+				HTTPStatus: status,
+				Class:      ClassDrift,
+				Message:    fmt.Sprintf("step %s parse failed: %v", label, err),
+			}
+		}
+		if stepDriver == DriverGraphQL {
+			if driftErr := detectGraphQLDrift(c, cmdName, status, parsed); driftErr != nil {
+				if step.Optional {
+					continue
+				}
+				return nil, status, authSource, wrapStepError(label, driftErr)
+			}
+		}
+
+		// Bind saved variables from parsed JSON/HTML/RSC output for downstream steps.
+		for varName, expr := range step.Save {
+			if val := StringifyField(parsed, expr); val != "" {
+				params[varName] = val
+			}
+		}
+		// Bind saved variables extracted via regex from the raw step response text.
+		if len(step.SaveRegex) > 0 {
+			rawStr := string(rawBody)
+			for varName, pattern := range step.SaveRegex {
+				if re, rerr := regexp.Compile(pattern); rerr == nil {
+					if m := re.FindStringSubmatch(rawStr); len(m) > 1 {
+						params[varName] = strings.TrimSpace(m[1])
+					} else if len(m) == 1 {
+						params[varName] = strings.TrimSpace(m[0])
+					}
+				}
+			}
+		}
+
+		stepOut := parsed
+		if step.Extract != "" {
+			extracted := ExtractPath(parsed, step.Extract)
+			if extracted == nil && parsed != nil {
+				if step.Optional {
+					continue
+				}
+				return nil, status, authSource, &ExecError{
+					Code:       ExitAPI,
+					HTTPStatus: status,
+					Class:      ClassDrift,
+					Message:    fmt.Sprintf("step %s extract path %q matched nothing in response from %s.%s", label, step.Extract, c.Name, cmdName),
+					Hint:       fmt.Sprintf("upstream response shape may have changed; run `pp heal %s %s`", c.Name, cmdName),
+				}
+			}
+			stepOut = extracted
+		}
+		lastData = stepOut
+	}
+
+	return lastData, lastStatus, lastAuthSource, nil
+}
+
+func stepLabel(step StepSpec, idx int) string {
+	if strings.TrimSpace(step.Name) != "" {
+		return step.Name
+	}
+	return fmt.Sprintf("step[%d]", idx)
+}
+
+func wrapStepError(label string, err error) error {
+	if ee, ok := errors.AsType[*ExecError](err); ok {
+		clone := *ee
+		clone.Message = fmt.Sprintf("step %s: %s", label, ee.Message)
+		return &clone
+	}
+	return fmt.Errorf("step %s: %w", label, err)
+}
+
+func buildDryRunPreview(c *Cartridge, spec *httpRequestSpec, transport TransportMode, parser ParserType) map[string]any {
+	preview := map[string]any{
+		"transport":     string(transport),
+		"method":        spec.Method,
+		"url":           spec.TargetURL.String(),
+		"allowed_hosts": c.Trust.AllowedHosts,
+		"auth_strategy": c.Auth.Strategy,
+	}
+	switch transport {
+	case TransportBrowse:
+		preview["transport"] = "opencode-browse-fetch"
+		preview["origin"] = spec.Origin
+	case TransportArdia, TransportBrowser:
+		preview["origin"] = spec.Origin
+	}
+	if parser != ParserAuto {
+		preview["parser"] = string(parser)
+	}
+	if spec.Body != "" {
+		preview["body"] = spec.Body
+	}
+	return preview
+}
+
+func dryRunAuthSource(transport TransportMode) string {
+	switch transport {
+	case TransportBrowse:
+		return "opencode-browse"
+	case TransportArdia:
+		return "ardia-browse"
+	default:
+		return "dry-run"
+	}
+}
+
+func dispatchHTTPRequest(ctx context.Context, c *Cartridge, cmdName string, spec *httpRequestSpec, transport TransportMode, opts RunOptions, shared *ardiaStepSession) ([]byte, int, string, error) {
+	switch transport {
+	case TransportBrowser, TransportArdia, TransportBrowse:
+		return executeViaBrowser(ctx, c, cmdName, spec, transport, opts, shared)
+	default:
+		return executeDirectHTTP(ctx, c, spec, opts)
+	}
+}
+
+// detectGraphQLDrift inspects GraphQL `errors` arrays for persisted-query hash
+// rotation (`PersistedQueryNotFound`, `PERSISTED_QUERY_NOT_FOUND`) so auto-heal
+// can re-capture and patch the query automatically.
+func detectGraphQLDrift(c *Cartridge, cmdName string, status int, parsed any) *ExecError {
+	obj, ok := parsed.(map[string]any)
+	if !ok {
+		return nil
+	}
+	errsSlice, ok := obj["errors"].([]any)
+	if !ok || len(errsSlice) == 0 {
+		return nil
+	}
+	for _, item := range errsSlice {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		msg, _ := m["message"].(string)
+		lower := strings.ToLower(msg)
+		if strings.Contains(lower, "persistedquerynotfound") ||
+			strings.Contains(lower, "persisted_query_not_found") ||
+			strings.Contains(lower, "unknown persisted query") {
+			return &ExecError{
+				Code:       ExitAPI,
+				HTTPStatus: status,
+				Class:      ClassDrift,
+				Message:    fmt.Sprintf("GraphQL persisted query drifted on %s.%s: %s", c.Name, cmdName, truncate(msg, 180)),
+				Hint:       fmt.Sprintf("run `pp heal %s %s` to refresh the persisted query hash", c.Name, cmdName),
+			}
+		}
+		if ext, ok := m["extensions"].(map[string]any); ok {
+			if code, ok := ext["code"].(string); ok {
+				lc := strings.ToLower(code)
+				if strings.Contains(lc, "persisted_query") || strings.Contains(lc, "persistedquery") {
+					return &ExecError{
+						Code:       ExitAPI,
+						HTTPStatus: status,
+						Class:      ClassDrift,
+						Message:    fmt.Sprintf("GraphQL persisted query drifted on %s.%s (%s)", c.Name, cmdName, code),
+						Hint:       fmt.Sprintf("run `pp heal %s %s` to refresh the persisted query hash", c.Name, cmdName),
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func executeDirectHTTP(ctx context.Context, c *Cartridge, spec *httpRequestSpec, opts RunOptions) ([]byte, int, string, error) {
+	parsedURL := spec.TargetURL
+	method := spec.Method
+	bodyBytes := []byte(spec.Body)
 
 	var bodyReader io.Reader
 	if len(bodyBytes) > 0 {
@@ -366,12 +632,8 @@ func executeHTTP(ctx context.Context, c *Cartridge, cmd CommandSpec, params map[
 		return nil, 0, "", err
 	}
 	req.Header.Set("User-Agent", "pp/2.0 (Printing Press Local Runtime)")
-	req.Header.Set("Accept", "application/json, text/plain;q=0.9, */*;q=0.1")
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
-	}
-	for k, v := range cmd.Headers {
-		req.Header.Set(k, renderTemplate(v, params, false))
+	for k, v := range spec.Headers {
+		req.Header.Set(k, v)
 	}
 
 	authRes, authErr := sessionbridge.Resolve(sessionbridge.AuthSpec{
@@ -459,12 +721,8 @@ func executeHTTP(ctx context.Context, c *Cartridge, cmd CommandSpec, params map[
 			retryReq, rErr := http.NewRequestWithContext(ctx, method, parsedURL.String(), retryBody)
 			if rErr == nil {
 				retryReq.Header.Set("User-Agent", "pp/2.0 (Printing Press Local Runtime)")
-				retryReq.Header.Set("Accept", "application/json, text/plain;q=0.9, */*;q=0.1")
-				if contentType != "" {
-					retryReq.Header.Set("Content-Type", contentType)
-				}
-				for k, v := range cmd.Headers {
-					retryReq.Header.Set(k, renderTemplate(v, params, false))
+				for k, v := range spec.Headers {
+					retryReq.Header.Set(k, v)
 				}
 				freshAuth.Apply(retryReq)
 				if retryResp, doErr := client.Do(retryReq); doErr == nil {
@@ -526,11 +784,7 @@ func executeHTTP(ctx context.Context, c *Cartridge, cmd CommandSpec, params map[
 		}
 	}
 
-	var decoded any
-	if err := json.Unmarshal(rawResp, &decoded); err != nil {
-		return map[string]any{"text": string(rawResp)}, resp.StatusCode, authRes.Source, nil
-	}
-	return decoded, resp.StatusCode, authRes.Source, nil
+	return rawResp, resp.StatusCode, authRes.Source, nil
 }
 
 func executeLocalSQLite(ctx context.Context, cmd CommandSpec, params map[string]string, opts RunOptions) (any, error) {
@@ -956,8 +1210,9 @@ func firstHeadingOrName(text, fallback string) string {
 }
 
 func truncate(s string, maxLen int) string {
-	if len(s) <= maxLen {
+	runes := []rune(s)
+	if len(runes) <= maxLen {
 		return s
 	}
-	return s[:maxLen] + "..."
+	return string(runes[:maxLen]) + "..."
 }

@@ -43,6 +43,12 @@ func TestRouteMatchesBuiltinCatalogAndFallback(t *testing.T) {
 				Homepage:    "https://www.instacart.com",
 			},
 			{
+				Name:        "doordash",
+				Category:    "commerce",
+				Description: "DoorDash delivery CLI",
+				Homepage:    "https://www.doordash.com",
+			},
+			{
 				Name:        "costco",
 				Category:    "commerce",
 				Description: "Costco warehouse receipt history CLI",
@@ -73,19 +79,30 @@ func TestRouteMatchesBuiltinCatalogAndFallback(t *testing.T) {
 	require.NotNil(t, espnDec.MCPCall)
 	assert.Equal(t, "pp_run", espnDec.MCPCall["tool"])
 
-	// 2. Catalog homepage match.
+	// 1b. Built-in v2 cartridges (instacart, techmeme, digg, amazon-orders) match directly.
 	instaDec, err := client.Route(context.Background(), "https://www.instacart.com/store/costco")
 	require.NoError(t, err)
 	assert.True(t, instaDec.Matched)
 	assert.Equal(t, "instacart", instaDec.App)
-	assert.Equal(t, "prebuilt-binary", instaDec.Mode)
-	assert.Equal(t, "pp use instacart", instaDec.InstallCmd)
-	require.NotNil(t, instaDec.MCPCall)
-	assert.Equal(t, "pp_run", instaDec.MCPCall["tool"])
-	instaArgs, ok := instaDec.MCPCall["arguments"].(map[string]any)
+	assert.Equal(t, "cartridge", instaDec.Mode)
+	assert.True(t, instaDec.Installed)
+	assert.Contains(t, instaDec.Commands, "search")
+	assert.Contains(t, instaDec.Commands, "carts")
+	assert.Contains(t, instaDec.Commands, "add")
+
+	// 2. Catalog-only homepage match routes to prebuilt-binary.
+	ddDec, err := client.Route(context.Background(), "https://www.doordash.com/home")
+	require.NoError(t, err)
+	assert.True(t, ddDec.Matched)
+	assert.Equal(t, "doordash", ddDec.App)
+	assert.Equal(t, "prebuilt-binary", ddDec.Mode)
+	assert.Equal(t, "pp use doordash", ddDec.InstallCmd)
+	require.NotNil(t, ddDec.MCPCall)
+	assert.Equal(t, "pp_run", ddDec.MCPCall["tool"])
+	ddArgs, ok := ddDec.MCPCall["arguments"].(map[string]any)
 	require.True(t, ok)
-	assert.Equal(t, "instacart", instaArgs["app"])
-	assert.Equal(t, "--help", instaArgs["command"])
+	assert.Equal(t, "doordash", ddArgs["app"])
+	assert.Equal(t, "--help", ddArgs["command"])
 
 	// 3. Unknown site falls back with compile command and WebMCP hint.
 	unkDec, err := client.Route(context.Background(), "https://unknown-portal.example/dashboard")
