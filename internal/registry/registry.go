@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mvanhorn/cli-printing-press/v4/internal/bench"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/cartridge"
 )
 
@@ -250,10 +251,12 @@ type RouteDecision struct {
 
 // SavingsEstimate gives agents concrete latency/token numbers for choosing PP over pixels.
 type SavingsEstimate struct {
-	BrowserMS     int `json:"browser_ms"`
-	PPMS          int `json:"pp_ms"`
-	BrowserTokens int `json:"browser_tokens"`
-	PPTokens      int `json:"pp_tokens"`
+	BrowserMS     int    `json:"browser_ms"`
+	PPMS          int    `json:"pp_ms"`
+	BrowserTokens int    `json:"browser_tokens"`
+	PPTokens      int    `json:"pp_tokens"`
+	Measured      bool   `json:"measured,omitempty"`
+	MeasuredAt    string `json:"measured_at,omitempty"`
 }
 
 // LoadCachedOnly reads the local registry cache file without making any network
@@ -417,24 +420,35 @@ func buildCartridgeDecision(input, host string, cart *cartridge.Cartridge, insta
 		cmdNames = append(cmdNames, name)
 	}
 	sort.Strings(cmdNames)
+	savings := &SavingsEstimate{
+		BrowserMS:     4000,
+		PPMS:          150,
+		BrowserTokens: 12000,
+		PPTokens:      140,
+	}
+	if measured, ok := bench.Lookup(cart.Name); ok {
+		savings = &SavingsEstimate{
+			BrowserMS:     int(measured.BrowserMS),
+			PPMS:          int(measured.CartridgeMS),
+			BrowserTokens: measured.BrowserToks,
+			PPTokens:      measured.CartridgeToks,
+			Measured:      true,
+			MeasuredAt:    measured.MeasuredAt,
+		}
+	}
 	return &RouteDecision{
-		Matched:         true,
-		Input:           input,
-		Host:            host,
-		App:             cart.Name,
-		Mode:            "cartridge",
-		Installed:       installed,
-		Description:     cart.Description,
-		Commands:        cmdNames,
-		MCPCall:         map[string]any{"tool": "pp_run", "arguments": map[string]any{"app": cart.Name, "command": firstCmd, "compact": true}},
-		RecommendedCmd:  fmt.Sprintf("pp run %s %s --compact", cart.Name, firstCmd),
-		BrowserFallback: fallback,
-		EstimatedSavings: &SavingsEstimate{
-			BrowserMS:     4000,
-			PPMS:          150,
-			BrowserTokens: 12000,
-			PPTokens:      140,
-		},
+		Matched:          true,
+		Input:            input,
+		Host:             host,
+		App:              cart.Name,
+		Mode:             "cartridge",
+		Installed:        installed,
+		Description:      cart.Description,
+		Commands:         cmdNames,
+		MCPCall:          map[string]any{"tool": "pp_run", "arguments": map[string]any{"app": cart.Name, "command": firstCmd, "compact": true}},
+		RecommendedCmd:   fmt.Sprintf("pp run %s %s --compact", cart.Name, firstCmd),
+		BrowserFallback:  fallback,
+		EstimatedSavings: savings,
 	}
 }
 

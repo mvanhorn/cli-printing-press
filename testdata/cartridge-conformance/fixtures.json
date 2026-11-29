@@ -1,0 +1,102 @@
+{
+  "host_allowlist": [
+    { "host": "api.example.com", "allowed": [".example.com"], "want": true },
+    { "host": "example.com", "allowed": [".example.com"], "want": true },
+    { "host": "notexample.com", "allowed": [".example.com"], "want": false },
+    { "host": "api.example.com", "allowed": ["*.example.com"], "want": true },
+    { "host": "example.com", "allowed": ["*.example.com"], "want": true },
+    { "host": "notexample.com", "allowed": ["*.example.com"], "want": false },
+    { "host": "api.example.com", "allowed": ["api.example.com"], "want": true },
+    { "host": "other.example.com", "allowed": ["api.example.com"], "want": false }
+  ],
+  "rss_fixture": {
+    "raw": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><rss version=\"2.0\"><channel><title>Techmeme</title><item><title>Cartridge Runtime Ships</title><link>https://www.techmeme.com/story1</link><pubDate>Sun, 29 Nov 2026 12:00:00 GMT</pubDate><description><![CDATA[<p>Fast <b>2 KB</b> tools.</p>]]></description><guid>tm-1</guid></item></channel></rss>",
+    "expected_count": 1,
+    "expected_first": {
+      "title": "Cartridge Runtime Ships",
+      "link": "https://www.techmeme.com/story1",
+      "summary": "Fast 2 KB tools.",
+      "guid": "tm-1"
+    }
+  },
+  "html_fixture": {
+    "raw": "<html><body><div class=\"order-card\" data-order-id=\"112-1234567-8901234\"><span class=\"order-total\">$42.99</span><a class=\"item-link\" href=\"/dp/B09TEST\">USB-C Cable</a></div><div class=\"order-card\" data-order-id=\"112-9999999-1111111\"><span class=\"order-total\">$19.50</span><a class=\"item-link\" href=\"/dp/B08OTHER\">Coffee Filters</a></div></body></html>",
+    "rules": {
+      "item_selector": "div.order-card",
+      "fields": {
+        "order_id": { "attr": "data-order-id" },
+        "total": { "selector": "span.order-total" },
+        "title": { "selector": "a.item-link" },
+        "url": { "selector": "a.item-link", "attr": "href", "prefix": "https://www.amazon.com" }
+      }
+    },
+    "expected_count": 2,
+    "expected_first": {
+      "order_id": "112-1234567-8901234",
+      "total": "$42.99",
+      "title": "USB-C Cable",
+      "url": "https://www.amazon.com/dp/B09TEST"
+    }
+  },
+  "rsc_fixture": {
+    "raw": "<html><script>self.__next_f.push([1,\"1a:{\\\"stories\\\":[{\\\"id\\\":\\\"s1\\\",\\\"title\\\":\\\"Self-Healing Cartridges\\\",\\\"diggScoreLabel\\\":\\\"375\\\",\\\"href\\\":\\\"/ai/s1\\\"}]}\\n\"])</script></html>",
+    "rules": {
+      "rsc_key": "stories",
+      "fields": {
+        "id": { "path": "id" },
+        "title": { "path": "title" },
+        "diggs": { "path": "diggScoreLabel" },
+        "url": { "path": "href", "prefix": "https://digg.com" }
+      }
+    },
+    "expected_count": 1,
+    "expected_first": {
+      "id": "s1",
+      "title": "Self-Healing Cartridges",
+      "diggs": "375",
+      "url": "https://digg.com/ai/s1"
+    }
+  },
+  "multistep_cartridge": {
+    "schema": "pp-cartridge/v2",
+    "name": "chain-shop",
+    "version": "2.0.0",
+    "description": "Shared conformance multi-step cartridge",
+    "trust": {
+      "allowed_hosts": ["api.shop.test"],
+      "mutates": ["add"]
+    },
+    "commands": {
+      "search": {
+        "description": "Resolve shop id then search products",
+        "params": {
+          "store": { "type": "string", "default": "costco" },
+          "q": { "type": "string", "required": true }
+        },
+        "steps": [
+          {
+            "name": "resolve_shop",
+            "method": "GET",
+            "url": "https://api.shop.test/stores/{store}",
+            "save": { "shop_id": "$.shop.id" },
+            "save_regex": { "loc_id": "loc=([0-9]+)" }
+          },
+          {
+            "name": "fetch_items",
+            "method": "GET",
+            "url": "https://api.shop.test/shops/{shop_id}/items",
+            "query": { "loc": "{loc_id}", "q": "{q}" },
+            "extract": "$.data.items[*]"
+          }
+        ],
+        "compact_fields": ["id", "name", "price=pricing.display"]
+      },
+      "add": {
+        "description": "Add item to cart",
+        "method": "POST",
+        "url": "https://api.shop.test/cart/add",
+        "mutates": true
+      }
+    }
+  }
+}

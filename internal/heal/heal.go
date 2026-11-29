@@ -320,6 +320,18 @@ func matchFreshCommand(fresh *cartridge.Cartridge, cmdName string, oldCmd cartri
 	return cartridge.CommandSpec{}, fmt.Errorf("no matching command found in fresh capture for %q", cmdName)
 }
 
+// ExportContributionBundle writes a PII- and secret-scrubbed cartridge.yaml and
+// PR_BODY.md into dir so a user can submit a community heal PR cleanly.
+func ExportContributionBundle(dir string, c *cartridge.Cartridge, changes []string) error {
+	if c == nil {
+		return errors.New("cartridge is required")
+	}
+	if len(changes) == 0 {
+		changes = []string{"exported healed cartridge definition"}
+	}
+	return writePRBundle(dir, c, changes)
+}
+
 func writePRBundle(dir string, c *cartridge.Cartridge, scrubbedChanges []string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
