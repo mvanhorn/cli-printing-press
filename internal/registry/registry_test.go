@@ -123,11 +123,15 @@ func TestRouteMatchesBuiltinCatalogAndFallback(t *testing.T) {
 	ppHome, err := cartridge.HomeDir()
 	require.NoError(t, err)
 	require.NoError(t, os.MkdirAll(filepath.Join(ppHome, "bin"), 0o700))
-	require.NoError(t, os.WriteFile(filepath.Join(ppHome, "bin", "instacart-pp-cli"), []byte("#!/bin/sh\n"), 0o755))
+	instaBinName := "instacart-pp-cli"
+	if runtime.GOOS == "windows" {
+		instaBinName += ".exe"
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(ppHome, "bin", instaBinName), []byte("#!/bin/sh\n"), 0o755))
 	skillDir := filepath.Join(ppHome, "skills", "pp-instacart")
 	require.NoError(t, os.MkdirAll(skillDir, 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(
-		"```bash\ninstacart auth login\ninstacart add costco \"2% milk\" --yes --json # add\ninstacart cart show costco --json\n```\n",
+		"```bash\ninstacart auth login\ninstacart add costco \"2% milk\" \\\n  --yes --json # add\ninstacart cart show costco --json\n```\n",
 	), 0o600))
 
 	milkRoute, err := client.Route(context.Background(), "Can you add 2% milk to Costco?")
@@ -141,8 +145,8 @@ func TestRouteMatchesBuiltinCatalogAndFallback(t *testing.T) {
 		`instacart cart show costco --json`,
 	}, milkRoute.Examples)
 
-	// Non-cart Costco queries still route to costco.
-	receiptRoute, err := client.Route(context.Background(), "show my costco receipts")
+	// Non-cart Costco queries (including "grocery receipts") still route to costco.
+	receiptRoute, err := client.Route(context.Background(), "show my Costco grocery receipts")
 	require.NoError(t, err)
 	assert.True(t, receiptRoute.Matched)
 	assert.Equal(t, "costco", receiptRoute.App)

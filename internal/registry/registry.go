@@ -512,7 +512,7 @@ func splitIntentTokens(s string) []string {
 }
 
 var (
-	groceryCartActionVerbs = []string{"add", "cart", "groceries", "grocery", "buy", "restock", "reorder"}
+	groceryCartActionVerbs = []string{"add", "cart", "buy", "restock", "reorder"}
 	instacartRetailerSlugs = []string{
 		"costco", "safeway", "qfc", "kroger", "aldi", "sprouts",
 		"publix", "wegmans", "heb", "pcc", "meijer", "target",
@@ -645,14 +645,11 @@ func ExtractSkillExamples(app string, max int) []string {
 	inFence := false
 	seenSub := make(map[string]bool)
 	var out []string
-	for line := range strings.SplitSeq(string(raw), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "```") {
-			inFence = !inFence
-			continue
-		}
-		if !inFence || trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
+	var pending string
+	flushLine := func(rawLine string) bool {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			return false
 		}
 		matchedPrefix := ""
 		for _, p := range prefixes {
@@ -662,33 +659,68 @@ func ExtractSkillExamples(app string, max int) []string {
 			}
 		}
 		if matchedPrefix == "" {
-			continue
+			return false
 		}
 		rest := strings.TrimSpace(strings.TrimPrefix(trimmed, matchedPrefix))
-		// Strip inline shell comments and pipes/continuations so the example is clean.
+		// Strip inline shell comments and pipes so the example stays single-command.
 		if idx := strings.Index(rest, " #"); idx >= 0 {
 			rest = strings.TrimSpace(rest[:idx])
 		}
 		if idx := strings.Index(rest, " |"); idx >= 0 {
 			rest = strings.TrimSpace(rest[:idx])
 		}
-		rest = strings.TrimSpace(strings.TrimSuffix(rest, `\`))
 		if rest == "" || strings.Contains(rest, "<command>") {
-			continue
+			return false
 		}
 		fields := strings.Fields(rest)
 		if len(fields) == 0 {
-			continue
+			return false
 		}
 		sub := strings.ToLower(fields[0])
 		if skipSubcmds[sub] || strings.HasPrefix(sub, "-") || seenSub[sub] {
-			continue
+			return false
 		}
 		seenSub[sub] = true
 		out = append(out, clean+" "+rest)
-		if len(out) >= max {
+		return len(out) >= max
+	}
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") {
+			if inFence && pending != "" {
+				if flushLine(pending) {
+					break
+				}
+				pending = ""
+			}
+			inFence = !inFence
+			continue
+		}
+		if !inFence {
+			continue
+		}
+		if pending != "" {
+			if before, ok := strings.CutSuffix(trimmed, `\`); ok {
+				pending += " " + strings.TrimSpace(before)
+				continue
+			}
+			full := pending + " " + trimmed
+			pending = ""
+			if flushLine(full) {
+				break
+			}
+			continue
+		}
+		if before, ok := strings.CutSuffix(trimmed, `\`); ok {
+			pending = strings.TrimSpace(before)
+			continue
+		}
+		if flushLine(trimmed) {
 			break
 		}
+	}
+	if pending != "" && len(out) < max {
+		flushLine(pending)
 	}
 	return out
 }

@@ -1287,8 +1287,8 @@ data synced to the local Life Lake):
 ## Built-in Cartridge Quick Reference
 
 - ` + "`espn`" + `: ` + "`scoreboard`" + ` (` + "`sport`" + `, ` + "`league`" + `, ` + "`dates`" + `), ` + "`schedule`" + ` (` + "`sport`" + `, ` + "`league`" + `, ` + "`team`" + `), ` + "`summary`" + ` (` + "`sport`" + `, ` + "`league`" + `, ` + "`event`" + `), ` + "`teams`" + ` (` + "`sport`" + `, ` + "`league`" + `, ` + "`limit`" + `), ` + "`news`" + `
-- ` + "`hackernews`" + `: ` + "`frontpage`" + ` (` + "`hitsPerPage`" + `), ` + "`search`" + ` (` + "`query`" + `)
-- ` + "`github-trending`" + `: ` + "`repos`" + ` (` + "`q`" + `, ` + "`sort`" + `)
+- ` + "`hackernews`" + `: ` + "`frontpage`" + ` (` + "`hitsPerPage`" + `), ` + "`search`" + ` (` + "`query`" + `, ` + "`hitsPerPage`" + `), ` + "`show-hn`" + ` (` + "`hitsPerPage`" + `)
+- ` + "`github-trending`" + `: ` + "`search`" + ` (` + "`query`" + `, ` + "`sort`" + `, ` + "`per_page`" + `)
 `)
 	if sheet := renderInstalledAppsCheatSheet(); sheet != "" {
 		b.WriteString("\n## Installed Apps Cheat Sheet\n\n")
