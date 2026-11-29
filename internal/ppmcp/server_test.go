@@ -6,10 +6,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/mvanhorn/cli-printing-press/v4/internal/cartridge"
@@ -122,7 +125,18 @@ func TestMCPRunVerifiedBinaryGuardsConfirmationBooleansAndOverflow(t *testing.T)
 		return nil
 	}))
 
-	srv := &Server{Registry: &registry.Client{CachePath: filepath.Join(tmp, "reg.json")}}
+	var regHits atomic.Int32
+	regSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		regHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"schema_version":2,"entries":[]}`))
+	}))
+	defer regSrv.Close()
+
+	srv := &Server{Registry: &registry.Client{
+		RegistryURL: regSrv.URL,
+		CachePath:   filepath.Join(tmp, "missing-reg.json"),
+	}}
 
 	// 1. Confirmation bypass via command string or --yes=true must be blocked.
 	for _, rawParams := range []string{
@@ -184,4 +198,15 @@ func TestMCPRunVerifiedBinaryGuardsConfirmationBooleansAndOverflow(t *testing.T)
 	authTxt := authMap["content"].([]map[string]any)[0]["text"].(string)
 	assert.Contains(t, authTxt, `"class": "auth_error"`)
 	assert.Contains(t, authTxt, `"handoff"`)
+
+	// 6. Cold pp_run on an already-installed binary must never hit the live registry URL.
+	helpResp := srv.Handle(context.Background(), rpcRequest{
+		JSONRPC: "2.0",
+		ID:      15,
+		Method:  "tools/call",
+		Params:  json.RawMessage(`{"name":"pp_run","arguments":{"app":"demo","command":"--help"}}`),
+	})
+	helpMap := helpResp.Result.(map[string]any)
+	assert.Nil(t, helpMap["isError"])
+	assert.Equal(t, int32(0), regHits.Load(), "installed binary pp_run must not fetch remote registry.json")
 }

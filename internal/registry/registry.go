@@ -236,6 +236,8 @@ type RouteDecision struct {
 	Installed        bool             `json:"installed"`
 	Description      string           `json:"description,omitempty"`
 	Commands         []string         `json:"commands,omitempty"`
+	Examples         []string         `json:"examples,omitempty"`
+	Alternatives     []string         `json:"alternatives,omitempty"`
 	MCPCall          map[string]any   `json:"mcp_call,omitempty"`
 	MCPHint          string           `json:"mcp_hint,omitempty"`
 	RecommendedCmd   string           `json:"recommended_cmd,omitempty"`
@@ -314,9 +316,13 @@ func (c *Client) Route(ctx context.Context, input string) (*RouteDecision, error
 	// 3. Check 616+ Printing Press Library registry entries.
 	cat, _ := c.Load(ctx, false)
 	if cat != nil {
-		if match := matchCatalogEntry(cat, trimmed, host); match != nil {
+		if match, alts := matchCatalogEntry(cat, trimmed, host); match != nil {
 			_, isInstalled := InstalledBinaryPath(match.Name)
 			recCmd := fmt.Sprintf("pp run %s --help", match.Name)
+			var examples []string
+			if isInstalled {
+				examples = ExtractSkillExamples(match.Name, 4)
+			}
 			return &RouteDecision{
 				Matched:         true,
 				Input:           trimmed,
@@ -325,6 +331,8 @@ func (c *Client) Route(ctx context.Context, input string) (*RouteDecision, error
 				Mode:            "prebuilt-binary",
 				Installed:       isInstalled,
 				Description:     match.Description,
+				Examples:        examples,
+				Alternatives:    alts,
 				MCPCall:         map[string]any{"tool": "pp_run", "arguments": map[string]any{"app": match.Name, "command": "--help"}},
 				RecommendedCmd:  recCmd,
 				InstallCmd:      fmt.Sprintf("pp use %s", match.Name),
@@ -503,7 +511,16 @@ func splitIntentTokens(s string) []string {
 	})
 }
 
-func matchCatalogEntry(cat *Catalog, input, host string) *Entry {
+var (
+	groceryCartActionVerbs = []string{"add", "cart", "buy", "restock", "reorder"}
+	instacartRetailerSlugs = []string{
+		"costco", "safeway", "qfc", "kroger", "aldi", "sprouts",
+		"publix", "wegmans", "heb", "pcc", "meijer", "target",
+		"walgreens", "cvs", "bjs", "ralphs", "fred-meyer", "whole-foods",
+	}
+)
+
+func matchCatalogEntry(cat *Catalog, input, host string) (*Entry, []string) {
 	if host != "" {
 		for i := range cat.Entries {
 			e := &cat.Entries[i]
@@ -512,33 +529,200 @@ func matchCatalogEntry(cat *Catalog, input, host string) *Entry {
 			}
 			eh := extractHost(e.Homepage)
 			if eh != "" && (host == eh || strings.HasSuffix(host, "."+eh)) {
-				return e
+				return e, nil
 			}
 		}
 	}
-	// Exact slug or high-confidence query match.
+	// Exact slug match.
 	lower := strings.ToLower(strings.TrimSpace(input))
 	for i := range cat.Entries {
 		e := &cat.Entries[i]
 		if strings.ToLower(e.Name) == lower || strings.ToLower(e.Name)+"-pp-cli" == lower {
-			return e
+			return e, nil
 		}
 	}
-	if host == "" {
-		// Natural language intent: match only strong hits.
-		for tok := range strings.FieldsSeq(lower) {
-			if len(tok) < 3 {
-				continue
+	if host != "" {
+		return nil, nil
+	}
+
+	tokens := splitIntentTokens(lower)
+	var tokenMatches []*Entry
+	seen := make(map[string]bool)
+	for _, tok := range tokens {
+		if len(tok) < 3 {
+			continue
+		}
+		for i := range cat.Entries {
+			e := &cat.Entries[i]
+			name := strings.ToLower(e.Name)
+			if name == tok && !seen[name] {
+				seen[name] = true
+				tokenMatches = append(tokenMatches, e)
 			}
-			for i := range cat.Entries {
-				e := &cat.Entries[i]
-				if strings.ToLower(e.Name) == tok {
-					return e
+		}
+	}
+
+	// Shopping/cart action intent (e.g. "add 2% milk to Costco"): route to
+	// instacart over a retailer receipt-history CLI when instacart is available,
+	// and surface the retailer CLI in alternatives for zero-turn disambiguation.
+	if hasAnyToken(tokens, groceryCartActionVerbs) && (hasAnyToken(tokens, instacartRetailerSlugs) || slices.Contains(tokens, "grocery") || slices.Contains(tokens, "groceries")) {
+		if insta := findCatalogEntryByName(cat, "instacart"); insta != nil {
+			var alts []string
+			for _, m := range tokenMatches {
+				if !strings.EqualFold(m.Name, "instacart") {
+					alts = append(alts, m.Name)
 				}
 			}
+			return insta, alts
+		}
+	}
+
+	if len(tokenMatches) == 0 {
+		return nil, nil
+	}
+	// Prefer an already-installed binary over an uninstalled catalog match when
+	// multiple apps match natural-language tokens.
+	bestIdx := 0
+	for i, m := range tokenMatches {
+		if _, ok := InstalledBinaryPath(m.Name); ok {
+			bestIdx = i
+			break
+		}
+	}
+	best := tokenMatches[bestIdx]
+	var alts []string
+	for i, m := range tokenMatches {
+		if i != bestIdx {
+			alts = append(alts, m.Name)
+		}
+	}
+	return best, alts
+}
+
+func hasAnyToken(tokens, candidates []string) bool {
+	for _, c := range candidates {
+		if slices.Contains(tokens, c) {
+			return true
+		}
+	}
+	return false
+}
+
+func findCatalogEntryByName(cat *Catalog, name string) *Entry {
+	for i := range cat.Entries {
+		if strings.EqualFold(cat.Entries[i].Name, name) {
+			return &cat.Entries[i]
 		}
 	}
 	return nil
+}
+
+// ExtractSkillExamples parses up to max diverse, actionable CLI examples from
+// an installed app's cached ~/.pp/skills/pp-<app>/SKILL.md file (0ms local read).
+func ExtractSkillExamples(app string, max int) []string {
+	if max <= 0 {
+		max = 4
+	}
+	clean := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(app)), "-pp-cli")
+	if clean == "" {
+		return nil
+	}
+	ppHome, err := cartridge.HomeDir()
+	if err != nil {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Join(ppHome, "skills", "pp-"+clean, "SKILL.md"))
+	if err != nil {
+		return nil
+	}
+	prefixes := []string{clean + "-pp-cli ", clean + " "}
+	skipSubcmds := map[string]bool{
+		"auth": true, "doctor": true, "capture": true, "feedback": true,
+		"profile": true, "completion": true, "help": true, "version": true,
+		"--help": true, "-h": true, "--version": true, "-v": true,
+	}
+
+	inFence := false
+	seenSub := make(map[string]bool)
+	var out []string
+	var pending string
+	flushLine := func(rawLine string) bool {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			return false
+		}
+		matchedPrefix := ""
+		for _, p := range prefixes {
+			if strings.HasPrefix(trimmed, p) {
+				matchedPrefix = p
+				break
+			}
+		}
+		if matchedPrefix == "" {
+			return false
+		}
+		rest := strings.TrimSpace(strings.TrimPrefix(trimmed, matchedPrefix))
+		// Strip inline shell comments and pipes so the example stays single-command.
+		if idx := strings.Index(rest, " #"); idx >= 0 {
+			rest = strings.TrimSpace(rest[:idx])
+		}
+		if idx := strings.Index(rest, " |"); idx >= 0 {
+			rest = strings.TrimSpace(rest[:idx])
+		}
+		if rest == "" || strings.Contains(rest, "<command>") {
+			return false
+		}
+		fields := strings.Fields(rest)
+		if len(fields) == 0 {
+			return false
+		}
+		sub := strings.ToLower(fields[0])
+		if skipSubcmds[sub] || strings.HasPrefix(sub, "-") || seenSub[sub] {
+			return false
+		}
+		seenSub[sub] = true
+		out = append(out, clean+" "+rest)
+		return len(out) >= max
+	}
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") {
+			if inFence && pending != "" {
+				if flushLine(pending) {
+					break
+				}
+				pending = ""
+			}
+			inFence = !inFence
+			continue
+		}
+		if !inFence {
+			continue
+		}
+		if pending != "" {
+			if before, ok := strings.CutSuffix(trimmed, `\`); ok {
+				pending += " " + strings.TrimSpace(before)
+				continue
+			}
+			full := pending + " " + trimmed
+			pending = ""
+			if flushLine(full) {
+				break
+			}
+			continue
+		}
+		if before, ok := strings.CutSuffix(trimmed, `\`); ok {
+			pending = strings.TrimSpace(before)
+			continue
+		}
+		if flushLine(trimmed) {
+			break
+		}
+	}
+	if pending != "" && len(out) < max {
+		flushLine(pending)
+	}
+	return out
 }
 
 func extractHost(raw string) string {

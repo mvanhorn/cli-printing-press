@@ -1247,7 +1247,8 @@ func writeDefaultPPSkill(skillPath string) error {
 	if err := os.MkdirAll(filepath.Dir(skillPath), 0o700); err != nil {
 		return err
 	}
-	const content = `---
+	var b strings.Builder
+	b.WriteString(`---
 name: printing-press-pp
 description: >
   Use Printing Press 2.0 (pp) MCP tools (pp_route, pp_discover, pp_run,
@@ -1261,18 +1262,83 @@ description: >
 # Printing Press 2.0 (pp) Fast Path
 
 When the user asks about live sports scores, recent game results/recaps, news,
-or any of the 616+ supported web apps (or personal data synced to the local
-Life Lake):
+groceries/carts, orders, or any of the 616+ supported web apps (or personal
+data synced to the local Life Lake):
 
-1. Check ` + "`pp_route`" + ` or ` + "`pp_discover`" + ` FIRST - before ` + "`search_web`" + `, ` + "`WebSearch`" + `, ` + "`WebFetch`" + `, or opening a browser.
-2. Call ` + "`pp_run`" + ` for direct ~150ms JSON from the source API instead of web search or a browser tab.
-   - For sites that need Google Chrome's logged-in HttpOnly cookies, pass ` + "`via_browse: true`" + `.
-   - Mutating actions require explicit user confirmation (` + "`confirm_mutation: true`" + `).
-3. For cross-app personal queries, check ` + "`pp_lake_search`" + ` or ` + "`pp_lake_sql`" + `.
-4. Fall back to web search or a real browser (Ardia or Chrome) only when no fast path matches
+1. If the app and subcommand are listed in the Installed Apps Cheat Sheet below,
+   call ` + "`pp_run`" + ` directly on turn 1 (zero discovery or ` + "`--help`" + ` round-trips).
+2. Otherwise check ` + "`pp_route`" + ` or ` + "`pp_discover`" + ` FIRST - before ` + "`search_web`" + `, ` + "`WebSearch`" + `, ` + "`WebFetch`" + `, or opening a browser.
+3. Call ` + "`pp_run`" + ` for direct ~150ms JSON from the source API instead of web search or a browser tab.
+   - Never shell out to bare ` + "`pp`" + ` in Bash (macOS ` + "`/usr/bin/pp`" + ` or ` + "`/opt/homebrew/bin/pp`" + ` may shadow it).
+   - For HTTP/GraphQL Cartridges that need Google Chrome's logged-in HttpOnly cookies, pass ` + "`via_browse: true`" + `.
+   - Mutating actions (such as cart additions) require explicit user confirmation (` + "`confirm_mutation: true`" + `, which appends ` + "`--yes`" + `).
+4. For cross-app personal queries, check ` + "`pp_lake_search`" + ` or ` + "`pp_lake_sql`" + `.
+5. Fall back to web search or a real browser (Ardia or Chrome) only when no fast path matches
    or human login/2FA/Passkey/payment confirmation is needed.
-`
-	return os.WriteFile(skillPath, []byte(content), 0o600)
+
+## MCP Tool Signatures (no schema lookup needed)
+
+- ` + "`pp_route`" + `: ` + "`{\"target\": \"<url, app, or plain-English task>\"}`" + ` -> returns ` + "`app`" + `, ` + "`commands`" + ` / ` + "`examples`" + `, ` + "`alternatives`" + `, and ready ` + "`mcp_call`" + `.
+- ` + "`pp_discover`" + `: ` + "`{\"query\": \"<keyword>\", \"category\"?: \"<cat>\", \"limit\"?: 15}`" + ` -> searches local cartridges and the 616+ app catalog.
+- ` + "`pp_run`" + `: ` + "`{\"app\": \"<slug>\", \"command\": \"<subcommand>\", \"args\"?: [\"...\"], \"params\"?: {\"k\": \"v\"}, \"compact\"?: true, \"limit\"?: 20, \"dry_run\"?: false, \"confirm_mutation\"?: false, \"via_browse\"?: false}`" + `
+- ` + "`pp_lake_search`" + `: ` + "`{\"query\": \"<text>\", \"source\"?: \"<app>\", \"type\"?: \"<entity>\", \"limit\"?: 20}`" + `
+- ` + "`pp_lake_sql`" + `: ` + "`{\"sql\": \"SELECT ...\"}`" + ` (read-only SQLite query against local Life Lake).
+
+## Built-in Cartridge Quick Reference
+
+- ` + "`espn`" + `: ` + "`scoreboard`" + ` (` + "`sport`" + `, ` + "`league`" + `, ` + "`dates`" + `), ` + "`schedule`" + ` (` + "`sport`" + `, ` + "`league`" + `, ` + "`team`" + `), ` + "`summary`" + ` (` + "`sport`" + `, ` + "`league`" + `, ` + "`event`" + `), ` + "`teams`" + ` (` + "`sport`" + `, ` + "`league`" + `, ` + "`limit`" + `), ` + "`news`" + `
+- ` + "`hackernews`" + `: ` + "`frontpage`" + ` (` + "`hitsPerPage`" + `), ` + "`search`" + ` (` + "`query`" + `, ` + "`hitsPerPage`" + `), ` + "`show-hn`" + ` (` + "`hitsPerPage`" + `)
+- ` + "`github-trending`" + `: ` + "`search`" + ` (` + "`query`" + `, ` + "`sort`" + `, ` + "`per_page`" + `)
+`)
+	if sheet := renderInstalledAppsCheatSheet(); sheet != "" {
+		b.WriteString("\n## Installed Apps Cheat Sheet\n\n")
+		b.WriteString(sheet)
+	}
+	return os.WriteFile(skillPath, []byte(b.String()), 0o600)
+}
+
+func renderInstalledAppsCheatSheet() string {
+	ppHome, err := cartridge.HomeDir()
+	if err != nil {
+		return ""
+	}
+	entries, err := os.ReadDir(filepath.Join(ppHome, "bin"))
+	if err != nil {
+		return ""
+	}
+	var apps []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !strings.HasSuffix(name, "-pp-cli") && !strings.HasSuffix(name, "-pp-cli.exe") {
+			continue
+		}
+		app := strings.TrimSuffix(strings.TrimSuffix(name, ".exe"), "-pp-cli")
+		if app != "" {
+			apps = append(apps, app)
+		}
+	}
+	if len(apps) == 0 {
+		return ""
+	}
+	slices.Sort(apps)
+
+	var b strings.Builder
+	for _, app := range apps {
+		examples := registry.ExtractSkillExamples(app, 3)
+		if len(examples) == 0 {
+			fmt.Fprintf(&b, "- `%s`: call `pp_run` with `{\"app\": %q, \"command\": \"--help\"}`\n", app, app)
+			continue
+		}
+		quoted := make([]string, 0, len(examples))
+		for _, ex := range examples {
+			quoted = append(quoted, "`"+ex+"`")
+		}
+		fmt.Fprintf(&b, "- `%s`: %s\n", app, strings.Join(quoted, " | "))
+	}
+	return b.String()
 }
 
 // buildBoundedRunJSON preserves strict JSON validity whenever a RunResult
