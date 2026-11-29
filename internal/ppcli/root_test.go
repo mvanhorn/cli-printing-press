@@ -399,4 +399,19 @@ func TestPPAuthDoctorReportsInstalledBinaries(t *testing.T) {
 	assert.Equal(t, authDoctorStatusError, byApp["brokenapp"].Status)
 	assert.Equal(t, authDoctorStatusError, byApp["unpinned"].Status)
 	assert.NoFileExists(t, unpinnedMarker)
+
+	// Verify writeDefaultPPSkill embeds MCP signatures and installed-app cheat sheet.
+	skillDir := filepath.Join(tmp, ".pp", "skills", "pp-okapp")
+	require.NoError(t, os.MkdirAll(skillDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(
+		"```bash\nokapp-pp-cli list --json\n```\n",
+	), 0o600))
+	outSkill := filepath.Join(tmp, "printing-press-pp", "SKILL.md")
+	require.NoError(t, writeDefaultPPSkill(outSkill))
+	rawSkill, err := os.ReadFile(outSkill)
+	require.NoError(t, err)
+	assert.Contains(t, string(rawSkill), "## MCP Tool Signatures")
+	assert.Contains(t, string(rawSkill), "confirm_mutation")
+	assert.Contains(t, string(rawSkill), "## Installed Apps Cheat Sheet")
+	assert.Contains(t, string(rawSkill), "`okapp list --json`")
 }
