@@ -731,11 +731,25 @@ async function defaultFetchTransport(req) {
         });
       }
       if (next.hostname.toLowerCase() !== parsed.hostname.toLowerCase()) {
+        const configuredAuthHeader = String(req.authHeader || "").toLowerCase();
         for (const hk of Object.keys(curHeaders)) {
           const lower = hk.toLowerCase();
-          if (lower === "authorization" || lower === "cookie") {
+          if (
+            lower === "authorization" ||
+            lower === "cookie" ||
+            lower === "x-api-key" ||
+            lower === "api-key" ||
+            (configuredAuthHeader && lower === configuredAuthHeader) ||
+            lower.includes("token") ||
+            lower.includes("secret") ||
+            lower.includes("auth") ||
+            lower.includes("key")
+          ) {
             delete curHeaders[hk];
           }
+        }
+        if (req.authQueryParam) {
+          next.searchParams.delete(req.authQueryParam);
         }
       }
       if (resp.status === 301 || resp.status === 302 || resp.status === 303) {
@@ -887,16 +901,26 @@ function buildRequest(c, spec, driver, params, applyDefaultAuth = false) {
   for (const [k, v] of Object.entries(spec.headers || {})) {
     headers[k] = renderTemplate(v, params, false);
   }
+  let authMeta = { authHeader: "", authQueryParam: "" };
   if (applyDefaultAuth) {
-    applyConfiguredAuth(c, headers, u);
+    authMeta = applyConfiguredAuth(c, headers, u);
   }
-  return { url: u.toString(), host: u.hostname, method, headers, body, allowedHosts: c.trust?.allowed_hosts || [] };
+  return {
+    url: u.toString(),
+    host: u.hostname,
+    method,
+    headers,
+    body,
+    allowedHosts: c.trust?.allowed_hosts || [],
+    authHeader: authMeta.authHeader,
+    authQueryParam: authMeta.authQueryParam,
+  };
 }
 
 function applyConfiguredAuth(c, headers, urlObj) {
   const auth = c?.auth;
   const strat = String(auth?.strategy || "").toLowerCase().trim();
-  if (!strat || strat === "none") return;
+  if (!strat || strat === "none") return { authHeader: "", authQueryParam: "" };
 
   const envMap = typeof process !== "undefined" && process?.env ? process.env : null;
   if (strat === "env_bearer" || strat === "env_api_key" || strat === "header") {
@@ -913,12 +937,12 @@ function applyConfiguredAuth(c, headers, urlObj) {
     }
     if (auth?.query_param) {
       urlObj.searchParams.set(auth.query_param, secret);
-      return;
+      return { authHeader: "", authQueryParam: auth.query_param };
     }
     const headerName = auth?.header || (strat === "env_bearer" ? "Authorization" : "X-API-Key");
     const prefix = auth?.prefix !== undefined ? auth.prefix : strat === "env_bearer" ? "Bearer " : "";
     headers[headerName] = prefix + secret;
-    return;
+    return { authHeader: headerName, authQueryParam: "" };
   }
 
   throw new ExecError({

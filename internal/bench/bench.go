@@ -428,12 +428,8 @@ func defaultBrowserCapture(ctx context.Context, c *cartridge.Cartridge, targetUR
 }
 
 func preflightBenchRedirects(ctx context.Context, c *cartridge.Cartridge, rawURL string, transport http.RoundTripper) error {
-	client := &http.Client{
-		Transport: transport,
-		Timeout:   5 * time.Second,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+	if transport == nil {
+		transport = http.DefaultTransport
 	}
 	cur := rawURL
 	for range 5 {
@@ -441,11 +437,14 @@ func preflightBenchRedirects(ctx context.Context, c *cartridge.Cartridge, rawURL
 		if err != nil || parsed.Hostname() == "" || !c.HostAllowed(parsed.Hostname()) {
 			return fmt.Errorf("benchmark URL %q is outside trust.allowed_hosts", cur)
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodHead, cur, nil)
+		reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodHead, cur, nil)
 		if err != nil {
+			cancel()
 			return nil
 		}
-		resp, err := client.Do(req)
+		resp, err := transport.RoundTrip(req)
+		cancel()
 		if err != nil {
 			return nil
 		}
@@ -456,7 +455,10 @@ func preflightBenchRedirects(ctx context.Context, c *cartridge.Cartridge, rawURL
 				return fmt.Errorf("benchmark redirect HTTP %d missing Location", resp.StatusCode)
 			}
 			next, err := parsed.Parse(loc)
-			if err != nil || next.Hostname() == "" || !c.HostAllowed(next.Hostname()) {
+			if err != nil || next == nil || next.Hostname() == "" {
+				return fmt.Errorf("benchmark redirect has invalid Location %q", loc)
+			}
+			if !c.HostAllowed(next.Hostname()) {
 				return fmt.Errorf("benchmark redirect to disallowed host %q blocked by trust.allowed_hosts", next.Hostname())
 			}
 			cur = next.String()

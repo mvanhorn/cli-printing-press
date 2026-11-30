@@ -130,12 +130,14 @@ test("runtime safety: browser-session rejection, optional steps, parse-drift aut
   assert.equal(healed.auto_healed, true);
   assert.deepEqual(healed.data, { ok: true });
 
-  // 4. Cross-host redirect strips Authorization and Cookie headers.
+  // 4. Cross-host redirect strips Authorization, Cookie, and configured API-key headers.
   let seenAuth = null;
   let seenCookie = null;
+  let seenCustomKey = null;
   const targetSrv = http.createServer((req, res) => {
     seenAuth = req.headers.authorization || null;
     seenCookie = req.headers.cookie || null;
+    seenCustomKey = req.headers["x-custom-cred"] || null;
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ ok: true }));
   });
@@ -150,11 +152,13 @@ test("runtime safety: browser-session rejection, optional steps, parse-drift aut
   const redirPort = redirSrv.address().port;
 
   try {
+    process.env.PP_TEST_CUSTOM_CRED = "secret_custom_42";
     const redirCart = {
       schema: SCHEMA_V2,
       name: "redir-strip",
       version: "2.0.0",
       trust: { allowed_hosts: ["127.0.0.1", "localhost"], read_only: true },
+      auth: { strategy: "header", env_var: "PP_TEST_CUSTOM_CRED", header: "X-Custom-Cred" },
       commands: {
         get: {
           method: "GET",
@@ -167,7 +171,9 @@ test("runtime safety: browser-session rejection, optional steps, parse-drift aut
     assert.deepEqual(r.data, { ok: true });
     assert.equal(seenAuth, null, "Authorization header must be stripped across host redirect");
     assert.equal(seenCookie, null, "Cookie header must be stripped across host redirect");
+    assert.equal(seenCustomKey, null, "Configured auth header must be stripped across host redirect");
   } finally {
+    delete process.env.PP_TEST_CUSTOM_CRED;
     targetSrv.close();
     redirSrv.close();
   }

@@ -10,9 +10,12 @@ export interface TrustPolicy {
 
 export interface AuthConfig {
   strategy?: string;
+  env_var?: string;
+  op_ref?: string;
   domains?: string[];
   header?: string;
   prefix?: string;
+  query_param?: string;
 }
 
 export interface ParamSpec {

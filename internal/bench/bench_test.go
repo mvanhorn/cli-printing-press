@@ -156,4 +156,19 @@ func TestRunPersistsMeasuredBenchmarkAndLookupFindsIt(t *testing.T) {
 	_, err = Run(context.Background(), cRedir, "list", Options{HTTPClient: errSrv.Client()})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "disallowed host")
+
+	// 4. Malformed Location header in preflight must return a clean error without panicking.
+	badLocSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "http://%zz")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer badLocSrv.Close()
+	bu, err := url.Parse(badLocSrv.URL)
+	require.NoError(t, err)
+	cBadLoc := &cartridge.Cartridge{
+		Trust: cartridge.TrustPolicy{AllowedHosts: []string{bu.Hostname()}},
+	}
+	err = preflightBenchRedirects(context.Background(), cBadLoc, badLocSrv.URL, badLocSrv.Client().Transport)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid Location")
 }
