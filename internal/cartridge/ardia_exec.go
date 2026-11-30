@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -73,7 +75,7 @@ func buildHTTPRequestSpec(c *Cartridge, driver, rawURLTmpl, rawMethod string, qu
 	var bodyStr string
 	if driver == DriverGraphQL {
 		if strings.TrimSpace(bodyTmpl) != "" {
-			bodyStr = renderTemplate(bodyTmpl, params, false)
+			bodyStr = renderJSONTemplate(bodyTmpl, params)
 		} else {
 			payload := map[string]any{"variables": params}
 			if gqlQuery != "" {
@@ -90,7 +92,12 @@ func buildHTTPRequestSpec(c *Cartridge, driver, rawURLTmpl, rawMethod string, qu
 		}
 		headers["Content-Type"] = "application/json"
 	} else if strings.TrimSpace(bodyTmpl) != "" {
-		bodyStr = renderTemplate(bodyTmpl, params, false)
+		trimmedBody := strings.TrimSpace(bodyTmpl)
+		if strings.HasPrefix(trimmedBody, "{") || strings.HasPrefix(trimmedBody, "[") {
+			bodyStr = renderJSONTemplate(bodyTmpl, params)
+		} else {
+			bodyStr = renderTemplate(bodyTmpl, params, false)
+		}
 		headers["Content-Type"] = "application/json"
 	}
 	for k, v := range headerTmpl {
@@ -178,27 +185,173 @@ func (s *ardiaStepSession) close() {
 	_ = proc.Run()
 }
 
+// renderJSONTemplate substitutes {param} placeholders inside a JSON template
+// safely: placeholders inside double-quoted JSON string literals are
+// JSON-escaped (preserving quotes, backslashes, and control characters), while
+// unquoted placeholders preserve valid JSON numbers/booleans/null and fall back
+// to JSON-quoted strings so arbitrary input can never break JSON syntax.
+func renderJSONTemplate(tmpl string, params map[string]string) string {
+	var out strings.Builder
+	out.Grow(len(tmpl))
+	inString := false
+	escaped := false
+
+	for i := 0; i < len(tmpl); i++ {
+		ch := tmpl[i]
+		if inString {
+			if escaped {
+				out.WriteByte(ch)
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				out.WriteByte(ch)
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				inString = false
+				out.WriteByte(ch)
+				continue
+			}
+		} else if ch == '"' {
+			inString = true
+			out.WriteByte(ch)
+			continue
+		}
+
+		if ch == '{' {
+			closeIdx := strings.IndexByte(tmpl[i+1:], '}')
+			if closeIdx > 0 {
+				key := tmpl[i+1 : i+1+closeIdx]
+				if val, ok := params[key]; ok {
+					if inString {
+						encoded, err := json.Marshal(val)
+						if err == nil && len(encoded) >= 2 {
+							out.Write(encoded[1 : len(encoded)-1])
+						}
+					} else if isJSONScalarLiteral(val) {
+						out.WriteString(strings.TrimSpace(val))
+					} else {
+						encoded, err := json.Marshal(val)
+						if err == nil {
+							out.Write(encoded)
+						}
+					}
+					i += closeIdx + 1
+					continue
+				}
+			}
+		}
+		out.WriteByte(ch)
+	}
+	return out.String()
+}
+
+func isJSONScalarLiteral(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "true" || s == "false" || s == "null" {
+		return true
+	}
+	if _, err := strconv.ParseFloat(s, 64); err == nil {
+		// Reject NaN/Inf/leading-plus which are invalid in JSON.
+		if !strings.HasPrefix(s, "+") && json.Valid([]byte(s)) {
+			return true
+		}
+	}
+	return false
+}
+
+// preflightBootstrapURL verifies via non-redirecting HEAD requests (up to 5 hops)
+// that the Ardia same-origin bootstrap URL does not redirect outside
+// c.Trust.AllowedHosts BEFORE Ardia ever opens or navigates a browser tab.
+func preflightBootstrapURL(ctx context.Context, c *Cartridge, rawURL string, baseClient *http.Client) (string, error) {
+	transport := http.DefaultTransport
+	if baseClient != nil && baseClient.Transport != nil {
+		transport = baseClient.Transport
+	}
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   5 * time.Second,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	cur := rawURL
+	for range 5 {
+		parsed, err := url.Parse(cur)
+		if err != nil || parsed.Hostname() == "" || !c.HostAllowed(parsed.Hostname()) {
+			return "", &ExecError{
+				Code:    ExitUsage,
+				Class:   ClassBlocked,
+				Message: fmt.Sprintf("bootstrap navigation to disallowed host %q blocked by trust.allowed_hosts", parsed.Hostname()),
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodHead, cur, nil)
+		if err != nil {
+			return cur, nil
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			// Network/DNS error (e.g. offline or mocked Ardia binary in tests):
+			// if baseClient was injected explicitly, fail closed only on redirect;
+			// otherwise proceed to Ardia which still validates landed URL.
+			return cur, nil
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			loc := strings.TrimSpace(resp.Header.Get("Location"))
+			if loc == "" {
+				return "", &ExecError{
+					Code:    ExitUsage,
+					Class:   ClassBlocked,
+					Message: fmt.Sprintf("bootstrap redirect HTTP %d missing Location header", resp.StatusCode),
+				}
+			}
+			next, err := parsed.Parse(loc)
+			if err != nil || next.Hostname() == "" || !c.HostAllowed(next.Hostname()) {
+				return "", &ExecError{
+					Code:    ExitUsage,
+					Class:   ClassBlocked,
+					Message: fmt.Sprintf("bootstrap redirect to disallowed host %q blocked by trust.allowed_hosts", next.Hostname()),
+				}
+			}
+			cur = next.String()
+			continue
+		}
+		return cur, nil
+	}
+	return "", &ExecError{
+		Code:    ExitUsage,
+		Class:   ClassBlocked,
+		Message: "bootstrap navigation stopped after 5 redirects",
+	}
+}
+
 // executeViaArdiaWithSession runs a Cartridge HTTP/GraphQL request inside the
 // user's real Ardia Browser session in an isolated background tab
 // (`ARDIA_BACKGROUND=1`). When shared is non-nil, multi-step commands reuse one
 // background tab per origin. Zero Keychain prompts, zero focus steal.
-func executeViaArdiaWithSession(ctx context.Context, c *Cartridge, cmdName string, spec *httpRequestSpec, opts RunOptions, shared *ardiaStepSession) ([]byte, int, string, error) {
+// Returns requestSent=true once the browser fetch eval has been invoked so
+// callers never replay an ambiguous mutating request on a fallback browser.
+func executeViaArdiaWithSession(ctx context.Context, c *Cartridge, cmdName string, spec *httpRequestSpec, opts RunOptions, shared *ardiaStepSession) ([]byte, int, string, bool, error) {
 	if err := validateBrowserAuthStrategy(c, cmdName); err != nil {
-		return nil, 0, "", err
+		return nil, 0, "", false, err
 	}
 	const authSource = "ardia-browse"
 	if opts.DryRun {
-		return nil, 0, authSource, nil
+		return nil, 0, authSource, false, nil
 	}
 
 	ardiaBin, err := findArdiaBinary()
 	if err != nil {
-		return nil, 0, "", &ExecError{Code: ExitAuth, Class: ClassAuthError, Message: err.Error()}
+		return nil, 0, "", false, &ExecError{Code: ExitAuth, Class: ClassAuthError, Message: err.Error()}
 	}
 
 	tmpDir, err := createPrivateBrowseTempDir()
 	if err != nil {
-		return nil, 0, authSource, err
+		return nil, 0, authSource, false, err
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 	outPath := filepath.Join(tmpDir, "result.json")
@@ -248,11 +401,14 @@ func executeViaArdiaWithSession(ctx context.Context, c *Cartridge, cmdName strin
 
 	if needOpen {
 		// Bootstrap the same-origin context using lightweight /robots.txt (100B,
-		// ~300ms instead of waiting 10-15s for a full SPA bundle), preserving the
-		// exact same origin, HttpOnly cookies, and TLS fingerprint for fetch().
-		bootstrapURL := spec.Origin + "/robots.txt"
+		// ~300ms instead of waiting 10-15s for a full SPA bundle), preflighting
+		// redirect targets against trust.allowed_hosts BEFORE Ardia opens any tab.
+		bootstrapURL, pfErr := preflightBootstrapURL(runCtx, c, spec.Origin+"/robots.txt", opts.HTTPClient)
+		if pfErr != nil {
+			return nil, 0, authSource, false, pfErr
+		}
 		if _, err := runArdia(runCtx, nil, "open", bootstrapURL); err != nil {
-			return nil, 0, authSource, &ExecError{
+			return nil, 0, authSource, false, &ExecError{
 				Code:    ExitAPI,
 				Class:   ClassError,
 				Message: fmt.Sprintf("Ardia browse failed to open background tab: %v", err),
@@ -276,7 +432,7 @@ func executeViaArdiaWithSession(ctx context.Context, c *Cartridge, cmdName strin
 			landedStr := strings.TrimSpace(string(landedOut))
 			if lu, lerr := url.Parse(landedStr); lerr == nil && lu.Hostname() != "" {
 				if !c.HostAllowed(lu.Hostname()) {
-					return nil, 0, authSource, &ExecError{
+					return nil, 0, authSource, false, &ExecError{
 						Code:    ExitUsage,
 						Class:   ClassBlocked,
 						Message: fmt.Sprintf("redirect to disallowed host %q blocked by trust.allowed_hosts", lu.Hostname()),
@@ -295,11 +451,11 @@ func executeViaArdiaWithSession(ctx context.Context, c *Cartridge, cmdName strin
 	}
 	reqJSON, err := json.Marshal(reqDesc)
 	if err != nil {
-		return nil, 0, authSource, err
+		return nil, 0, authSource, false, err
 	}
 	escapedJSON, err := json.Marshal(string(reqJSON))
 	if err != nil {
-		return nil, 0, authSource, err
+		return nil, 0, authSource, false, err
 	}
 
 	jsScript := fmt.Sprintf(`(async () => {
@@ -353,9 +509,10 @@ func executeViaArdiaWithSession(ctx context.Context, c *Cartridge, cmdName strin
   return { blocked: "stopped after 5 redirects" };
 })()`, string(escapedJSON), jsHostAllowedHelper)
 
+	// Once eval is invoked, the HTTP request may have been transmitted by the browser.
 	stdout, err := runArdia(runCtx, []byte(jsScript), "eval", "--stdin", "--out", outPath)
 	if err != nil {
-		return nil, 0, authSource, &ExecError{
+		return nil, 0, authSource, true, &ExecError{
 			Code:    ExitAPI,
 			Class:   ClassError,
 			Message: fmt.Sprintf("Ardia browse eval failed: %v", err),
@@ -366,7 +523,7 @@ func executeViaArdiaWithSession(ctx context.Context, c *Cartridge, cmdName strin
 	if _, statErr := os.Stat(outPath); statErr == nil {
 		fileBytes, rErr := readBoundedRegularFile(outPath, 16<<20)
 		if rErr != nil {
-			return nil, 0, authSource, &ExecError{
+			return nil, 0, authSource, true, &ExecError{
 				Code:    ExitAPI,
 				Class:   ClassError,
 				Message: fmt.Sprintf("reading Ardia eval output: %v", rErr),
@@ -377,14 +534,14 @@ func executeViaArdiaWithSession(ctx context.Context, c *Cartridge, cmdName strin
 
 	status, bodyText, _, blockedMsg, err := parseBrowseExecuteFetchResult(rawOut)
 	if err != nil {
-		return nil, 0, authSource, &ExecError{
+		return nil, 0, authSource, true, &ExecError{
 			Code:    ExitAPI,
 			Class:   ClassError,
 			Message: err.Error(),
 		}
 	}
 	if blockedMsg != "" {
-		return nil, 0, authSource, &ExecError{
+		return nil, 0, authSource, true, &ExecError{
 			Code:    ExitUsage,
 			Class:   ClassBlocked,
 			Message: blockedMsg,
@@ -392,9 +549,9 @@ func executeViaArdiaWithSession(ctx context.Context, c *Cartridge, cmdName strin
 	}
 
 	if err := classifyBrowserHTTPStatus(c, cmdName, spec, status, bodyText, authSource, "ARDIA_BACKGROUND=1 ardia browse open "+spec.Origin); err != nil {
-		return nil, status, authSource, err
+		return nil, status, authSource, true, err
 	}
-	return []byte(bodyText), status, authSource, nil
+	return []byte(bodyText), status, authSource, true, nil
 }
 
 func buildBrowserAuthError(c *Cartridge, cmdName, origin string, status int, authSource, browserCmd string) *ExecError {
@@ -449,20 +606,26 @@ func classifyBrowserHTTPStatus(c *Cartridge, cmdName string, spec *httpRequestSp
 func executeViaBrowser(ctx context.Context, c *Cartridge, cmdName string, spec *httpRequestSpec, transport TransportMode, opts RunOptions, shared *ardiaStepSession) ([]byte, int, string, error) {
 	switch transport {
 	case TransportArdia:
-		return executeViaArdiaWithSession(ctx, c, cmdName, spec, opts, shared)
+		body, status, src, _, err := executeViaArdiaWithSession(ctx, c, cmdName, spec, opts, shared)
+		return body, status, src, err
 	case TransportBrowse:
 		return executeViaOpenCodeBrowseSpec(ctx, c, cmdName, spec, opts)
 	case TransportBrowser:
 		if _, err := findArdiaBinary(); err == nil {
-			body, status, src, ardiaErr := executeViaArdiaWithSession(ctx, c, cmdName, spec, opts, shared)
+			body, status, src, requestSent, ardiaErr := executeViaArdiaWithSession(ctx, c, cmdName, spec, opts, shared)
 			if ardiaErr == nil {
 				return body, status, src, nil
 			}
-			// Do not mask security blocks, usage errors, drift responses, or
-			// explicit auth gates by blindly switching browsers; only fall back
-			// to Chrome when Ardia itself is unreachable/unavailable.
+			// Never mask security blocks, usage errors, drift responses, or
+			// explicit auth gates by switching browsers.
 			if ee, ok := errors.AsType[*ExecError](ardiaErr); ok &&
 				(ee.Class == ClassBlocked || ee.Class == ClassUsage || ee.Class == ClassAuthError || ee.Class == ClassRateLimited || ee.Class == ClassDrift) {
+				return nil, status, src, ardiaErr
+			}
+			// Never replay a mutating or non-idempotent request after Ardia may
+			// already have transmitted it to the server.
+			isSafeRetry := !requestSent || (!c.IsMutating(cmdName) && (spec.Method == http.MethodGet || spec.Method == http.MethodHead || spec.Method == http.MethodOptions))
+			if !isSafeRetry {
 				return nil, status, src, ardiaErr
 			}
 			if _, browseErr := findOpenCodeBrowseBinary(); browseErr == nil {

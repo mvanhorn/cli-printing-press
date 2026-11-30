@@ -574,6 +574,9 @@ func newRecordCmd() *cobra.Command {
 		Use:   "record [url]",
 		Short: "Compile any website (via Ardia background browser, HAR, or OpenAPI spec) into a 15KB local Cartridge",
 		Args:  cobra.MaximumNArgs(1),
+		Annotations: map[string]string{
+			"mcp:read-flags": "from-har,from-spec",
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var (
 				res *compiler.CompileResult
@@ -679,6 +682,9 @@ func newCompileCmd() *cobra.Command {
 		Use:   "compile [url]",
 		Short: "Compile a HAR, passive browser trace, OpenAPI spec, or live URL into a 2 KB pp-cartridge/v2",
 		Args:  cobra.MaximumNArgs(1),
+		Annotations: map[string]string{
+			"mcp:read-flags": "from-trace,from-har,from-spec",
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var (
 				res *compiler.CompileResult
@@ -1097,6 +1103,10 @@ func newHealCmd() *cobra.Command {
 		Use:   "heal <app> <command>",
 		Short: "Diagnose drift on a Cartridge command and apply a surgical patch from fresh Ardia/HAR capture",
 		Args:  cobra.ExactArgs(2),
+		Annotations: map[string]string{
+			"mcp:read-flags":  "from-har",
+			"mcp:write-flags": "pr-bundle",
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c, err := cartridge.Resolve(args[0])
 			if err != nil {

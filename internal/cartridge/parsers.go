@@ -397,10 +397,11 @@ func parseRSCResponse(raw []byte, rules *ExtractRules) (any, error) {
 	if rules != nil && strings.TrimSpace(rules.RSCKey) != "" {
 		key := strings.TrimSpace(rules.RSCKey)
 		var found []any
+		sawSlice := false
 		for _, ch := range chunks {
-			collectRSCKey(ch, key, &found)
+			collectRSCKey(ch, key, &found, &sawSlice)
 		}
-		if len(found) == 1 {
+		if len(found) == 1 && !sawSlice {
 			result = found[0]
 		} else {
 			result = found
@@ -413,22 +414,23 @@ func parseRSCResponse(raw []byte, rules *ExtractRules) (any, error) {
 	return result, nil
 }
 
-func collectRSCKey(node any, key string, out *[]any) {
+func collectRSCKey(node any, key string, out *[]any, sawSlice *bool) {
 	switch v := node.(type) {
 	case map[string]any:
 		if val, ok := v[key]; ok {
 			if sl, isSlice := val.([]any); isSlice {
+				*sawSlice = true
 				*out = append(*out, sl...)
 			} else if val != nil {
 				*out = append(*out, val)
 			}
 		}
 		for _, child := range v {
-			collectRSCKey(child, key, out)
+			collectRSCKey(child, key, out, sawSlice)
 		}
 	case []any:
 		for _, item := range v {
-			collectRSCKey(item, key, out)
+			collectRSCKey(item, key, out, sawSlice)
 		}
 	}
 }

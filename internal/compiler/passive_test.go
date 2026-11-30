@@ -13,7 +13,7 @@ import (
 
 func TestCompileFromTraceFileProducesV2CartridgeAndStripsSecrets(t *testing.T) {
 	trace := PassiveTrace{
-		PageURL: "https://shop.example.com/orders",
+		PageURL: "https://shop.example.com/orders?access_token=PAGE_SECRET_TOKEN",
 		Entries: []PassiveTraceEntry{
 			{
 				Method:        "GET",
@@ -36,7 +36,7 @@ func TestCompileFromTraceFileProducesV2CartridgeAndStripsSecrets(t *testing.T) {
 				URL:           "https://api.shop.example.com/graphql",
 				Status:        200,
 				ContentType:   "application/json",
-				RequestBody:   `{"operationName":"RecentCarts","variables":{}}`,
+				RequestBody:   `{"operationName":"RecentCarts","variables":{"store":"costco","api_key":"BODY_SECRET"},"extensions":{"persistedQuery":{"version":1,"sha256Hash":"abc123hash"}}}`,
 				ResponseBody:  `{"data":{"carts":[]}}`,
 				Authenticated: true,
 			},
@@ -58,5 +58,12 @@ func TestCompileFromTraceFileProducesV2CartridgeAndStripsSecrets(t *testing.T) {
 	assert.NotContains(t, res.AllowedHosts, "www.google-analytics.com")
 	assert.Contains(t, res.AllowedHosts, "api.shop.example.com")
 	assert.NotContains(t, string(res.YAMLBytes), "SECRET_SHOULD_STRIP")
+	assert.NotContains(t, string(res.YAMLBytes), "PAGE_SECRET_TOKEN")
+	assert.NotContains(t, string(res.YAMLBytes), "BODY_SECRET")
+	assert.Equal(t, "https://shop.example.com/orders", res.Cartridge.Homepage)
+	gqlCmd, ok := res.Cartridge.Commands["recentcarts"]
+	require.True(t, ok)
+	assert.Contains(t, gqlCmd.Body, "abc123hash")
+	assert.Contains(t, gqlCmd.Body, "costco")
 	assert.Equal(t, 2, res.CommandCount)
 }

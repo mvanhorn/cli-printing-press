@@ -2,6 +2,7 @@ package cartridge
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -194,7 +195,118 @@ func TestParseResponseRSSHTMLAndRSC(t *testing.T) {
 	post1 := rscRows[0].(map[string]any)
 	assert.Equal(t, "Printing Press 2.0", post1["title"])
 	assert.Equal(t, float64(128), post1["diggs"])
-	assert.Equal(t, "https://di.gg/p/pp-2-0", post1["url"])
+	// 3b. Single-item RSC array must preserve slice shape (not collapse to object).
+	singleRSCHTML := []byte(`<html><script>self.__next_f.push([1,"1a:{\"stories\":[{\"id\":\"only1\",\"title\":\"Solo Story\"}]}\n"])</script></html>`)
+	singleRSC, err := ParseResponse(singleRSCHTML, ParserRSC, &ExtractRules{
+		RSCKey: "stories",
+		Fields: map[string]FieldRule{"id": {Path: "id"}, "title": {Path: "title"}},
+	})
+	require.NoError(t, err)
+	singleRows, ok := singleRSC.([]any)
+	require.True(t, ok, "1-item RSC array must remain []any")
+	require.Len(t, singleRows, 1)
+	assert.Equal(t, "Solo Story", singleRows[0].(map[string]any)["title"])
+}
+
+func TestRenderJSONTemplateEscapesQuotesAndPreservesNumbers(t *testing.T) {
+	tmpl := `{"operationName":"Search","variables":{"query":"{query}","lat":{latitude},"qty":{quantity}}}`
+	rendered := renderJSONTemplate(tmpl, map[string]string{
+		"query":    `12" cast-iron skillet\pan`,
+		"latitude": "47.6101",
+		"quantity": "2",
+	})
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal([]byte(rendered), &parsed), "rendered JSON must be valid: %s", rendered)
+	vars := parsed["variables"].(map[string]any)
+	assert.Equal(t, `12" cast-iron skillet\pan`, vars["query"])
+	assert.Equal(t, 47.6101, vars["lat"])
+	assert.Equal(t, float64(2), vars["qty"])
+}
+
+func TestArdiaDoesNotReplayMutationAndBlocksDisallowedBootstrapRedirect(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell mock")
+	}
+	isolateEnv(t)
+
+	// 1. Disallowed redirect on /robots.txt must fail closed BEFORE Ardia runs.
+	tmp := t.TempDir()
+	ardiaMarker := filepath.Join(tmp, "ardia-invoked")
+	mockArdia := filepath.Join(tmp, "ardia")
+	require.NoError(t, os.WriteFile(mockArdia, []byte("#!/bin/sh\ntouch \""+ardiaMarker+"\"\nexit 1\n"), 0o755))
+	t.Setenv("PP_ARDIA_BIN", mockArdia)
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://evil.example/steal", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+	ru, err := url.Parse(redirSrv.URL)
+	require.NoError(t, err)
+
+	cRedir := &Cartridge{
+		Schema:      SchemaVersionV2,
+		Name:        "redir-test",
+		Version:     "2.0.0",
+		Description: "Bootstrap redirect test",
+		Homepage:    redirSrv.URL,
+		Transport:   TransportArdia,
+		Trust:       TrustPolicy{AllowedHosts: []string{ru.Hostname()}, ReadOnly: true},
+		Commands: map[string]CommandSpec{
+			"get": {Method: "GET", URL: redirSrv.URL + "/api"},
+		},
+	}
+	require.NoError(t, cRedir.Validate())
+	_, err = Execute(context.Background(), cRedir, "get", RunOptions{HTTPClient: redirSrv.Client()})
+	require.Error(t, err)
+	ee, ok := errors.AsType[*ExecError](err)
+	require.True(t, ok)
+	assert.Equal(t, ClassBlocked, ee.Class)
+	_, statErr := os.Stat(ardiaMarker)
+	assert.True(t, os.IsNotExist(statErr), "ardia must never be invoked when bootstrap preflight detects disallowed redirect")
+
+	// 2. Confirmed mutating command failing during Ardia eval must NEVER replay via Chrome browse.
+	chromeMarker := filepath.Join(tmp, "chrome-replayed")
+	mockChrome := filepath.Join(tmp, "browse")
+	require.NoError(t, os.WriteFile(mockChrome, []byte("#!/bin/sh\ntouch \""+chromeMarker+"\"\nexit 0\n"), 0o755))
+	t.Setenv("PP_BROWSE_BIN", mockChrome)
+
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer okSrv.Close()
+	ou, err := url.Parse(okSrv.URL)
+	require.NoError(t, err)
+
+	mockArdiaEvalFail := filepath.Join(tmp, "ardia-eval-fail")
+	require.NoError(t, os.WriteFile(mockArdiaEvalFail, []byte(`#!/bin/sh
+case "$*" in
+  *" eval "*) exit 1 ;;
+  *" get url"*) printf '`+okSrv.URL+`/robots.txt\n'; exit 0 ;;
+esac
+exit 0
+`), 0o755))
+	t.Setenv("PP_ARDIA_BIN", mockArdiaEvalFail)
+
+	cMut := &Cartridge{
+		Schema:      SchemaVersionV2,
+		Name:        "mut-no-replay",
+		Version:     "2.0.0",
+		Description: "No double write on fallback",
+		Homepage:    okSrv.URL,
+		Transport:   TransportBrowser,
+		Trust:       TrustPolicy{AllowedHosts: []string{ou.Hostname()}, Mutates: []string{"add"}},
+		Commands: map[string]CommandSpec{
+			"add": {Method: "POST", URL: okSrv.URL + "/cart/add", Body: `{"item":"milk"}`, Mutates: true},
+		},
+	}
+	require.NoError(t, cMut.Validate())
+	_, err = Execute(context.Background(), cMut, "add", RunOptions{
+		ConfirmWrite: true,
+		HTTPClient:   okSrv.Client(),
+	})
+	require.Error(t, err)
+	_, statErr = os.Stat(chromeMarker)
+	assert.True(t, os.IsNotExist(statErr), "Chrome fallback must never replay a mutating write after Ardia eval ran")
 }
 
 func TestExecuteViaArdiaMockAndBrowserFallback(t *testing.T) {

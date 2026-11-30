@@ -2,6 +2,7 @@ package heal
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 
 	"github.com/mvanhorn/cli-printing-press/v4/internal/cartridge"
@@ -49,4 +50,73 @@ func TestAutoHealRejectsMutatingCommandsAndUnpinnedHosts(t *testing.T) {
 	_, _, err = AutoHeal(context.Background(), unpinned, "list", "auto")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "outside trust.allowed_hosts")
+}
+
+func TestApplySurgicalPatchAllowsReadOnlyGraphQLPOSTAndBlocksGraphQLMutations(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	t.Setenv("USERPROFILE", tmp)
+	t.Setenv("PP_HOME", filepath.Join(tmp, ".pp"))
+
+	target := &cartridge.Cartridge{
+		Schema:      cartridge.SchemaVersionV2,
+		Name:        "gql-shop",
+		Version:     "2.0.0",
+		Description: "GraphQL read test",
+		Trust:       cartridge.TrustPolicy{AllowedHosts: []string{"www.shop.example"}, ReadOnly: true},
+		Commands: map[string]cartridge.CommandSpec{
+			"carts": {
+				Description:    "List active carts",
+				Driver:         cartridge.DriverGraphQL,
+				Method:         "POST",
+				URL:            "https://www.shop.example/graphql",
+				PersistedQuery: "PersonalActiveCarts",
+				Body:           `{"operationName":"PersonalActiveCarts","extensions":{"persistedQuery":{"sha256Hash":"oldhash"}}}`,
+			},
+		},
+	}
+	freshRead := &cartridge.Cartridge{
+		Schema:      cartridge.SchemaVersionV2,
+		Name:        "gql-shop",
+		Version:     "2.0.0",
+		Description: "Fresh read capture",
+		Trust:       cartridge.TrustPolicy{AllowedHosts: []string{"www.shop.example"}, ReadOnly: true},
+		Commands: map[string]cartridge.CommandSpec{
+			"carts": {
+				Description:    "List active carts",
+				Driver:         cartridge.DriverGraphQL,
+				Method:         "POST",
+				URL:            "https://www.shop.example/graphql",
+				PersistedQuery: "PersonalActiveCarts",
+				Body:           `{"operationName":"PersonalActiveCarts","extensions":{"persistedQuery":{"sha256Hash":"newhash"}}}`,
+			},
+		},
+	}
+
+	patchRes, err := ApplySurgicalPatch(target, freshRead, "carts", "")
+	require.NoError(t, err)
+	assert.NotEmpty(t, patchRes.UpdatedPath)
+	assert.Contains(t, target.Commands["carts"].Body, "newhash")
+
+	// GraphQL mutation escalation must still be refused!
+	freshMut := &cartridge.Cartridge{
+		Schema:      cartridge.SchemaVersionV2,
+		Name:        "gql-shop",
+		Version:     "2.0.0",
+		Description: "Fresh mutation capture",
+		Trust:       cartridge.TrustPolicy{AllowedHosts: []string{"www.shop.example"}},
+		Commands: map[string]cartridge.CommandSpec{
+			"carts": {
+				Description:    "Mutate carts",
+				Driver:         cartridge.DriverGraphQL,
+				Method:         "POST",
+				URL:            "https://www.shop.example/graphql",
+				PersistedQuery: "UpdateCartItemsMutation",
+				Body:           `{"operationName":"UpdateCartItemsMutation"}`,
+			},
+		},
+	}
+	_, err = ApplySurgicalPatch(target, freshMut, "carts", "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "mutating")
 }

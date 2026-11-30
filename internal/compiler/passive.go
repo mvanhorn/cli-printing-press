@@ -116,14 +116,21 @@ func CompileFromTrace(trace *PassiveTrace, nameOverride, source string) (*Compil
 
 		driver := cartridge.DriverHTTP
 		persistedOp := ""
-		if strings.Contains(strings.ToLower(u.Path), "graphql") && e.RequestBody != "" {
+		gqlQuery := ""
+		scrubbedBody := ""
+		if strings.Contains(strings.ToLower(u.Path), "graphql") && strings.TrimSpace(e.RequestBody) != "" {
 			driver = cartridge.DriverGraphQL
 			var gqlReq struct {
 				OperationName string `json:"operationName"`
+				Query         string `json:"query"`
 			}
-			if json.Unmarshal([]byte(e.RequestBody), &gqlReq) == nil && gqlReq.OperationName != "" {
-				persistedOp = gqlReq.OperationName
+			if json.Unmarshal([]byte(e.RequestBody), &gqlReq) == nil {
+				persistedOp = strings.TrimSpace(gqlReq.OperationName)
+				gqlQuery = strings.TrimSpace(gqlReq.Query)
 			}
+			scrubbedBody = scrubJSONRequestBody(e.RequestBody)
+		} else if (method == "POST" || method == "PUT" || method == "PATCH") && strings.TrimSpace(e.RequestBody) != "" {
+			scrubbedBody = scrubJSONRequestBody(e.RequestBody)
 		}
 
 		cmdName := deriveTraceCommandName(u, persistedOp, method)
@@ -135,7 +142,9 @@ func CompileFromTrace(trace *PassiveTrace, nameOverride, source string) (*Compil
 		if method == "POST" && driver != cartridge.DriverGraphQL {
 			isMut = true
 		}
-		if driver == cartridge.DriverGraphQL && strings.Contains(strings.ToLower(persistedOp), "mutation") {
+		if driver == cartridge.DriverGraphQL &&
+			(strings.Contains(strings.ToLower(persistedOp), "mutation") ||
+				strings.HasPrefix(strings.ToLower(strings.TrimSpace(gqlQuery)), "mutation")) {
 			isMut = true
 		}
 		if isMut {
@@ -147,6 +156,8 @@ func CompileFromTrace(trace *PassiveTrace, nameOverride, source string) (*Compil
 			Driver:         driver,
 			Method:         method,
 			URL:            cleanURL,
+			Body:           scrubbedBody,
+			GraphQLQuery:   gqlQuery,
 			PersistedQuery: persistedOp,
 			Parser:         parser,
 			Mutates:        isMut,
@@ -176,12 +187,19 @@ func CompileFromTrace(trace *PassiveTrace, nameOverride, source string) (*Compil
 		transport = cartridge.TransportBrowser
 	}
 
+	cleanHomepage := ""
+	if strings.TrimSpace(trace.PageURL) != "" {
+		if pu, err := url.Parse(strings.TrimSpace(trace.PageURL)); err == nil && pu.Hostname() != "" {
+			cleanHomepage = scrubTraceURL(pu)
+		}
+	}
+
 	cart := &cartridge.Cartridge{
 		Schema:      cartridge.SchemaVersionV2,
 		Name:        name,
 		Version:     "2.0.0",
 		Description: fmt.Sprintf("Compiled v2 Cartridge for %s", name),
-		Homepage:    trace.PageURL,
+		Homepage:    cleanHomepage,
 		Domains:     allowedHosts,
 		Transport:   transport,
 		Trust: cartridge.TrustPolicy{
@@ -258,10 +276,68 @@ func scrubTraceURL(u *url.URL) string {
 	q := clone.Query()
 	for k := range q {
 		lk := strings.ToLower(k)
-		if strings.Contains(lk, "token") || strings.Contains(lk, "key") || strings.Contains(lk, "secret") || strings.Contains(lk, "auth") || strings.Contains(lk, "sig") {
+		if isSensitiveTraceKey(lk) {
 			q.Del(k)
 		}
 	}
 	clone.RawQuery = q.Encode()
 	return clone.String()
+}
+
+func scrubJSONRequestBody(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		// Non-JSON bodies cannot be safely key-scrubbed; omit rather than risk leaking secrets.
+		return ""
+	}
+	cleaned := scrubJSONValue(parsed)
+	encoded, err := json.Marshal(cleaned)
+	if err != nil {
+		return ""
+	}
+	return string(encoded)
+}
+
+func scrubJSONValue(v any) any {
+	switch typed := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		for k, val := range typed {
+			if isSensitiveTraceKey(strings.ToLower(k)) {
+				continue
+			}
+			out[k] = scrubJSONValue(val)
+		}
+		return out
+	case []any:
+		out := make([]any, 0, len(typed))
+		for _, item := range typed {
+			out = append(out, scrubJSONValue(item))
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func isSensitiveTraceKey(lowerKey string) bool {
+	for _, tok := range []string{
+		"token", "secret", "password", "passwd", "api_key", "apikey",
+		"authorization", "cookie", "session", "csrf", "xsrf", "credit_card",
+		"card_number", "cvv", "ssn", "sig", "signature", "auth",
+	} {
+		if lowerKey == tok || strings.Contains(lowerKey, tok) {
+			// Preserve GraphQL persistedQuery sha256Hash and Instacart inventory/session ids
+			// only when they are not credentials; wait — keep sha256Hash intact.
+			if lowerKey == "sha256hash" {
+				return false
+			}
+			return true
+		}
+	}
+	return false
 }

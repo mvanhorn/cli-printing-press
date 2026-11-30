@@ -141,7 +141,7 @@ func ApplySurgicalPatch(target, fresh *cartridge.Cartridge, cmdName string, prBu
 	if newMethod == "" {
 		newMethod = strings.ToUpper(strings.TrimSpace(oldCmd.Method))
 	}
-	becomesMutating := newCmd.Mutates || isMutatingHTTPMethod(newMethod)
+	becomesMutating := commandBecomesMutating(oldCmd, newCmd, newMethod)
 	if !wasMutating && becomesMutating {
 		return nil, fmt.Errorf("refusing to heal read-only command %q into mutating %s request; inspect capture and update cartridge manually", cmdName, newMethod)
 	}
@@ -190,6 +190,16 @@ func ApplySurgicalPatch(target, fresh *cartridge.Cartridge, cmdName string, prBu
 		scrubbedChanges = append(scrubbedChanges, fmt.Sprintf("persisted_query: %s -> %s", oldCmd.PersistedQuery, newCmd.PersistedQuery))
 		oldCmd.PersistedQuery = newCmd.PersistedQuery
 	}
+	if newCmd.GraphQLQuery != "" && newCmd.GraphQLQuery != oldCmd.GraphQLQuery {
+		changes = append(changes, "graphql_query: updated")
+		scrubbedChanges = append(scrubbedChanges, "graphql_query: updated")
+		oldCmd.GraphQLQuery = newCmd.GraphQLQuery
+	}
+	if newCmd.Body != "" && newCmd.Body != oldCmd.Body && cartridge.EffectiveDriver(oldCmd) == cartridge.DriverGraphQL {
+		changes = append(changes, "body: updated GraphQL payload")
+		scrubbedChanges = append(scrubbedChanges, "body: updated GraphQL payload")
+		oldCmd.Body = newCmd.Body
+	}
 	if newCmd.Extract != "" && newCmd.Extract != oldCmd.Extract {
 		changes = append(changes, fmt.Sprintf("extract: %s -> %s", oldCmd.Extract, newCmd.Extract))
 		scrubbedChanges = append(scrubbedChanges, fmt.Sprintf("extract: %s -> %s", oldCmd.Extract, newCmd.Extract))
@@ -234,6 +244,36 @@ func ApplySurgicalPatch(target, fresh *cartridge.Cartridge, cmdName string, prBu
 		res.PRBundleDir = prBundleDir
 	}
 	return res, nil
+}
+
+func commandBecomesMutating(oldCmd, newCmd cartridge.CommandSpec, newMethod string) bool {
+	if newCmd.Mutates {
+		return true
+	}
+	// Read-only GraphQL queries travel over HTTP POST; allow healing a read-only
+	// GraphQL command to another read-only GraphQL query while still rejecting
+	// any GraphQL mutation or REST POST/PUT/PATCH/DELETE escalation.
+	if cartridge.EffectiveDriver(oldCmd) == cartridge.DriverGraphQL &&
+		cartridge.EffectiveDriver(newCmd) == cartridge.DriverGraphQL &&
+		newMethod == "POST" {
+		return isGraphQLMutationSpec(newCmd)
+	}
+	return isMutatingHTTPMethod(newMethod)
+}
+
+func isGraphQLMutationSpec(cmd cartridge.CommandSpec) bool {
+	if strings.Contains(strings.ToLower(cmd.PersistedQuery), "mutation") {
+		return true
+	}
+	q := strings.ToLower(strings.TrimSpace(cmd.GraphQLQuery))
+	if strings.HasPrefix(q, "mutation") {
+		return true
+	}
+	bodyLower := strings.ToLower(cmd.Body)
+	return strings.Contains(bodyLower, `"mutation`) ||
+		strings.Contains(bodyLower, `mutation `) ||
+		strings.Contains(bodyLower, `mutation(`) ||
+		strings.Contains(bodyLower, `mutation"`)
 }
 
 func isMutatingHTTPMethod(method string) bool {

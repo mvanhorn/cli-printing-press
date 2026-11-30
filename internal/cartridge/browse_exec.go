@@ -73,7 +73,6 @@ func executeViaOpenCodeBrowseSpec(ctx context.Context, c *Cartridge, cmdName str
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 	bodyFilePath := filepath.Join(tmpDir, "body.txt")
 
-	useDocumentDOM := spec.Method == "GET" && (spec.Parser == ParserHTML || spec.Parser == ParserRSC) && spec.NavURL == spec.TargetURL.String()
 	bufKey := fmt.Sprintf("__pp_fetch_%d", time.Now().UnixNano())
 	reqDesc := map[string]any{
 		"origin":        spec.Origin,
@@ -85,7 +84,6 @@ func executeViaOpenCodeBrowseSpec(ctx context.Context, c *Cartridge, cmdName str
 		"allowed_hosts": c.Trust.AllowedHosts,
 		"body_file":     bodyFilePath,
 		"buf_key":       bufKey,
-		"use_dom":       useDocumentDOM,
 	}
 	reqJSON, err := json.Marshal(reqDesc)
 	if err != nil {
@@ -112,14 +110,6 @@ if (!isHostAllowed(landed.hostname, req.allowed_hosts)) {
 const CHUNK = 48000;
 const result = await page.evaluate(async (r) => {
   %s
-  if (r.use_dom) {
-    const text = document.documentElement.outerHTML;
-    if (text.length > 48000 && r.buf_key) {
-      globalThis[r.buf_key] = text;
-      return { status: 200, total: text.length, chunk: text.slice(0, 48000), final_url: location.href };
-    }
-    return { status: 200, text, final_url: location.href };
-  }
   let curURL = r.url;
   let curMethod = r.method || "GET";
   let curHeaders = Object.assign({}, r.headers || {});
