@@ -175,6 +175,7 @@ type ParamSpec struct {
 	Required    bool   `yaml:"required,omitempty" json:"required,omitempty"`
 	Default     string `yaml:"default,omitempty" json:"default,omitempty"`
 	Description string `yaml:"description,omitempty" json:"description,omitempty"`
+	StripRegex  string `yaml:"strip_regex,omitempty" json:"strip_regex,omitempty"`
 }
 
 // LakeProjection maps command output fields into normalized Life Lake columns.
@@ -274,6 +275,13 @@ func (c *Cartridge) Validate() error {
 		}
 		if err := validateExtractRules(cmdName, cmd.ExtractRules); err != nil {
 			return err
+		}
+		for paramName, pSpec := range cmd.Params {
+			if pSpec.StripRegex != "" {
+				if _, err := regexp.Compile(pSpec.StripRegex); err != nil {
+					return fmt.Errorf("command %q param %q invalid strip_regex: %w", cmdName, paramName, err)
+				}
+			}
 		}
 		if len(cmd.Steps) > 0 {
 			for i, step := range cmd.Steps {

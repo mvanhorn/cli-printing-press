@@ -124,7 +124,7 @@ func TestCrossLanguageConformanceFixtures(t *testing.T) {
 	require.NoError(t, cart.Validate())
 
 	res, err := Execute(context.Background(), &cart, "search", RunOptions{
-		Params:  map[string]string{"q": "milk"},
+		Params:  map[string]string{"q": "2% milk"},
 		Compact: true,
 	})
 	require.NoError(t, err)

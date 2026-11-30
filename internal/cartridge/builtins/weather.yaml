@@ -1,7 +1,7 @@
-schema: pp-cartridge/v1
+schema: pp-cartridge/v2
 name: weather
-version: "2.0.0"
-description: Instant local weather forecast and geocoding via Open-Meteo (zero API key, ~120ms).
+version: "2.1.0"
+description: Instant local weather forecast and 1-shot city lookup via Open-Meteo (zero API key, ~120ms).
 category: other
 homepage: https://open-meteo.com
 domains:
@@ -15,6 +15,43 @@ trust:
 auth:
   strategy: none
 commands:
+  city:
+    description: 1-shot weather forecast by city name (geocodes city then fetches Open-Meteo forecast).
+    params:
+      name:
+        type: string
+        required: true
+        description: City or place name (e.g. Bellevue, Seattle, Tokyo)
+      temperature_unit:
+        type: string
+        default: fahrenheit
+    steps:
+      - name: geocode
+        driver: http
+        method: GET
+        url: https://geocoding-api.open-meteo.com/v1/search
+        query:
+          name: "{name}"
+          count: "1"
+          format: json
+        save:
+          lat: "$.results[0].latitude"
+          lon: "$.results[0].longitude"
+      - name: forecast
+        driver: http
+        method: GET
+        url: https://api.open-meteo.com/v1/forecast
+        query:
+          latitude: "{lat}"
+          longitude: "{lon}"
+          current: "temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code"
+          daily: "temperature_2m_max,temperature_2m_min,precipitation_probability_max"
+          temperature_unit: "{temperature_unit}"
+          timezone: auto
+    compact_fields:
+      - timezone
+      - current
+      - daily
   geocode:
     description: Resolve a city name to latitude and longitude.
     driver: http
@@ -66,3 +103,4 @@ commands:
       - timezone
       - current
       - daily
+    sync_default: true

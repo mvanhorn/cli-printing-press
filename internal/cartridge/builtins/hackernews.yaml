@@ -10,6 +10,7 @@ domains:
 trust:
   allowed_hosts:
     - hn.algolia.com
+    - news.ycombinator.com
   read_only: true
 auth:
   strategy: none

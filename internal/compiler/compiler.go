@@ -62,9 +62,18 @@ func CompileFromSpecFile(specPath, nameOverride string) (*CompileResult, error) 
 	if spec.LooksLikeInternalYAML(raw) {
 		apiSpec, err = spec.Parse(specPath)
 	} else {
-		apiSpec, err = openapi.ParseFile(specPath)
-		if err != nil {
-			apiSpec, err = spec.Parse(specPath)
+		var openAPIErr error
+		apiSpec, openAPIErr = openapi.ParseFile(specPath)
+		if openAPIErr != nil {
+			var specErr error
+			apiSpec, specErr = spec.Parse(specPath)
+			if specErr != nil {
+				if looksLikeOpenAPISpec(raw) {
+					err = openAPIErr
+				} else {
+					err = specErr
+				}
+			}
 		}
 	}
 	if err != nil {
@@ -79,6 +88,18 @@ func CompileFromSpecFile(specPath, nameOverride string) (*CompileResult, error) 
 	}
 	res.ElapsedMS = time.Since(start).Milliseconds()
 	return res, nil
+}
+
+func looksLikeOpenAPISpec(raw []byte) bool {
+	head := string(raw)
+	if len(head) > 2048 {
+		head = head[:2048]
+	}
+	lower := strings.ToLower(head)
+	return strings.Contains(lower, "openapi:") ||
+		strings.Contains(lower, `"openapi"`) ||
+		strings.Contains(lower, "swagger:") ||
+		strings.Contains(lower, `"swagger"`)
 }
 
 // ArdiaRecordOptions configures background HAR capture through Ardia Browser

@@ -260,9 +260,9 @@ test("conformance: multi-step execution, compaction, mutation gate, and auto-hea
     return { status: 404, body: "not found" };
   };
 
-  // Multi-step chain + compact projection.
+  // Multi-step chain + strip_regex param sanitization + compact projection.
   const res = await executeCartridge(cart, "search", {
-    params: { q: "milk" },
+    params: { q: "2% milk" },
     compact: true,
     transport: mockTransport,
   });

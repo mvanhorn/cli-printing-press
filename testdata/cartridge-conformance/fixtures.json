@@ -20,7 +20,7 @@
     }
   },
   "html_fixture": {
-    "raw": "<html><body><div class=\"order-card\" data-order-id=\"112-1234567-8901234\"><span class=\"order-total\">$42.99</span><a class=\"item-link\" href=\"/dp/B09TEST\">USB-C Cable</a></div><div class=\"order-card\" data-order-id=\"112-9999999-1111111\"><span class=\"order-total\">$19.50</span><a class=\"item-link\" href=\"/dp/B08OTHER\">Coffee Filters</a></div></body></html>",
+    "raw": "<html><body><div class=\"order-card\" data-order-id=\"112-1234567-8901234\"><span class=\"order-total\">$42.99</span><a class=\"item-link\" href=\"/dp/B09TEST\"><img src=\"/thumb.jpg\"/></a><a class=\"item-link\" href=\"/dp/B09TEST\">USB-C Cable</a></div><div class=\"order-card\" data-order-id=\"112-9999999-1111111\"><span class=\"order-total\">$19.50</span><a class=\"item-link\" href=\"/dp/B08OTHER\">Coffee Filters</a></div></body></html>",
     "rules": {
       "item_selector": "div.order-card",
       "fields": {
@@ -82,7 +82,7 @@
         "description": "Resolve shop id then search products",
         "params": {
           "store": { "type": "string", "default": "costco" },
-          "q": { "type": "string", "required": true }
+          "q": { "type": "string", "required": true, "strip_regex": "(?i)\\b\\d+(?:\\.\\d+)?%\\s*" }
         },
         "steps": [
           {

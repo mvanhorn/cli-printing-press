@@ -121,9 +121,29 @@ func TestRunPersistsMeasuredBenchmarkAndLookupFindsIt(t *testing.T) {
 			"list": {Method: "GET", URL: errSrv.URL + "/items", Extract: "$.items[*]"},
 		},
 	}
-	resolved, err := resolveBenchURL(cBadHome, cBadHome.Commands["list"])
+	resolved, err := resolveBenchURL(cBadHome, cBadHome.Commands["list"], nil)
 	require.NoError(t, err)
 	assert.Equal(t, errSrv.URL+"/items", resolved, "disallowed Homepage must never be chosen as benchmark URL")
+
+	// 1b. Template placeholders in command URL are expanded from defaults/provided params.
+	cTempl := &cartridge.Cartridge{
+		Schema: cartridge.SchemaVersionV2,
+		Name:   "templ-bench",
+		Trust:  cartridge.TrustPolicy{AllowedHosts: []string{eu.Hostname()}, ReadOnly: true},
+		Commands: map[string]cartridge.CommandSpec{
+			"scores": {
+				Method: "GET",
+				URL:    errSrv.URL + "/{sport}/{league}",
+				Params: map[string]cartridge.ParamSpec{
+					"sport":  {Default: "basketball"},
+					"league": {Default: "nba"},
+				},
+			},
+		},
+	}
+	expanded, err := resolveBenchURL(cTempl, cTempl.Commands["scores"], nil)
+	require.NoError(t, err)
+	assert.Equal(t, errSrv.URL+"/basketball/nba", expanded)
 
 	// 2. HTTP 404 baseline fails instead of saving error page metrics.
 	c404 := &cartridge.Cartridge{

@@ -340,6 +340,13 @@ func resolveParams(cmd CommandSpec, provided map[string]string) (map[string]stri
 		if val == "" && spec.Default != "" {
 			val = spec.Default
 		}
+		if val != "" && spec.StripRegex != "" {
+			re, err := regexp.Compile(spec.StripRegex)
+			if err != nil {
+				return nil, fmt.Errorf("compiling strip_regex for param %q: %w", name, err)
+			}
+			val = collapseWhitespace(re.ReplaceAllString(val, " "))
+		}
 		resolved[name] = val
 		if spec.Required && val == "" {
 			return nil, fmt.Errorf("missing required parameter --param %s=<value>", name)

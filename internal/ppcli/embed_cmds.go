@@ -103,7 +103,7 @@ func newConvertLibraryCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&outDir, "out", "./cartridges-out", "Directory to write signed Cartridges and cartridges.json")
+	cmd.Flags().StringVarP(&outDir, "out", "o", "./cartridges-out", "Directory to write signed Cartridges and cartridges.json")
 	cmd.Flags().StringSliceVar(&apps, "apps", nil, "Optional comma-separated subset of app names to convert")
 	cmd.Flags().IntVar(&limit, "limit", 0, "Maximum number of apps to convert (0 = all)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output as JSON")

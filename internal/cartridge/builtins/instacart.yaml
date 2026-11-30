@@ -49,6 +49,7 @@ commands:
         type: string
         required: true
         description: Product search query (e.g. "2% milk", "organic eggs")
+        strip_regex: '(?i)\b\d+(?:\.\d+)?%\s*'
       postal_code:
         type: string
         default: "98004"

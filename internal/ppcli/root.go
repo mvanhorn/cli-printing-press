@@ -47,11 +47,12 @@ func Execute() error {
 // NewRootCommand builds the complete `pp` Cobra command tree.
 func NewRootCommand() *cobra.Command {
 	root := &cobra.Command{
-		Use:          "pp",
-		Short:        "Printing Press 2.0 — Turn any app or website into a 50ms local tool for your agent",
-		Long:         "Printing Press 2.0: Skip pixels on repeat work. Route URLs to 150ms local Cartridges and 616+ zero-Go prebuilt CLIs, compile new websites via Ardia/HAR in seconds, query your unified local Life Lake, audit MCP trust, and auto-heal drifted endpoints.",
-		SilenceUsage: true,
-		Version:      version.Version,
+		Use:           "pp",
+		Short:         "Printing Press 2.0 — Turn any app or website into a 50ms local tool for your agent",
+		Long:          "Printing Press 2.0: Skip pixels on repeat work. Route URLs to 150ms local Cartridges and 616+ zero-Go prebuilt CLIs, compile new websites via Ardia/HAR in seconds, query your unified local Life Lake, audit MCP trust, and auto-heal drifted endpoints.",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		Version:       version.Version,
 	}
 	root.SetVersionTemplate("pp {{.Version}} (Printing Press 2.0)\n")
 
@@ -1016,7 +1017,11 @@ func newMCPCmd() *cobra.Command {
 				Registry: reg,
 				Journal:  journal,
 			}
-			return srv.ServeStdio(cmd.Context(), cmd.InOrStdin(), cmd.OutOrStdout())
+			err = srv.ServeStdio(cmd.Context(), cmd.InOrStdin(), cmd.OutOrStdout())
+			if errors.Is(err, context.Canceled) {
+				return nil
+			}
+			return err
 		},
 	}
 }

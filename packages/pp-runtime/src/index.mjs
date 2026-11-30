@@ -72,6 +72,19 @@ export function validateCartridge(c) {
     throw new ExecError({ code: 2, errorClass: "usage", message: "cartridge must define at least one command" });
   }
   for (const [cmdName, cmd] of Object.entries(c.commands)) {
+    for (const [paramName, pSpec] of Object.entries(cmd.params || {})) {
+      if (pSpec?.strip_regex) {
+        try {
+          compileSharedRegex(pSpec.strip_regex, "g");
+        } catch (err) {
+          throw new ExecError({
+            code: 2,
+            errorClass: "usage",
+            message: `command ${cmdName} param ${paramName} invalid strip_regex: ${err.message}`,
+          });
+        }
+      }
+    }
     if (Array.isArray(cmd.steps) && cmd.steps.length > 0) {
       for (let i = 0; i < cmd.steps.length; i++) {
         validateURLHost(c, `${cmdName}.${cmd.steps[i].name || `step[${i}]`}`, cmd.steps[i].url);
@@ -537,15 +550,22 @@ function applyFieldRegex(input, rule) {
 function extractHTMLFields(scope, fields) {
   const row = {};
   for (const [name, rule] of Object.entries(fields)) {
-    let target = scope;
+    let candidates = [scope];
     if (rule.selector && rule.selector.trim()) {
       const hits = querySelectorAll(scope, rule.selector);
       if (hits.length === 0) continue;
-      target = hits[0];
+      candidates = hits;
     }
-    let val = rule.attr ? target.attrs[rule.attr.toLowerCase()] || "" : nodeText(target);
-    if (rule.trim !== false) val = collapseWhitespace(val);
-    if (rule.regex) val = applyFieldRegex(val, rule);
+    let val = "";
+    for (const target of candidates) {
+      let cand = rule.attr ? target.attrs[rule.attr.toLowerCase()] || "" : nodeText(target);
+      if (rule.trim !== false) cand = collapseWhitespace(cand);
+      if (rule.regex) cand = applyFieldRegex(cand, rule);
+      if (cand) {
+        val = cand;
+        break;
+      }
+    }
     if (!val) continue;
     if (rule.prefix && !val.startsWith("http://") && !val.startsWith("https://")) {
       val = rule.prefix + val;
@@ -681,6 +701,10 @@ function resolveParams(cmd, provided = {}) {
   for (const [name, spec] of Object.entries(cmd.params || {})) {
     let val = String(resolved[name] ?? "").trim();
     if (!val && spec.default) val = String(spec.default);
+    if (val && spec.strip_regex) {
+      const re = compileSharedRegex(spec.strip_regex, "g");
+      val = collapseWhitespace(val.replace(re, " "));
+    }
     resolved[name] = val;
     if (spec.required && !val) {
       throw new ExecError({
