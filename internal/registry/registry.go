@@ -503,6 +503,9 @@ var cartridgeIntentAliases = map[string][]string{
 	"weather":         {"weather", "forecast", "temperature"},
 	"github-trending": {"github trending", "trending repos", "trending repositories"},
 	"chrome-history":  {"chrome history", "browser history", "visited pages"},
+	"techmeme":        {"techmeme", "tech news"},
+	"digg":            {"digg", "di.gg"},
+	"amazon-orders":   {"amazon orders", "amazon packages", "my amazon order"},
 }
 
 func splitIntentTokens(s string) []string {

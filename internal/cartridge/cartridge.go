@@ -8,14 +8,40 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 )
 
+// ParserType selects how raw HTTP or browser response bodies are parsed into
+// structured JSON data before `extract` and `compact_fields` run.
+type ParserType string
+
+const (
+	ParserAuto ParserType = ""
+	ParserJSON ParserType = "json"
+	ParserRSS  ParserType = "rss"
+	ParserHTML ParserType = "html"
+	ParserRSC  ParserType = "rsc"
+	ParserText ParserType = "text"
+)
+
+// TransportMode selects how HTTP and GraphQL commands are transported.
+type TransportMode string
+
+const (
+	TransportAuto    TransportMode = ""
+	TransportHTTP    TransportMode = "http"
+	TransportBrowser TransportMode = "browser"
+	TransportArdia   TransportMode = "ardia"
+	TransportBrowse  TransportMode = "browse"
+)
+
 const (
 	SchemaVersionV1 = "pp-cartridge/v1"
+	SchemaVersionV2 = "pp-cartridge/v2"
 
 	DriverHTTP         = "http"
 	DriverGraphQL      = "graphql"
@@ -42,6 +68,7 @@ type Cartridge struct {
 	Category    string                 `yaml:"category,omitempty" json:"category,omitempty"`
 	Homepage    string                 `yaml:"homepage,omitempty" json:"homepage,omitempty"`
 	Domains     []string               `yaml:"domains,omitempty" json:"domains,omitempty"`
+	Transport   TransportMode          `yaml:"transport,omitempty" json:"transport,omitempty"`
 	Trust       TrustPolicy            `yaml:"trust" json:"trust"`
 	Auth        AuthConfig             `yaml:"auth,omitempty" json:"auth,omitzero"`
 	Commands    map[string]CommandSpec `yaml:"commands" json:"commands"`
@@ -73,6 +100,7 @@ type AuthConfig struct {
 type CommandSpec struct {
 	Description    string               `yaml:"description" json:"description"`
 	Driver         string               `yaml:"driver,omitempty" json:"driver,omitempty"`
+	Transport      TransportMode        `yaml:"transport,omitempty" json:"transport,omitempty"`
 	Method         string               `yaml:"method,omitempty" json:"method,omitempty"`
 	URL            string               `yaml:"url,omitempty" json:"url,omitempty"`
 	Headers        map[string]string    `yaml:"headers,omitempty" json:"headers,omitempty"`
@@ -80,7 +108,10 @@ type CommandSpec struct {
 	Body           string               `yaml:"body,omitempty" json:"body,omitempty"`
 	GraphQLQuery   string               `yaml:"graphql_query,omitempty" json:"graphql_query,omitempty"`
 	PersistedQuery string               `yaml:"persisted_query,omitempty" json:"persisted_query,omitempty"`
+	Parser         ParserType           `yaml:"parser,omitempty" json:"parser,omitempty"`
 	Extract        string               `yaml:"extract,omitempty" json:"extract,omitempty"`
+	ExtractRules   *ExtractRules        `yaml:"extract_rules,omitempty" json:"extract_rules,omitempty"`
+	Steps          []StepSpec           `yaml:"steps,omitempty" json:"steps,omitempty"`
 	CompactFields  []string             `yaml:"compact_fields,omitempty" json:"compact_fields,omitempty"`
 	Params         map[string]ParamSpec `yaml:"params,omitempty" json:"params,omitempty"`
 	Mutates        bool                 `yaml:"mutates,omitempty" json:"mutates,omitempty"`
@@ -96,6 +127,46 @@ type CommandSpec struct {
 
 	// LakeProjection maps extracted rows into the unified ~/.pp/lake.db FTS5 store.
 	LakeProjection *LakeProjection `yaml:"lake_projection,omitempty" json:"lake_projection,omitempty"`
+}
+
+// StepSpec defines one step in a multi-step Cartridge v2 command chain.
+// Saved variables from earlier steps are bound into `{var}` templates for later steps.
+type StepSpec struct {
+	Name           string            `yaml:"name,omitempty" json:"name,omitempty"`
+	Driver         string            `yaml:"driver,omitempty" json:"driver,omitempty"`
+	Transport      TransportMode     `yaml:"transport,omitempty" json:"transport,omitempty"`
+	Method         string            `yaml:"method,omitempty" json:"method,omitempty"`
+	URL            string            `yaml:"url" json:"url"`
+	Headers        map[string]string `yaml:"headers,omitempty" json:"headers,omitempty"`
+	Query          map[string]string `yaml:"query,omitempty" json:"query,omitempty"`
+	Body           string            `yaml:"body,omitempty" json:"body,omitempty"`
+	GraphQLQuery   string            `yaml:"graphql_query,omitempty" json:"graphql_query,omitempty"`
+	PersistedQuery string            `yaml:"persisted_query,omitempty" json:"persisted_query,omitempty"`
+	Parser         ParserType        `yaml:"parser,omitempty" json:"parser,omitempty"`
+	Extract        string            `yaml:"extract,omitempty" json:"extract,omitempty"`
+	ExtractRules   *ExtractRules     `yaml:"extract_rules,omitempty" json:"extract_rules,omitempty"`
+	Save           map[string]string `yaml:"save,omitempty" json:"save,omitempty"`
+	SaveRegex      map[string]string `yaml:"save_regex,omitempty" json:"save_regex,omitempty"`
+	Optional       bool              `yaml:"optional,omitempty" json:"optional,omitempty"`
+}
+
+// ExtractRules configures structured extraction for html, rsc, rss, or text parsers.
+type ExtractRules struct {
+	ItemSelector string               `yaml:"item_selector,omitempty" json:"item_selector,omitempty"`
+	Regex        string               `yaml:"regex,omitempty" json:"regex,omitempty"`
+	RSCKey       string               `yaml:"rsc_key,omitempty" json:"rsc_key,omitempty"`
+	Fields       map[string]FieldRule `yaml:"fields,omitempty" json:"fields,omitempty"`
+}
+
+// FieldRule extracts a single named field from an HTML element, RSC object, or text body.
+type FieldRule struct {
+	Selector string `yaml:"selector,omitempty" json:"selector,omitempty"`
+	Attr     string `yaml:"attr,omitempty" json:"attr,omitempty"`
+	Regex    string `yaml:"regex,omitempty" json:"regex,omitempty"`
+	Group    int    `yaml:"group,omitempty" json:"group,omitempty"`
+	Path     string `yaml:"path,omitempty" json:"path,omitempty"`
+	Prefix   string `yaml:"prefix,omitempty" json:"prefix,omitempty"`
+	Trim     *bool  `yaml:"trim,omitempty" json:"trim,omitempty"`
 }
 
 // ParamSpec declares a typed CLI/MCP parameter for a cartridge command.
@@ -151,16 +222,39 @@ func (c *Cartridge) MarshalYAML() ([]byte, error) {
 	return yaml.Marshal(c)
 }
 
-// Validate enforces structural, driver, and host-allowlist invariants.
+// IsValidParser reports whether p is a supported response parser mode.
+func IsValidParser(p ParserType) bool {
+	switch ParserType(strings.ToLower(strings.TrimSpace(string(p)))) {
+	case ParserAuto, ParserJSON, ParserRSS, ParserHTML, ParserRSC, ParserText:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidTransport reports whether t is a supported transport mode.
+func IsValidTransport(t TransportMode) bool {
+	switch TransportMode(strings.ToLower(strings.TrimSpace(string(t)))) {
+	case TransportAuto, TransportHTTP, TransportBrowser, TransportArdia, TransportBrowse:
+		return true
+	default:
+		return false
+	}
+}
+
+// Validate enforces structural, driver, parser, transport, and host-allowlist invariants.
 func (c *Cartridge) Validate() error {
-	if c.Schema != SchemaVersionV1 {
-		return fmt.Errorf("unsupported cartridge schema %q (expected %q)", c.Schema, SchemaVersionV1)
+	if c.Schema != SchemaVersionV1 && c.Schema != SchemaVersionV2 {
+		return fmt.Errorf("unsupported cartridge schema %q (expected %q or %q)", c.Schema, SchemaVersionV1, SchemaVersionV2)
 	}
 	if strings.TrimSpace(c.Name) == "" {
 		return errors.New("cartridge name is required")
 	}
 	if strings.ContainsAny(c.Name, "/\\ \t\n") {
 		return fmt.Errorf("invalid cartridge name %q", c.Name)
+	}
+	if !IsValidTransport(c.Transport) {
+		return fmt.Errorf("unsupported cartridge transport %q", c.Transport)
 	}
 	if len(c.Commands) == 0 {
 		return errors.New("cartridge must define at least one command")
@@ -172,18 +266,51 @@ func (c *Cartridge) Validate() error {
 		}
 	}
 	for cmdName, cmd := range c.Commands {
+		if !IsValidTransport(cmd.Transport) {
+			return fmt.Errorf("command %q has unsupported transport %q", cmdName, cmd.Transport)
+		}
+		if !IsValidParser(cmd.Parser) {
+			return fmt.Errorf("command %q has unsupported parser %q", cmdName, cmd.Parser)
+		}
+		if err := validateExtractRules(cmdName, cmd.ExtractRules); err != nil {
+			return err
+		}
+		if len(cmd.Steps) > 0 {
+			for i, step := range cmd.Steps {
+				label := step.Name
+				if label == "" {
+					label = fmt.Sprintf("step[%d]", i)
+				}
+				stepDriver := EffectiveStepDriver(step)
+				if stepDriver != DriverHTTP && stepDriver != DriverGraphQL {
+					return fmt.Errorf("command %q %s has unsupported step driver %q (expected http or graphql)", cmdName, label, stepDriver)
+				}
+				if !IsValidTransport(step.Transport) {
+					return fmt.Errorf("command %q %s has unsupported transport %q", cmdName, label, step.Transport)
+				}
+				if !IsValidParser(step.Parser) {
+					return fmt.Errorf("command %q %s has unsupported parser %q", cmdName, label, step.Parser)
+				}
+				if err := c.validateCommandURL(fmt.Sprintf("%s.%s", cmdName, label), step.URL); err != nil {
+					return err
+				}
+				if err := validateExtractRules(fmt.Sprintf("%s.%s", cmdName, label), step.ExtractRules); err != nil {
+					return err
+				}
+				for k, pattern := range step.SaveRegex {
+					if _, err := regexp.Compile(pattern); err != nil {
+						return fmt.Errorf("command %q %s save_regex[%q] invalid regex: %w", cmdName, label, k, err)
+					}
+				}
+			}
+			continue
+		}
+
 		driver := EffectiveDriver(cmd)
 		switch driver {
 		case DriverHTTP, DriverGraphQL:
-			if strings.TrimSpace(cmd.URL) == "" {
-				return fmt.Errorf("command %q requires url", cmdName)
-			}
-			u, err := url.Parse(cmd.URL)
-			if err != nil || u.Hostname() == "" {
-				return fmt.Errorf("command %q has invalid url %q", cmdName, cmd.URL)
-			}
-			if !c.HostAllowed(u.Hostname()) {
-				return fmt.Errorf("command %q target host %q is not in trust.allowed_hosts", cmdName, u.Hostname())
+			if err := c.validateCommandURL(cmdName, cmd.URL); err != nil {
+				return err
 			}
 		case DriverLocalSQLite:
 			if strings.TrimSpace(cmd.DBPath) == "" || strings.TrimSpace(cmd.SQL) == "" {
@@ -204,12 +331,59 @@ func (c *Cartridge) Validate() error {
 	return nil
 }
 
+func (c *Cartridge) validateCommandURL(label, rawURL string) error {
+	if strings.TrimSpace(rawURL) == "" {
+		return fmt.Errorf("command %q requires url", label)
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Hostname() == "" {
+		return fmt.Errorf("command %q has invalid url %q", label, rawURL)
+	}
+	if !c.HostAllowed(u.Hostname()) {
+		return fmt.Errorf("command %q target host %q is not in trust.allowed_hosts", label, u.Hostname())
+	}
+	return nil
+}
+
+func validateExtractRules(label string, rules *ExtractRules) error {
+	if rules == nil {
+		return nil
+	}
+	if rules.Regex != "" {
+		if _, err := regexp.Compile(rules.Regex); err != nil {
+			return fmt.Errorf("command %q extract_rules.regex invalid: %w", label, err)
+		}
+	}
+	for fieldName, rule := range rules.Fields {
+		if rule.Regex != "" {
+			if _, err := regexp.Compile(rule.Regex); err != nil {
+				return fmt.Errorf("command %q extract_rules.fields[%q].regex invalid: %w", label, fieldName, err)
+			}
+		}
+	}
+	return nil
+}
+
 // EffectiveDriver returns the normalized driver name for a command.
 func EffectiveDriver(cmd CommandSpec) string {
 	if strings.TrimSpace(cmd.Driver) != "" {
 		return strings.ToLower(strings.TrimSpace(cmd.Driver))
 	}
+	if len(cmd.Steps) > 0 {
+		return EffectiveStepDriver(cmd.Steps[len(cmd.Steps)-1])
+	}
 	if cmd.GraphQLQuery != "" || cmd.PersistedQuery != "" {
+		return DriverGraphQL
+	}
+	return DriverHTTP
+}
+
+// EffectiveStepDriver returns the normalized driver name for a multi-step entry.
+func EffectiveStepDriver(step StepSpec) string {
+	if strings.TrimSpace(step.Driver) != "" {
+		return strings.ToLower(strings.TrimSpace(step.Driver))
+	}
+	if step.GraphQLQuery != "" || step.PersistedQuery != "" {
 		return DriverGraphQL
 	}
 	return DriverHTTP

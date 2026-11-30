@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/mvanhorn/cli-printing-press/v4/internal/cartridge"
+	"github.com/mvanhorn/cli-printing-press/v4/internal/heal"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/lake"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/registry"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/sessionbridge"
@@ -169,6 +170,8 @@ func toolDefinitions() []map[string]any {
 					"dry_run":          map[string]any{"type": "boolean", "description": "Preview request without executing"},
 					"confirm_mutation": map[string]any{"type": "boolean", "description": "Explicitly confirm a mutating command"},
 					"via_browse":       map[string]any{"type": "boolean", "description": "Execute HTTP/GraphQL cartridge inside Google Chrome via OpenCode browse (uses Chrome session without exporting cookies)"},
+					"transport":        map[string]any{"type": "string", "description": "Optional transport override: http, browser (auto Ardia/Chrome), ardia, or browse"},
+					"no_auto_heal":     map[string]any{"type": "boolean", "description": "Disable single-shot automatic self-healing on read-only drift"},
 				},
 				"required": []string{"app", "command"},
 			},
@@ -257,6 +260,20 @@ func (s *Server) handleToolCall(ctx context.Context, req rpcRequest) rpcResponse
 					params[k] = fmt.Sprint(v)
 				}
 			}
+			transport := cartridge.TransportMode(strings.ToLower(strings.TrimSpace(stringArg(call.Arguments, "transport"))))
+			if !cartridge.IsValidTransport(transport) {
+				err = &cartridge.ExecError{
+					Code:    cartridge.ExitUsage,
+					Class:   cartridge.ClassUsage,
+					Message: fmt.Sprintf("invalid transport %q (expected http, browser, ardia, or browse)", transport),
+				}
+				break
+			}
+			noAutoHeal := boolArg(call.Arguments, "no_auto_heal")
+			var autoHealFn cartridge.AutoHealFunc
+			if !noAutoHeal {
+				autoHealFn = heal.NewAutoHealCallback("auto")
+			}
 			payload, err = cartridge.Execute(ctx, cart, cmdName, cartridge.RunOptions{
 				Params:       params,
 				Compact:      compact,
@@ -264,6 +281,9 @@ func (s *Server) handleToolCall(ctx context.Context, req rpcRequest) rpcResponse
 				DryRun:       dryRun,
 				ConfirmWrite: confirmMut,
 				ViaBrowse:    boolArg(call.Arguments, "via_browse"),
+				ViaTransport: transport,
+				NoAutoHeal:   noAutoHeal,
+				AutoHeal:     autoHealFn,
 				Journal:      s.Journal,
 			})
 		} else if binPath, ok := registry.InstalledBinaryPath(app); ok {

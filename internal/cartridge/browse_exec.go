@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -49,114 +48,18 @@ const isHostAllowed = (host, allowed) => {
   return false;
 };`
 
-// executeViaOpenCodeBrowse runs an HTTP or GraphQL Cartridge command inside
-// the user's real Google Chrome session via OpenCode `browse execute` (zero
-// Keychain prompts, zero Chrome 144 remote-debugging popups, zero DOM clicking).
-func executeViaOpenCodeBrowse(ctx context.Context, c *Cartridge, cmdName string, cmd CommandSpec, params map[string]string, opts RunOptions) (any, int, string, error) {
-	rawURL := renderTemplate(cmd.URL, params, true)
-	parsedURL, err := url.Parse(rawURL)
-	if err != nil || parsedURL.Hostname() == "" {
-		return nil, 0, "", &ExecError{Code: ExitUsage, Class: ClassUsage, Message: fmt.Sprintf("invalid rendered url %q", rawURL)}
-	}
-	if !c.HostAllowed(parsedURL.Hostname()) {
-		return nil, 0, "", &ExecError{
-			Code:    ExitUsage,
-			Class:   ClassBlocked,
-			Message: fmt.Sprintf("outbound host %q blocked by trust.allowed_hosts (%v)", parsedURL.Hostname(), c.Trust.AllowedHosts),
-		}
+// executeViaOpenCodeBrowseSpec runs a pre-rendered httpRequestSpec inside the
+// user's real Google Chrome session via OpenCode `browse execute` and returns
+// the raw response body bytes so v2 parsers (JSON, RSS, HTML, RSC) run uniformly.
+func executeViaOpenCodeBrowseSpec(ctx context.Context, c *Cartridge, cmdName string, spec *httpRequestSpec, opts RunOptions) ([]byte, int, string, error) {
+	if err := validateBrowserAuthStrategy(c, cmdName); err != nil {
+		return nil, 0, "", err
 	}
 
-	q := parsedURL.Query()
-	for k, v := range cmd.Query {
-		rendered := renderTemplate(v, params, false)
-		if rendered != "" {
-			q.Set(k, rendered)
-		}
-	}
-	parsedURL.RawQuery = q.Encode()
-
-	method := strings.ToUpper(strings.TrimSpace(cmd.Method))
-	if method == "" {
-		if EffectiveDriver(cmd) == DriverGraphQL {
-			method = "POST"
-		} else {
-			method = "GET"
-		}
-	}
-
-	headers := map[string]string{
-		"Accept": "application/json, text/plain;q=0.9, */*;q=0.1",
-	}
-	var bodyStr string
-	if EffectiveDriver(cmd) == DriverGraphQL {
-		payload := map[string]any{"variables": params}
-		if cmd.GraphQLQuery != "" {
-			payload["query"] = cmd.GraphQLQuery
-		}
-		if cmd.PersistedQuery != "" {
-			payload["operationName"] = cmd.PersistedQuery
-		}
-		encoded, mErr := json.Marshal(payload)
-		if mErr != nil {
-			return nil, 0, "", mErr
-		}
-		bodyStr = string(encoded)
-		headers["Content-Type"] = "application/json"
-	} else if strings.TrimSpace(cmd.Body) != "" {
-		bodyStr = renderTemplate(cmd.Body, params, false)
-		headers["Content-Type"] = "application/json"
-	}
-	for k, v := range cmd.Headers {
-		headers[k] = renderTemplate(v, params, false)
-	}
-
-	origin := parsedURL.Scheme + "://" + parsedURL.Host
-	homepageAllowed := false
-	if c.Homepage != "" {
-		if hu, herr := url.Parse(c.Homepage); herr == nil && hu.Hostname() != "" && c.HostAllowed(hu.Hostname()) {
-			origin = hu.Scheme + "://" + hu.Host
-			homepageAllowed = true
-		}
-	}
-	navURL := origin
-	if !homepageAllowed && method == "GET" {
-		// API-only hosts (e.g. site.api.espn.com) often block bare "/" with a WAF
-		// 403 while allowing the actual GET endpoint URL.
-		navURL = parsedURL.String()
-	}
-
-	authStrategy := strings.ToLower(strings.TrimSpace(c.Auth.Strategy))
-	switch authStrategy {
-	case "", AuthStrategyNone, AuthStrategyBrowserCookie, AuthStrategyAgentCookie:
-		// Chrome supplies session cookies internally via credentials: "include"
-		// without ever placing secrets into subprocess arguments.
-	case AuthStrategyEnvBearer, AuthStrategyEnvAPIKey, AuthStrategyHeader, AuthStrategyOnePassword:
-		return nil, 0, "", &ExecError{
-			Code:    ExitUsage,
-			Class:   ClassUsage,
-			Message: fmt.Sprintf("auth strategy %q is not supported with --via browse (direct credentials must not be passed through browser CLI arguments)", c.Auth.Strategy),
-			Hint:    fmt.Sprintf("omit --via browse so `pp run %s %s` sends configured credentials directly over TLS", c.Name, cmdName),
-		}
-	default:
-		return nil, 0, "", &ExecError{
-			Code:    ExitUsage,
-			Class:   ClassUsage,
-			Message: fmt.Sprintf("unsupported auth strategy %q for --via browse", c.Auth.Strategy),
-		}
-	}
-
+	const authSource = "opencode-browse"
 	if opts.DryRun {
-		return map[string]any{
-			"transport":     "opencode-browse-fetch",
-			"origin":        origin,
-			"method":        method,
-			"url":           parsedURL.String(),
-			"allowed_hosts": c.Trust.AllowedHosts,
-			"auth_strategy": c.Auth.Strategy,
-		}, 0, "opencode-browse", nil
+		return nil, 0, authSource, nil
 	}
-
-	authSource := "opencode-browse"
 
 	browseBin, err := findOpenCodeBrowseBinary()
 	if err != nil {
@@ -172,12 +75,12 @@ func executeViaOpenCodeBrowse(ctx context.Context, c *Cartridge, cmdName string,
 
 	bufKey := fmt.Sprintf("__pp_fetch_%d", time.Now().UnixNano())
 	reqDesc := map[string]any{
-		"origin":        origin,
-		"nav_url":       navURL,
-		"url":           parsedURL.String(),
-		"method":        method,
-		"headers":       headers,
-		"body":          bodyStr,
+		"origin":        spec.Origin,
+		"nav_url":       spec.NavURL,
+		"url":           spec.TargetURL.String(),
+		"method":        spec.Method,
+		"headers":       spec.Headers,
+		"body":          spec.Body,
 		"allowed_hosts": c.Trust.AllowedHosts,
 		"body_file":     bodyFilePath,
 		"buf_key":       bufKey,
@@ -360,43 +263,10 @@ return result;`, string(escapedJSON), jsHostAllowedHelper, jsHostAllowedHelper)
 		bodyText = string(rawFile)
 	}
 
-	switch {
-	case status == 401 || status == 403:
-		return nil, status, authSource, &ExecError{
-			Code:       ExitAuth,
-			HTTPStatus: status,
-			Class:      ClassAuthError,
-			Message:    fmt.Sprintf("HTTP %d from %s via Chrome browse fetch", status, parsedURL.Hostname()),
-			Hint:       "sign in to " + origin + " in Google Chrome, then retry",
-			Handoff: &HandoffHint{
-				Action:     "sign_in",
-				URL:        origin,
-				BrowserCmd: fmt.Sprintf("browse navigate %s", origin),
-				Reason:     fmt.Sprintf("HTTP %d from %s - sign in inside Chrome", status, parsedURL.Hostname()),
-				ResumeCmd:  fmt.Sprintf("pp run %s %s --via browse", c.Name, cmdName),
-			},
-		}
-	case status == 429:
-		return nil, status, authSource, &ExecError{
-			Code:       ExitRateLimited,
-			HTTPStatus: status,
-			Class:      ClassRateLimited,
-			Message:    fmt.Sprintf("HTTP 429 rate limited by %s", parsedURL.Hostname()),
-		}
-	case status >= 400:
-		return nil, status, authSource, &ExecError{
-			Code:       ExitAPI,
-			HTTPStatus: status,
-			Class:      ClassDrift,
-			Message:    fmt.Sprintf("HTTP %d from %s: %s", status, parsedURL.Hostname(), truncate(bodyText, 220)),
-		}
+	if err := classifyBrowserHTTPStatus(c, cmdName, spec, status, bodyText, authSource, "browse navigate "+spec.Origin); err != nil {
+		return nil, status, authSource, err
 	}
-
-	var decoded any
-	if err := json.Unmarshal([]byte(bodyText), &decoded); err != nil {
-		return map[string]any{"text": bodyText}, status, authSource, nil
-	}
-	return decoded, status, authSource, nil
+	return []byte(bodyText), status, authSource, nil
 }
 
 // parseBrowseExecuteFetchResult extracts {status, text, body_file} or {blocked}
