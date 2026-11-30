@@ -327,7 +327,7 @@ func TestBuildClient_SurfChromeUsesUTLSTransport(t *testing.T) {
 	assert.Equal(t, 7*time.Second, ct.h1.ResponseHeaderTimeout)
 }
 
-func tlsTestServer(t *testing.T, h2 bool, handler http.HandlerFunc) (*httptest.Server, *chromeRoots) {
+func tlsTestServer(t *testing.T, h2 bool, handler http.HandlerFunc) (*httptest.Server, *chromeDialOptions) {
 	t.Helper()
 	srv := httptest.NewUnstartedServer(handler)
 	srv.EnableHTTP2 = h2
@@ -336,10 +336,10 @@ func tlsTestServer(t *testing.T, h2 bool, handler http.HandlerFunc) (*httptest.S
 	pool := x509.NewCertPool()
 	pool.AddCert(srv.Certificate())
 	// The httptest certificate is issued for example.com.
-	return srv, &chromeRoots{pool: pool, serverName: "example.com"}
+	return srv, &chromeDialOptions{pool: pool, serverName: "example.com"}
 }
 
-func chromeTestClient(t *testing.T, roots *chromeRoots) (*http.Client, *chromeTransport) {
+func chromeTestClient(t *testing.T, roots *chromeDialOptions) (*http.Client, *chromeTransport) {
 	t.Helper()
 	ct, err := newChromeTransport(5*time.Second, roots)
 	require.NoError(t, err)

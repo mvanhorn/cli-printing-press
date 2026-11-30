@@ -104,9 +104,9 @@ type chromeTransport struct {
 	h1Hosts map[string]bool
 }
 
-// newChromeTransport builds the Chrome round tripper. rootCAs nil means the
-// system roots; tests pass their own pool so a local TLS server verifies.
-func newChromeTransport(timeout time.Duration, rootCAs *chromeRoots) (*chromeTransport, error) {
+// newChromeTransport builds the Chrome round tripper. dial nil means the
+// system roots and the environment's proxy settings.
+func newChromeTransport(timeout time.Duration, dial *chromeDialOptions) (*chromeTransport, error) {
 	base, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
 		return nil, errors.New("chrome transport: http.DefaultTransport is not *http.Transport")
@@ -119,11 +119,11 @@ func newChromeTransport(timeout time.Duration, rootCAs *chromeRoots) (*chromeTra
 	h1.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 	h1.ResponseHeaderTimeout = timeout
 	h1.DialTLSContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
-		return chromeDialTLS(ctx, addr, []string{"http/1.1"}, rootCAs)
+		return chromeDialTLS(ctx, addr, []string{"http/1.1"}, dial)
 	}
 	h2 := &http2.Transport{
 		DialTLSContext: func(ctx context.Context, _, addr string, _ *tls.Config) (net.Conn, error) {
-			return chromeDialH2(ctx, addr, rootCAs)
+			return chromeDialH2(ctx, addr, dial)
 		},
 		MaxEncoderHeaderTableSize: chromeHeaderTableSize,
 		MaxDecoderHeaderTableSize: chromeHeaderTableSize,
@@ -153,14 +153,26 @@ func (t *chromeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return t.h1.RoundTrip(req)
 }
 
-// chromeRoots carries an optional verification pool and server name override.
-type chromeRoots struct {
+// chromeDialOptions overrides the verification pool, TLS server name, and
+// proxy selection. Zero fields keep the system roots, the dialed host, and
+// the environment's proxy settings.
+type chromeDialOptions struct {
 	pool       *x509.CertPool
 	serverName string
+	proxy      func(*url.URL) (*url.URL, error)
 }
 
-func chromeDialH2(ctx context.Context, addr string, roots *chromeRoots) (net.Conn, error) {
-	conn, err := chromeDialTLS(ctx, addr, chromeALPN, roots)
+// proxyFunc reads the environment on each dial so HTTPS_PROXY and NO_PROXY
+// changes apply without rebuilding the client.
+func (d *chromeDialOptions) proxyFunc() func(*url.URL) (*url.URL, error) {
+	if d != nil && d.proxy != nil {
+		return d.proxy
+	}
+	return httpproxy.FromEnvironment().ProxyFunc()
+}
+
+func chromeDialH2(ctx context.Context, addr string, dial *chromeDialOptions) (net.Conn, error) {
+	conn, err := chromeDialTLS(ctx, addr, chromeALPN, dial)
 	if err != nil {
 		return nil, err
 	}
@@ -171,12 +183,12 @@ func chromeDialH2(ctx context.Context, addr string, roots *chromeRoots) (net.Con
 	return conn, nil
 }
 
-func chromeDialTLS(ctx context.Context, addr string, alpn []string, roots *chromeRoots) (*utls.UConn, error) {
+func chromeDialTLS(ctx context.Context, addr string, alpn []string, dial *chromeDialOptions) (*utls.UConn, error) {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
 	}
-	raw, err := chromeDialTCP(ctx, addr)
+	raw, err := chromeDialTCP(ctx, addr, dial)
 	if err != nil {
 		return nil, err
 	}
@@ -191,10 +203,10 @@ func chromeDialTLS(ctx context.Context, addr string, alpn []string, roots *chrom
 		}
 	}
 	cfg := &utls.Config{ServerName: host}
-	if roots != nil {
-		cfg.RootCAs = roots.pool
-		if roots.serverName != "" {
-			cfg.ServerName = roots.serverName
+	if dial != nil {
+		cfg.RootCAs = dial.pool
+		if dial.serverName != "" {
+			cfg.ServerName = dial.serverName
 		}
 	}
 	conn := utls.UClient(raw, cfg, utls.HelloCustom)
@@ -209,9 +221,9 @@ func chromeDialTLS(ctx context.Context, addr string, alpn []string, roots *chrom
 	return conn, nil
 }
 
-func chromeDialTCP(ctx context.Context, addr string) (net.Conn, error) {
+func chromeDialTCP(ctx context.Context, addr string, dial *chromeDialOptions) (net.Conn, error) {
 	var dialer net.Dialer
-	proxyURL, err := httpproxy.FromEnvironment().ProxyFunc()(&url.URL{Scheme: "https", Host: addr})
+	proxyURL, err := dial.proxyFunc()(&url.URL{Scheme: "https", Host: addr})
 	if err != nil {
 		return nil, err
 	}
