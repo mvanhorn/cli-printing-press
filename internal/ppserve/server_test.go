@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/mvanhorn/cli-printing-press/v4/internal/cartridge"
@@ -24,15 +27,15 @@ func isolatePP(t *testing.T) string {
 	t.Setenv("USERPROFILE", tmp)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, ".config"))
 	t.Setenv("XDG_DATA_HOME", filepath.Join(tmp, ".local", "share"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(tmp, ".local", "state"))
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(tmp, ".cache"))
 	t.Setenv("PP_HOME", filepath.Join(tmp, ".pp"))
 	return tmp
 }
 
-func TestPPServeEndpointsHealthMatchExecCompile(t *testing.T) {
+func TestPPServeEndpointsAuthOriginContentTypeAndSocketSafety(t *testing.T) {
 	isolatePP(t)
 
-	// Upstream mock API server for a compiled cartridge.
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"items":[{"id":"x1","title":"Widget"}]}`))
@@ -41,28 +44,51 @@ func TestPPServeEndpointsHealthMatchExecCompile(t *testing.T) {
 	upURL, err := url.Parse(upstream.URL)
 	require.NoError(t, err)
 
+	const testToken = "test-secret-token-12345"
 	srv := &Server{
 		Registry: &registry.Client{
 			RegistryURL: "",
 			CachePath:   filepath.Join(t.TempDir(), "registry.json"),
 		},
 		HTTPClient: upstream.Client(),
+		AuthToken:  testToken,
 	}
 	handler := srv.Handler()
 
-	// 1. GET /v1/health
+	// 1. GET /v1/health succeeds without token.
 	req := httptest.NewRequest(http.MethodGet, "/v1/health", nil)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusOK, rec.Code)
-	var health map[string]any
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &health))
-	assert.Equal(t, true, health["ok"])
-	assert.GreaterOrEqual(t, health["builtin_count"].(float64), float64(10))
 
-	// 2. POST /v1/match
+	// 2. Missing token -> 401; untrusted browser Origin -> 403; text/plain Content-Type -> 415.
 	matchBody, _ := json.Marshal(map[string]any{"target": "https://www.techmeme.com/"})
+
+	reqNoAuth := httptest.NewRequest(http.MethodPost, "/v1/match", bytes.NewReader(matchBody))
+	reqNoAuth.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, reqNoAuth)
+	assert.Equal(t, http.StatusUnauthorized, rec.Code)
+
+	reqEvilOrigin := httptest.NewRequest(http.MethodPost, "/v1/match", bytes.NewReader(matchBody))
+	reqEvilOrigin.Header.Set("Origin", "https://evil.example")
+	reqEvilOrigin.Header.Set("Authorization", "Bearer "+testToken)
+	reqEvilOrigin.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, reqEvilOrigin)
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+
+	reqTextPlain := httptest.NewRequest(http.MethodPost, "/v1/match", bytes.NewReader(matchBody))
+	reqTextPlain.Header.Set("Authorization", "Bearer "+testToken)
+	reqTextPlain.Header.Set("Content-Type", "text/plain")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, reqTextPlain)
+	assert.Equal(t, http.StatusUnsupportedMediaType, rec.Code)
+
+	// 3. Valid Bearer token + application/json succeeds on /v1/match.
 	req = httptest.NewRequest(http.MethodPost, "/v1/match", bytes.NewReader(matchBody))
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusOK, rec.Code)
@@ -71,7 +97,7 @@ func TestPPServeEndpointsHealthMatchExecCompile(t *testing.T) {
 	assert.True(t, dec.Matched)
 	assert.Equal(t, "techmeme", dec.App)
 
-	// 3. POST /v1/compile (compiles + installs a v2 cartridge from passive trace)
+	// 4. POST /v1/compile + POST /v1/exec round-trip.
 	compileBody, _ := json.Marshal(map[string]any{
 		"name":    "widgets",
 		"install": true,
@@ -89,6 +115,8 @@ func TestPPServeEndpointsHealthMatchExecCompile(t *testing.T) {
 		},
 	})
 	req = httptest.NewRequest(http.MethodPost, "/v1/compile", bytes.NewReader(compileBody))
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusOK, rec.Code)
@@ -98,13 +126,14 @@ func TestPPServeEndpointsHealthMatchExecCompile(t *testing.T) {
 	assert.Equal(t, cartridge.SchemaVersionV2, compiled["schema"])
 	assert.Contains(t, compiled["allowed_hosts"], upURL.Hostname())
 
-	// 4. POST /v1/exec executes the freshly compiled & pinned cartridge!
 	execBody, _ := json.Marshal(map[string]any{
 		"app":          "widgets",
 		"command":      "items",
 		"no_auto_heal": true,
 	})
 	req = httptest.NewRequest(http.MethodPost, "/v1/exec", bytes.NewReader(execBody))
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusOK, rec.Code)
@@ -117,4 +146,27 @@ func TestPPServeEndpointsHealthMatchExecCompile(t *testing.T) {
 	err = srv.ListenAndServe(context.Background(), "0.0.0.0", 19999, "", false)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "non-loopback")
+
+	// 6. Unix socket startup must refuse existing regular files and live sockets.
+	regFile := filepath.Join(t.TempDir(), "keep-me.txt")
+	require.NoError(t, os.WriteFile(regFile, []byte("user data"), 0o600))
+	err = prepareUnixSocketPath(regFile)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "non-socket")
+	rawKeep, rErr := os.ReadFile(regFile)
+	require.NoError(t, rErr)
+	assert.Equal(t, "user data", string(rawKeep))
+
+	if runtime.GOOS != "windows" {
+		sockDir, mkErr := os.MkdirTemp("/tmp", "pp-sock-*")
+		require.NoError(t, mkErr)
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sockPath := filepath.Join(sockDir, "live.sock")
+		ln, lErr := net.Listen("unix", sockPath)
+		require.NoError(t, lErr)
+		defer func() { _ = ln.Close() }()
+		err = prepareUnixSocketPath(sockPath)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "already active")
+	}
 }

@@ -2,6 +2,7 @@ package ppcli
 
 import (
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/mvanhorn/cli-printing-press/v4/internal/bench"
@@ -17,11 +18,15 @@ func newServeCmd() *cobra.Command {
 		host        string
 		port        int
 		socketPath  string
+		authToken   string
 		allowRemote bool
 	)
 	cmd := &cobra.Command{
 		Use:   "serve",
 		Short: "Run the localhost HTTP/Unix-socket Cartridge engine (/v1/match, /v1/exec, /v1/compile, /v1/heal)",
+		Annotations: map[string]string{
+			"mcp:write-flags": "socket",
+		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			reg, err := registry.NewClient()
 			if err != nil {
@@ -34,14 +39,23 @@ func newServeCmd() *cobra.Command {
 					defer func() { _ = j.Close() }()
 				}
 			}
+			tok := strings.TrimSpace(authToken)
+			if tok == "" {
+				tok = strings.TrimSpace(os.Getenv("PP_SERVE_TOKEN"))
+			}
 			srv := &ppserve.Server{
-				Registry: reg,
-				Journal:  journal,
+				Registry:  reg,
+				Journal:   journal,
+				AuthToken: tok,
+			}
+			finalTok, err := srv.EnsureAuthToken()
+			if err != nil {
+				return err
 			}
 			if socketPath != "" {
-				fmt.Fprintf(cmd.ErrOrStderr(), "pp serve listening on unix://%s\n", socketPath)
+				fmt.Fprintf(cmd.ErrOrStderr(), "pp serve listening on unix://%s (Authorization: Bearer %s)\n", socketPath, finalTok)
 			} else {
-				fmt.Fprintf(cmd.ErrOrStderr(), "pp serve listening on http://%s:%d\n", host, port)
+				fmt.Fprintf(cmd.ErrOrStderr(), "pp serve listening on http://%s:%d (Authorization: Bearer %s)\n", host, port, finalTok)
 			}
 			return srv.ListenAndServe(cmd.Context(), host, port, socketPath, allowRemote)
 		},
@@ -49,6 +63,7 @@ func newServeCmd() *cobra.Command {
 	cmd.Flags().StringVar(&host, "host", "127.0.0.1", "Bind host (loopback only unless --allow-remote)")
 	cmd.Flags().IntVar(&port, "port", ppserve.DefaultPort, "TCP port to listen on")
 	cmd.Flags().StringVar(&socketPath, "socket", "", "Unix domain socket path (overrides --host/--port)")
+	cmd.Flags().StringVar(&authToken, "token", "", "Bearer token required on /v1/* requests (default: PP_SERVE_TOKEN or generated random token)")
 	cmd.Flags().BoolVar(&allowRemote, "allow-remote", false, "Allow binding to non-loopback network interfaces")
 	return cmd
 }
@@ -64,6 +79,9 @@ func newConvertLibraryCmd() *cobra.Command {
 		Use:   "convert-library <library-dir>",
 		Short: "Convert Printing Press Library specs into signed 2 KB pp-cartridge/v2 YAML files + cartridges.json manifest",
 		Args:  cobra.ExactArgs(1),
+		Annotations: map[string]string{
+			"mcp:write-flags": "out",
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			rep, err := compiler.ConvertLibrary(compiler.ConvertLibraryOptions{
 				LibraryDir: args[0],

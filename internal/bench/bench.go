@@ -214,12 +214,18 @@ func Run(ctx context.Context, c *cartridge.Cartridge, cmdName string, opts Optio
 		MeasuredAt:     time.Now().UTC().Format(time.RFC3339),
 	}
 
-	if path, err := DefaultPath(); err == nil {
-		if st, loadErr := Load(path); loadErr == nil {
-			st.Entries[strings.ToLower(c.Name)] = entry
-			st.Entries[strings.ToLower(c.Name+"."+cmdName)] = entry
-			_ = Save(path, st)
-		}
+	path, err := DefaultPath()
+	if err != nil {
+		return nil, fmt.Errorf("resolving benchmark store path: %w", err)
+	}
+	st, err := Load(path)
+	if err != nil {
+		return nil, fmt.Errorf("loading benchmark store: %w", err)
+	}
+	st.Entries[strings.ToLower(c.Name)] = entry
+	st.Entries[strings.ToLower(c.Name+"."+cmdName)] = entry
+	if err := Save(path, st); err != nil {
+		return nil, fmt.Errorf("saving benchmark store: %w", err)
 	}
 	return &entry, nil
 }

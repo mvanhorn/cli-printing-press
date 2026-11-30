@@ -264,10 +264,27 @@ export function parseResponse(rawText, parser = "", rules = null) {
   }
 }
 
+// compileSharedRegex translates Go/RE2 named capture groups (?P<name>...) and
+// leading inline flags (?i), (?m), (?s) into JavaScript RegExp syntax so
+// cartridges authored for Go run identically in the JS/TS runtime.
+function compileSharedRegex(pattern, extraFlags = "") {
+  let src = String(pattern || "");
+  let flags = extraFlags;
+  const inlineMatch = src.match(/^\(\?([ims]+)\)/);
+  if (inlineMatch) {
+    for (const f of inlineMatch[1]) {
+      if (!flags.includes(f)) flags += f;
+    }
+    src = src.slice(inlineMatch[0].length);
+  }
+  src = src.replace(/\(\?P<([a-zA-Z_][a-zA-Z0-9_]*)>/g, "(?<$1>");
+  return new RegExp(src, flags);
+}
+
 function parseTextResponse(text, rules) {
   if (!rules) return { text };
   if (rules.regex) {
-    const re = new RegExp(rules.regex, "g");
+    const re = compileSharedRegex(rules.regex, "g");
     const rows = [];
     for (const m of text.matchAll(re)) {
       if (m.groups && Object.keys(m.groups).length > 0) {
@@ -509,7 +526,7 @@ function matchStepAt(node, root, steps, idx) {
 
 function applyFieldRegex(input, rule) {
   if (!rule?.regex) return String(input || "").trim();
-  const m = String(input || "").match(new RegExp(rule.regex));
+  const m = String(input || "").match(compileSharedRegex(rule.regex));
   if (!m) return "";
   let g = rule.group || 0;
   if (g <= 0 && m.length > 1) g = 1;
@@ -713,6 +730,14 @@ async function defaultFetchTransport(req) {
           message: `redirect to disallowed host ${next.hostname} blocked by trust.allowed_hosts`,
         });
       }
+      if (next.hostname.toLowerCase() !== parsed.hostname.toLowerCase()) {
+        for (const hk of Object.keys(curHeaders)) {
+          const lower = hk.toLowerCase();
+          if (lower === "authorization" || lower === "cookie") {
+            delete curHeaders[hk];
+          }
+        }
+      }
       if (resp.status === 301 || resp.status === 302 || resp.status === 303) {
         curMethod = "GET";
         curBody = "";
@@ -825,6 +850,28 @@ export async function executeCartridge(cartridge, commandName, options = {}) {
   }
 }
 
+function requiresBrowserSession(c, cmd, step = null) {
+  const t = String(step?.transport || cmd?.transport || c?.transport || "").toLowerCase().trim();
+  if (t === "browser" || t === "ardia" || t === "browse") {
+    return true;
+  }
+  const strat = String(c?.auth?.strategy || "").toLowerCase().trim();
+  return strat === "browser_cookie" || strat === "agentcookie";
+}
+
+function parseResponseOrDrift(rawBody, parser, rules, httpStatus) {
+  try {
+    return parseResponse(rawBody, parser || "", rules || null);
+  } catch (err) {
+    throw new ExecError({
+      code: 5,
+      httpStatus,
+      errorClass: "drift",
+      message: `parsing response failed: ${err?.message || String(err)}`,
+    });
+  }
+}
+
 async function executeOnce(c, cmdName, opts) {
   validateCartridge(c);
   const cmd = c.commands[cmdName];
@@ -840,7 +887,8 @@ async function executeOnce(c, cmdName, opts) {
     });
   }
 
-  const transport = opts.transport || defaultFetchTransport;
+  const hasCustomTransport = typeof opts.transport === "function";
+  const transport = hasCustomTransport ? opts.transport : defaultFetchTransport;
   const start = Date.now();
   const driver = effectiveDriver(cmd);
   let data;
@@ -864,36 +912,50 @@ async function executeOnce(c, cmdName, opts) {
     }
 
     for (const step of cmd.steps) {
-      const stepDriver = effectiveStepDriver(step);
-      const req = buildRequest(c, step, stepDriver, params);
-      const resp = await transport(req);
-      httpStatus = resp.status;
-      classifyStatus(resp.status, req.host, resp.body);
-      const parsed = parseResponse(resp.body, step.parser || "", step.extract_rules || null);
-      if (stepDriver === "graphql") detectGraphQLDrift(parsed, resp.status);
-
-      for (const [k, expr] of Object.entries(step.save || {})) {
-        const v = stringifyField(parsed, expr);
-        if (v) params[k] = v;
+      if (!hasCustomTransport && requiresBrowserSession(c, cmd, step)) {
+        throw new ExecError({
+          code: 4,
+          errorClass: "auth_error",
+          message: `command ${c.name}.${cmdName} requires a browser-session transport (provide options.transport or run via pp serve / Ardia / Chrome)`,
+        });
       }
-      for (const [k, pattern] of Object.entries(step.save_regex || {})) {
-        const m = String(resp.body || "").match(new RegExp(pattern));
-        if (m) params[k] = String(m[1] ?? m[0] ?? "").trim();
-      }
+      try {
+        const stepDriver = effectiveStepDriver(step);
+        const req = buildRequest(c, step, stepDriver, params);
+        const resp = await transport(req);
+        httpStatus = resp.status;
+        classifyStatus(resp.status, req.host, resp.body);
+        const parsed = parseResponseOrDrift(resp.body, step.parser, step.extract_rules, resp.status);
+        if (stepDriver === "graphql") detectGraphQLDrift(parsed, resp.status);
 
-      let stepOut = parsed;
-      if (step.extract) {
-        stepOut = extractPath(parsed, step.extract);
-        if (stepOut === null && parsed !== null) {
-          throw new ExecError({
-            code: 5,
-            httpStatus,
-            errorClass: "drift",
-            message: `extract path ${step.extract} matched nothing`,
-          });
+        for (const [k, expr] of Object.entries(step.save || {})) {
+          const v = stringifyField(parsed, expr);
+          if (v) params[k] = v;
         }
+        for (const [k, pattern] of Object.entries(step.save_regex || {})) {
+          const m = String(resp.body || "").match(compileSharedRegex(pattern));
+          if (m) params[k] = String(m[1] ?? m[0] ?? "").trim();
+        }
+
+        let stepOut = parsed;
+        if (step.extract) {
+          stepOut = extractPath(parsed, step.extract);
+          if (stepOut === null && parsed !== null) {
+            throw new ExecError({
+              code: 5,
+              httpStatus,
+              errorClass: "drift",
+              message: `extract path ${step.extract} matched nothing`,
+            });
+          }
+        }
+        data = stepOut;
+      } catch (stepErr) {
+        if (step.optional) {
+          continue;
+        }
+        throw stepErr;
       }
-      data = stepOut;
     }
   } else {
     const req = buildRequest(c, cmd, driver, params);
@@ -908,10 +970,17 @@ async function executeOnce(c, cmdName, opts) {
         data: { method: req.method, url: req.url, body: req.body, allowed_hosts: req.allowedHosts },
       };
     }
+    if (!hasCustomTransport && requiresBrowserSession(c, cmd, null)) {
+      throw new ExecError({
+        code: 4,
+        errorClass: "auth_error",
+        message: `command ${c.name}.${cmdName} requires a browser-session transport (provide options.transport or run via pp serve / Ardia / Chrome)`,
+      });
+    }
     const resp = await transport(req);
     httpStatus = resp.status;
     classifyStatus(resp.status, req.host, resp.body);
-    data = parseResponse(resp.body, cmd.parser || "", cmd.extract_rules || null);
+    data = parseResponseOrDrift(resp.body, cmd.parser, cmd.extract_rules, resp.status);
     if (driver === "graphql") detectGraphQLDrift(data, resp.status);
   }
 

@@ -57,6 +57,17 @@
       "url": "https://digg.com/ai/s1"
     }
   },
+  "named_regex_fixture": {
+    "raw": "TITLE: Fast Cartridges | score: 42\nTitle: Self Healing | SCORE: 99",
+    "rules": {
+      "regex": "(?i)title:\\s*(?P<title>[^|]+)\\|\\s*score:\\s*(?P<score>\\d+)"
+    },
+    "expected_count": 2,
+    "expected_first": {
+      "title": "Fast Cartridges",
+      "score": "42"
+    }
+  },
   "multistep_cartridge": {
     "schema": "pp-cartridge/v2",
     "name": "chain-shop",

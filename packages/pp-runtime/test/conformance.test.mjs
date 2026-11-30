@@ -1,13 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
   ExecError,
+  SCHEMA_V1,
+  SCHEMA_V2,
   executeCartridge,
   isHostAllowed,
+  isMutatingCommand,
   parseResponse,
 } from "../src/index.mjs";
 
@@ -46,6 +50,126 @@ test("conformance: Next.js RSC parser matches Go", () => {
   assert.equal(rows.length, fixtures.rsc_fixture.expected_count);
   for (const [k, v] of Object.entries(fixtures.rsc_fixture.expected_first)) {
     assert.equal(rows[0][k], v);
+  }
+});
+
+test("conformance: Go named-capture + inline-flag regex matches Go", () => {
+  const rows = parseResponse(fixtures.named_regex_fixture.raw, "text", fixtures.named_regex_fixture.rules);
+  assert.equal(rows.length, fixtures.named_regex_fixture.expected_count);
+  for (const [k, v] of Object.entries(fixtures.named_regex_fixture.expected_first)) {
+    assert.equal(rows[0][k], v);
+  }
+});
+
+test("runtime safety: browser-session rejection, optional steps, parse-drift autoHeal, and redirect credential stripping", async () => {
+  assert.equal(SCHEMA_V1, "pp-cartridge/v1");
+  assert.equal(SCHEMA_V2, "pp-cartridge/v2");
+
+  // 1. Browser-session cartridge without custom transport fails closed with auth_error.
+  const browserCart = {
+    schema: SCHEMA_V2,
+    name: "browser-only",
+    version: "2.0.0",
+    transport: "browser",
+    trust: { allowed_hosts: ["www.shop.test"], read_only: true },
+    auth: { strategy: "browser_cookie", domains: [".shop.test"] },
+    commands: { orders: { method: "GET", url: "https://www.shop.test/orders" } },
+  };
+  await assert.rejects(
+    () => executeCartridge(browserCart, "orders"),
+    (err) => err instanceof ExecError && err.errorClass === "auth_error",
+  );
+
+  // 2. Optional step failure does not abort later steps.
+  const optCart = {
+    schema: SCHEMA_V2,
+    name: "opt-steps",
+    version: "2.0.0",
+    trust: { allowed_hosts: ["api.shop.test"], read_only: true },
+    commands: {
+      run: {
+        steps: [
+          { name: "first", method: "GET", url: "https://api.shop.test/ok" },
+          { name: "flaky", method: "GET", url: "https://api.shop.test/fail", optional: true },
+        ],
+      },
+    },
+  };
+  assert.equal(isMutatingCommand(optCart, "run"), false);
+  const optRes = await executeCartridge(optCart, "run", {
+    transport: async (req) => {
+      if (req.url.endsWith("/fail")) return { status: 500, body: "boom" };
+      return { status: 200, body: JSON.stringify({ kept: true }) };
+    },
+  });
+  assert.deepEqual(optRes.data, { kept: true });
+
+  // 3. JSON parse failure wraps as ExecError(drift) and triggers autoHeal.
+  let parseHeals = 0;
+  const parseDriftCart = {
+    schema: SCHEMA_V2,
+    name: "parse-drift",
+    version: "2.0.0",
+    trust: { allowed_hosts: ["api.shop.test"], read_only: true },
+    commands: {
+      feed: { method: "GET", url: "https://api.shop.test/old", parser: "json" },
+    },
+  };
+  const healed = await executeCartridge(parseDriftCart, "feed", {
+    transport: async (req) => {
+      if (req.url.endsWith("/old")) return { status: 200, body: "<html>moved</html>" };
+      return { status: 200, body: JSON.stringify({ ok: true }) };
+    },
+    autoHeal: async (c, _cmd, err) => {
+      parseHeals++;
+      assert.equal(err.errorClass, "drift");
+      return { ...c, commands: { feed: { method: "GET", url: "https://api.shop.test/new", parser: "json" } } };
+    },
+  });
+  assert.equal(parseHeals, 1);
+  assert.equal(healed.auto_healed, true);
+  assert.deepEqual(healed.data, { ok: true });
+
+  // 4. Cross-host redirect strips Authorization and Cookie headers.
+  let seenAuth = null;
+  let seenCookie = null;
+  const targetSrv = http.createServer((req, res) => {
+    seenAuth = req.headers.authorization || null;
+    seenCookie = req.headers.cookie || null;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise((resolve) => targetSrv.listen(0, "127.0.0.1", resolve));
+  const targetPort = targetSrv.address().port;
+
+  const redirSrv = http.createServer((_req, res) => {
+    res.writeHead(302, { Location: `http://localhost:${targetPort}/dest` });
+    res.end();
+  });
+  await new Promise((resolve) => redirSrv.listen(0, "127.0.0.1", resolve));
+  const redirPort = redirSrv.address().port;
+
+  try {
+    const redirCart = {
+      schema: SCHEMA_V2,
+      name: "redir-strip",
+      version: "2.0.0",
+      trust: { allowed_hosts: ["127.0.0.1", "localhost"], read_only: true },
+      commands: {
+        get: {
+          method: "GET",
+          url: `http://127.0.0.1:${redirPort}/start`,
+          headers: { Authorization: "Bearer secret", Cookie: "sid=secret" },
+        },
+      },
+    };
+    const r = await executeCartridge(redirCart, "get");
+    assert.deepEqual(r.data, { ok: true });
+    assert.equal(seenAuth, null, "Authorization header must be stripped across host redirect");
+    assert.equal(seenCookie, null, "Cookie header must be stripped across host redirect");
+  } finally {
+    targetSrv.close();
+    redirSrv.close();
   }
 });
 

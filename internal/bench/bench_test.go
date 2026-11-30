@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -13,12 +14,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func isolatePP(t *testing.T) {
+func isolatePP(t *testing.T) string {
 	t.Helper()
 	tmp := t.TempDir()
 	t.Setenv("HOME", tmp)
 	t.Setenv("USERPROFILE", tmp)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, ".config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(tmp, ".local", "share"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(tmp, ".local", "state"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(tmp, ".cache"))
 	t.Setenv("PP_HOME", filepath.Join(tmp, ".pp"))
+	return tmp
 }
 
 func TestRunPersistsMeasuredBenchmarkAndLookupFindsIt(t *testing.T) {
@@ -69,4 +75,18 @@ func TestRunPersistsMeasuredBenchmarkAndLookupFindsIt(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, entry.BrowserBytes, found.BrowserBytes)
 	assert.Equal(t, entry.CartridgeBytes, found.CartridgeBytes)
+
+	// Malformed bench.json must surface an error instead of silently reporting saved.
+	benchPath, err := DefaultPath()
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(benchPath, []byte("{not-json"), 0o600))
+	_, err = Run(context.Background(), c, "list", Options{
+		Runs:       1,
+		HTTPClient: srv.Client(),
+		BrowserCapture: func(_ context.Context, _ string) (int, int64, string, error) {
+			return 1000, 500, "mock", nil
+		},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "benchmark store")
 }

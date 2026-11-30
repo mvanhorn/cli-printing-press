@@ -77,4 +77,31 @@ resources:
 		require.NoError(t, pErr)
 		assert.Equal(t, cartridge.SchemaVersionV2, loaded.Schema)
 	}
+
+	// Colliding normalized output names across two categories (cat1/foo-bar and
+	// cat2/foo-bar) must not silently overwrite each other or corrupt cartridges.json.
+	colLib := t.TempDir()
+	colOut := t.TempDir()
+	for _, catName := range []string{"cat1", "cat2"} {
+		d := filepath.Join(colLib, catName, "foo-bar")
+		require.NoError(t, os.MkdirAll(d, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(d, "spec.yaml"), []byte(`
+name: foo-bar
+description: Colliding app `+catName+`
+base_url: https://api.`+catName+`.example
+auth:
+  type: none
+resources:
+  items:
+    endpoints:
+      list:
+        method: GET
+        path: /v1/items
+`), 0o600))
+	}
+	colRep, err := ConvertLibrary(ConvertLibraryOptions{LibraryDir: colLib, OutDir: colOut})
+	require.NoError(t, err)
+	assert.Equal(t, 1, colRep.Converted)
+	assert.Equal(t, 1, colRep.SkippedCount)
+	assert.Contains(t, colRep.Skipped[0].Reason, "duplicate output cartridge name")
 }

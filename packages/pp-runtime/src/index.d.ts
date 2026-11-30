@@ -137,7 +137,11 @@ export class ExecError extends Error {
   constructor(opts: { code: number; httpStatus?: number; errorClass: ErrorClass; message: string });
 }
 
+export const SCHEMA_V1: "pp-cartridge/v1";
+export const SCHEMA_V2: "pp-cartridge/v2";
+
 export function isHostAllowed(hostname: string, allowedHosts: string[]): boolean;
+export function isMutatingCommand(cartridge: Cartridge, cmdName: string): boolean;
 export function validateCartridge(cartridge: Cartridge): void;
 export function extractPath(root: unknown, expr: string): unknown;
 export function projectFields(data: unknown, fields: string[]): unknown;

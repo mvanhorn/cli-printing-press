@@ -45,6 +45,12 @@ func TestCrossLanguageConformanceFixtures(t *testing.T) {
 			ExpectedCount int            `json:"expected_count"`
 			ExpectedFirst map[string]any `json:"expected_first"`
 		} `json:"rsc_fixture"`
+		NamedRegexFixture struct {
+			Raw           string         `json:"raw"`
+			Rules         ExtractRules   `json:"rules"`
+			ExpectedCount int            `json:"expected_count"`
+			ExpectedFirst map[string]any `json:"expected_first"`
+		} `json:"named_regex_fixture"`
 		MultistepCartridge Cartridge `json:"multistep_cartridge"`
 	}
 	require.NoError(t, json.Unmarshal(raw, &fix))
@@ -76,6 +82,14 @@ func TestCrossLanguageConformanceFixtures(t *testing.T) {
 	require.Len(t, rscRows, fix.RSCFixture.ExpectedCount)
 	for k, v := range fix.RSCFixture.ExpectedFirst {
 		assert.Equal(t, v, rscRows[0].(map[string]any)[k])
+	}
+
+	regexOut, err := ParseResponse([]byte(fix.NamedRegexFixture.Raw), ParserText, &fix.NamedRegexFixture.Rules)
+	require.NoError(t, err)
+	regexRows := regexOut.([]any)
+	require.Len(t, regexRows, fix.NamedRegexFixture.ExpectedCount)
+	for k, v := range fix.NamedRegexFixture.ExpectedFirst {
+		assert.Equal(t, v, regexRows[0].(map[string]any)[k])
 	}
 
 	// Verify the shared multi-step Cartridge fixture against a local test server.

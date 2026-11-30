@@ -98,6 +98,7 @@ func ConvertLibrary(opts ConvertLibraryOptions) (*ConvertLibraryReport, error) {
 		skipped    []ConvertSkip
 		totalBytes int
 	)
+	seenNames := make(map[string]string)
 
 	for _, cand := range candidates {
 		if len(wantApps) > 0 && !wantApps[strings.ToLower(cand.appName)] {
@@ -124,6 +125,17 @@ func ConvertLibrary(opts ConvertLibraryOptions) (*ConvertLibraryReport, error) {
 			skipped = append(skipped, ConvertSkip{Name: cand.appName, Path: cand.specPath, Reason: err.Error()})
 			continue
 		}
+
+		outputKey := strings.ToLower(cart.Name)
+		if prevPath, exists := seenNames[outputKey]; exists {
+			skipped = append(skipped, ConvertSkip{
+				Name:   cand.appName,
+				Path:   cand.specPath,
+				Reason: fmt.Sprintf("duplicate output cartridge name %q (collides with %s)", cart.Name, prevPath),
+			})
+			continue
+		}
+		seenNames[outputKey] = cand.specPath
 
 		yamlBytes, err := cart.MarshalYAML()
 		if err != nil {

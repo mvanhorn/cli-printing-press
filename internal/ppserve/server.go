@@ -2,12 +2,17 @@ package ppserve
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -34,23 +39,111 @@ type Server struct {
 	Journal    *cartridge.Journal
 	HTTPClient *http.Client
 	AutoHeal   cartridge.AutoHealFunc
+	// AuthToken is the required client bearer token for all mutating/exec/read
+	// endpoints (all /v1/* routes except /v1/health). ListenAndServe generates a
+	// fresh 256-bit random token automatically when left empty.
+	AuthToken string
 }
 
-// Handler returns the configured http.Handler for the `/v1/*` API surface.
+// GenerateAuthToken returns a cryptographically random 256-bit hex token.
+func GenerateAuthToken() (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("generating server auth token: %w", err)
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+// Handler returns the configured http.Handler for the `/v1/*` API surface,
+// enforcing origin checks, Bearer token auth, and JSON Content-Type validation.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/health", s.handleHealth)
-	mux.HandleFunc("GET /v1/cartridges", s.handleListCartridges)
-	mux.HandleFunc("POST /v1/match", s.handleMatch)
-	mux.HandleFunc("POST /v1/exec", s.handleExec)
-	mux.HandleFunc("POST /v1/compile", s.handleCompile)
-	mux.HandleFunc("POST /v1/heal", s.handleHeal)
+	mux.HandleFunc("GET /v1/cartridges", s.requireClientAuth(false, s.handleListCartridges))
+	mux.HandleFunc("POST /v1/match", s.requireClientAuth(true, s.handleMatch))
+	mux.HandleFunc("POST /v1/exec", s.requireClientAuth(true, s.handleExec))
+	mux.HandleFunc("POST /v1/compile", s.requireClientAuth(true, s.handleCompile))
+	mux.HandleFunc("POST /v1/heal", s.requireClientAuth(true, s.handleHeal))
 	return mux
+}
+
+func (s *Server) requireClientAuth(requireJSON bool, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			if !isTrustedOrigin(origin) {
+				writeError(w, http.StatusForbidden, cartridge.ClassBlocked, fmt.Sprintf("untrusted Origin %q rejected", origin))
+				return
+			}
+		}
+		if strings.TrimSpace(s.AuthToken) == "" {
+			writeError(w, http.StatusUnauthorized, cartridge.ClassAuthError, "server auth token not configured")
+			return
+		}
+		provided := extractClientToken(r)
+		if len(provided) == 0 || subtle.ConstantTimeCompare([]byte(provided), []byte(s.AuthToken)) != 1 {
+			writeError(w, http.StatusUnauthorized, cartridge.ClassAuthError, "missing or invalid Authorization Bearer token")
+			return
+		}
+		if requireJSON {
+			ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+			mediaType, _, err := mime.ParseMediaType(ct)
+			if err != nil || !strings.EqualFold(mediaType, "application/json") {
+				writeError(w, http.StatusUnsupportedMediaType, cartridge.ClassUsage, "Content-Type must be application/json")
+				return
+			}
+		}
+		next(w, r)
+	}
+}
+
+func extractClientToken(r *http.Request) string {
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); auth != "" {
+		if after, ok := strings.CutPrefix(auth, "Bearer "); ok {
+			return strings.TrimSpace(after)
+		}
+		if after, ok := strings.CutPrefix(auth, "bearer "); ok {
+			return strings.TrimSpace(after)
+		}
+	}
+	return strings.TrimSpace(r.Header.Get("X-PP-Token"))
+}
+
+func isTrustedOrigin(rawOrigin string) bool {
+	u, err := url.Parse(rawOrigin)
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "chrome-extension", "moz-extension", "safari-web-extension", "ardia-extension":
+		return u.Host != ""
+	case "http", "https":
+		return isLoopbackHost(u.Hostname())
+	default:
+		return false
+	}
+}
+
+// EnsureAuthToken ensures s.AuthToken is populated (generating one if empty)
+// and returns it so callers (such as `pp serve`) can display it to local clients.
+func (s *Server) EnsureAuthToken() (string, error) {
+	if strings.TrimSpace(s.AuthToken) != "" {
+		return s.AuthToken, nil
+	}
+	tok, err := GenerateAuthToken()
+	if err != nil {
+		return "", err
+	}
+	s.AuthToken = tok
+	return tok, nil
 }
 
 // ListenAndServe starts the local HTTP server on either socketPath (Unix socket,
 // 0600 permissions) or loopback TCP host:port, shutting down cleanly on ctx cancel.
 func (s *Server) ListenAndServe(ctx context.Context, host string, port int, socketPath string, allowRemote bool) error {
+	if _, err := s.EnsureAuthToken(); err != nil {
+		return err
+	}
+
 	var (
 		ln  net.Listener
 		err error
@@ -60,7 +153,9 @@ func (s *Server) ListenAndServe(ctx context.Context, host string, port int, sock
 		if err := os.MkdirAll(filepath.Dir(cleanSock), 0o700); err != nil {
 			return fmt.Errorf("creating socket parent dir: %w", err)
 		}
-		_ = os.Remove(cleanSock)
+		if err := prepareUnixSocketPath(cleanSock); err != nil {
+			return err
+		}
 		ln, err = net.Listen("unix", cleanSock)
 		if err != nil {
 			return fmt.Errorf("listening on unix socket %s: %w", cleanSock, err)
@@ -110,6 +205,31 @@ func (s *Server) ListenAndServe(ctx context.Context, host string, port int, sock
 	case err := <-errCh:
 		return err
 	}
+}
+
+// prepareUnixSocketPath refuses to overwrite existing regular files or active
+// listening sockets; it removes an existing path only after verifying it is a
+// stale Unix socket with no live listener.
+func prepareUnixSocketPath(cleanSock string) error {
+	info, err := os.Lstat(cleanSock)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("inspecting socket path %s: %w", cleanSock, err)
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("refusing to overwrite existing non-socket path %s", cleanSock)
+	}
+	conn, dialErr := net.DialTimeout("unix", cleanSock, 500*time.Millisecond)
+	if dialErr == nil {
+		_ = conn.Close()
+		return fmt.Errorf("unix socket %s is already active", cleanSock)
+	}
+	if rmErr := os.Remove(cleanSock); rmErr != nil {
+		return fmt.Errorf("removing stale unix socket %s: %w", cleanSock, rmErr)
+	}
+	return nil
 }
 
 func isLoopbackHost(host string) bool {
@@ -183,11 +303,11 @@ func (s *Server) handleMatch(w http.ResponseWriter, r *http.Request) {
 		Target string `json:"target"`
 	}
 	if err := decodeJSONBody(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "usage", err.Error())
+		writeError(w, http.StatusBadRequest, cartridge.ClassUsage, err.Error())
 		return
 	}
 	if strings.TrimSpace(req.Target) == "" {
-		writeError(w, http.StatusBadRequest, "usage", "target is required")
+		writeError(w, http.StatusBadRequest, cartridge.ClassUsage, "target is required")
 		return
 	}
 	reg := s.Registry
@@ -195,13 +315,13 @@ func (s *Server) handleMatch(w http.ResponseWriter, r *http.Request) {
 		var err error
 		reg, err = registry.NewClient()
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "error", err.Error())
+			writeError(w, http.StatusInternalServerError, cartridge.ClassError, err.Error())
 			return
 		}
 	}
 	dec, err := reg.Route(r.Context(), req.Target)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "usage", err.Error())
+		writeError(w, http.StatusBadRequest, cartridge.ClassUsage, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, dec)
@@ -221,21 +341,21 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 		NoAutoHeal      bool              `json:"no_auto_heal"`
 	}
 	if err := decodeJSONBody(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "usage", err.Error())
+		writeError(w, http.StatusBadRequest, cartridge.ClassUsage, err.Error())
 		return
 	}
 	if strings.TrimSpace(req.App) == "" || strings.TrimSpace(req.Command) == "" {
-		writeError(w, http.StatusBadRequest, "usage", "app and command are required")
+		writeError(w, http.StatusBadRequest, cartridge.ClassUsage, "app and command are required")
 		return
 	}
 	transport := cartridge.TransportMode(strings.ToLower(strings.TrimSpace(req.Transport)))
 	if !cartridge.IsValidTransport(transport) {
-		writeError(w, http.StatusBadRequest, "usage", fmt.Sprintf("invalid transport %q", req.Transport))
+		writeError(w, http.StatusBadRequest, cartridge.ClassUsage, fmt.Sprintf("invalid transport %q", req.Transport))
 		return
 	}
 	c, err := cartridge.Resolve(req.App)
 	if err != nil {
-		writeError(w, http.StatusNotFound, "not_found", err.Error())
+		writeError(w, http.StatusNotFound, cartridge.ClassUsage, err.Error())
 		return
 	}
 	compact := true
@@ -270,7 +390,7 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, status, map[string]any{"error": ee})
 			return
 		}
-		writeError(w, http.StatusBadGateway, "error", err.Error())
+		writeError(w, http.StatusBadGateway, cartridge.ClassError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -283,23 +403,23 @@ func (s *Server) handleCompile(w http.ResponseWriter, r *http.Request) {
 		Install bool                   `json:"install"`
 	}
 	if err := decodeJSONBody(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "usage", err.Error())
+		writeError(w, http.StatusBadRequest, cartridge.ClassUsage, err.Error())
 		return
 	}
 	if req.Trace == nil {
-		writeError(w, http.StatusBadRequest, "usage", "trace object is required")
+		writeError(w, http.StatusBadRequest, cartridge.ClassUsage, "trace object is required")
 		return
 	}
 	res, err := compiler.CompileFromTrace(req.Trace, req.Name, "pp-serve:compile")
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "usage", err.Error())
+		writeError(w, http.StatusBadRequest, cartridge.ClassUsage, err.Error())
 		return
 	}
 	installedPath := ""
 	if req.Install {
 		_, installedPath, err = cartridge.InstallBytes(res.YAMLBytes, res.Source)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "error", err.Error())
+			writeError(w, http.StatusInternalServerError, cartridge.ClassError, err.Error())
 			return
 		}
 	}
@@ -322,16 +442,16 @@ func (s *Server) handleHeal(w http.ResponseWriter, r *http.Request) {
 		Apply   bool   `json:"apply"`
 	}
 	if err := decodeJSONBody(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "usage", err.Error())
+		writeError(w, http.StatusBadRequest, cartridge.ClassUsage, err.Error())
 		return
 	}
 	if strings.TrimSpace(req.App) == "" || strings.TrimSpace(req.Command) == "" {
-		writeError(w, http.StatusBadRequest, "usage", "app and command are required")
+		writeError(w, http.StatusBadRequest, cartridge.ClassUsage, "app and command are required")
 		return
 	}
 	c, err := cartridge.Resolve(req.App)
 	if err != nil {
-		writeError(w, http.StatusNotFound, "not_found", err.Error())
+		writeError(w, http.StatusNotFound, cartridge.ClassUsage, err.Error())
 		return
 	}
 	if !req.Apply {
@@ -340,7 +460,7 @@ func (s *Server) handleHeal(w http.ResponseWriter, r *http.Request) {
 			Journal:    s.Journal,
 		})
 		if dErr != nil {
-			writeError(w, http.StatusBadRequest, "usage", dErr.Error())
+			writeError(w, http.StatusBadRequest, cartridge.ClassUsage, dErr.Error())
 			return
 		}
 		writeJSON(w, http.StatusOK, diag)
@@ -348,7 +468,7 @@ func (s *Server) handleHeal(w http.ResponseWriter, r *http.Request) {
 	}
 	updated, patchRes, hErr := heal.AutoHeal(r.Context(), c, req.Command, req.Backend)
 	if hErr != nil {
-		writeError(w, http.StatusBadGateway, "heal_failed", hErr.Error())
+		writeError(w, http.StatusBadGateway, cartridge.ClassDrift, hErr.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -391,7 +511,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func writeError(w http.ResponseWriter, status int, class, message string) {
+func writeError(w http.ResponseWriter, status int, class cartridge.ErrorClass, message string) {
 	writeJSON(w, status, map[string]any{
 		"error": map[string]any{
 			"class":   class,
