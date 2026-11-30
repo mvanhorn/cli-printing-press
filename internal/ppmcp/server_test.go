@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/mvanhorn/cli-printing-press/v4/internal/cartridge"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/registry"
@@ -209,4 +211,28 @@ func TestMCPRunVerifiedBinaryGuardsConfirmationBooleansAndOverflow(t *testing.T)
 	helpMap := helpResp.Result.(map[string]any)
 	assert.Nil(t, helpMap["isError"])
 	assert.Equal(t, int32(0), regHits.Load(), "installed binary pp_run must not fetch remote registry.json")
+}
+
+func TestServeStdioCancelsCleanlyOnBlockedReader(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer func() {
+		_ = pw.Close()
+		_ = pr.Close()
+	}()
+
+	srv := &Server{}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		var out bytes.Buffer
+		done <- srv.ServeStdio(ctx, pr, &out)
+	}()
+
+	cancel()
+	select {
+	case err := <-done:
+		assert.ErrorIs(t, err, context.Canceled)
+	case <-time.After(1 * time.Second):
+		t.Fatal("ServeStdio did not return promptly when context was cancelled")
+	}
 }

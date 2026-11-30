@@ -17,6 +17,7 @@ import (
 	"github.com/mvanhorn/cli-printing-press/v4/internal/cartridge"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/openapi"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/spec"
+	"gopkg.in/yaml.v3"
 )
 
 // CompileResult reports the compiled Cartridge, companion SKILL.md, and
@@ -62,9 +63,18 @@ func CompileFromSpecFile(specPath, nameOverride string) (*CompileResult, error) 
 	if spec.LooksLikeInternalYAML(raw) {
 		apiSpec, err = spec.Parse(specPath)
 	} else {
-		apiSpec, err = openapi.ParseFile(specPath)
-		if err != nil {
-			apiSpec, err = spec.Parse(specPath)
+		var openAPIErr error
+		apiSpec, openAPIErr = openapi.ParseFile(specPath)
+		if openAPIErr != nil {
+			var specErr error
+			apiSpec, specErr = spec.Parse(specPath)
+			if specErr != nil {
+				if looksLikeOpenAPISpec(raw) {
+					err = openAPIErr
+				} else {
+					err = specErr
+				}
+			}
 		}
 	}
 	if err != nil {
@@ -79,6 +89,30 @@ func CompileFromSpecFile(specPath, nameOverride string) (*CompileResult, error) 
 	}
 	res.ElapsedMS = time.Since(start).Milliseconds()
 	return res, nil
+}
+
+func looksLikeOpenAPISpec(raw []byte) bool {
+	// Parse top-level YAML/JSON document keys so long header comments or large
+	// leading info.description fields never hide the openapi/swagger marker.
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err == nil && len(doc.Content) > 0 {
+		root := doc.Content[0]
+		if root.Kind == yaml.MappingNode {
+			for i := 0; i+1 < len(root.Content); i += 2 {
+				key := strings.ToLower(strings.TrimSpace(root.Content[i].Value))
+				if key == "openapi" || key == "swagger" {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	// Fallback for syntactically broken YAML/JSON files.
+	lower := strings.ToLower(string(raw))
+	return strings.Contains(lower, "openapi:") ||
+		strings.Contains(lower, `"openapi"`) ||
+		strings.Contains(lower, "swagger:") ||
+		strings.Contains(lower, `"swagger"`)
 }
 
 // ArdiaRecordOptions configures background HAR capture through Ardia Browser

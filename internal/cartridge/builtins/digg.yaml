@@ -27,7 +27,7 @@ commands:
       topic:
         type: string
         default: ai
-        description: Topic slug (e.g. ai, technology, science, news)
+        description: Topic slug (e.g. ai, tech, science, news)
     extract_rules:
       rsc_key: stories
       fields:

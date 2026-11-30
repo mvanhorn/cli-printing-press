@@ -10,6 +10,7 @@ domains:
 trust:
   allowed_hosts:
     - site.api.espn.com
+    - www.espn.com
   read_only: true
 auth:
   strategy: none

@@ -316,10 +316,38 @@ func (c *Client) Route(ctx context.Context, input string) (*RouteDecision, error
 		}
 	}
 
+	// 2c. Multi-word phrase aliases on installed/built-in Cartridges (e.g.
+	// "trending github", "amazon package", "visit in chrome", "who won") beat
+	// bare single-token catalog matches like "github" or "amazon".
+	if host == "" {
+		for _, cart := range installed {
+			if matchCartridgePhraseAlias(cart, trimmed) {
+				return buildCartridgeDecision(trimmed, host, cart, true, fallback), nil
+			}
+		}
+		for _, cart := range builtins {
+			if matchCartridgePhraseAlias(cart, trimmed) {
+				return buildCartridgeDecision(trimmed, host, cart, true, fallback), nil
+			}
+		}
+	}
+
 	// 3. Check 616+ Printing Press Library registry entries.
 	cat, _ := c.Load(ctx, false)
 	if cat != nil {
 		if match, alts := matchCatalogEntry(cat, trimmed, host); match != nil {
+			// If an installed or built-in Cartridge exists for this catalog app
+			// (e.g. instacart matched via "add eggs to costco cart"), return the
+			// Cartridge decision so pp_route and pp_run always agree on mode and
+			// command instead of suggesting `pp run <app> --help`.
+			if cart := findCartridgeByName(installed, builtins, match.Name); cart != nil {
+				dec := buildCartridgeDecision(trimmed, host, cart, true, fallback)
+				dec.Alternatives = alts
+				if examples := ExtractSkillExamples(match.Name, 4); len(examples) > 0 {
+					dec.Examples = examples
+				}
+				return dec, nil
+			}
 			_, isInstalled := InstalledBinaryPath(match.Name)
 			recCmd := fmt.Sprintf("pp run %s --help", match.Name)
 			var examples []string
@@ -454,16 +482,30 @@ func buildCartridgeDecision(input, host string, cart *cartridge.Cartridge, insta
 
 func pickCommandName(cart *cartridge.Cartridge, input string) string {
 	lowerInput := strings.ToLower(input)
+	tokens := splitIntentTokens(lowerInput)
 	names := make([]string, 0, len(cart.Commands))
 	for k := range cart.Commands {
 		names = append(names, k)
 	}
 	sort.Strings(names)
-	// Prefer a command name explicitly echoed in the URL path or user intent.
+	// Prefer a command name explicitly echoed as a whole token in the user intent
+	// (avoids false substring matches like "address" matching "add").
 	for _, n := range names {
-		if strings.Contains(lowerInput, strings.ToLower(n)) {
+		if slices.Contains(tokens, strings.ToLower(n)) {
 			return n
 		}
+	}
+	// For URLs, allow path substring match (e.g. "/nba/scoreboard" -> "scoreboard").
+	if extractHost(input) != "" {
+		for _, n := range names {
+			if strings.Contains(lowerInput, strings.ToLower(n)) {
+				return n
+			}
+		}
+	}
+	// Prefer scoreboard when a sports query asks about game outcomes or scores.
+	if _, hasScoreboard := cart.Commands["scoreboard"]; hasScoreboard && hasAnyToken(tokens, []string{"won", "score", "scores", "game", "games", "beat", "playing", "standings"}) {
+		return "scoreboard"
 	}
 	for _, n := range names {
 		if cart.Commands[n].SyncDefault {
@@ -474,6 +516,20 @@ func pickCommandName(cart *cartridge.Cartridge, input string) string {
 		return names[0]
 	}
 	return ""
+}
+
+func findCartridgeByName(installed, builtins []*cartridge.Cartridge, name string) *cartridge.Cartridge {
+	for _, c := range installed {
+		if strings.EqualFold(c.Name, name) {
+			return c
+		}
+	}
+	for _, c := range builtins {
+		if strings.EqualFold(c.Name, name) {
+			return c
+		}
+	}
+	return nil
 }
 
 func matchCartridgeName(cart *cartridge.Cartridge, input string) bool {
@@ -488,6 +544,20 @@ func matchCartridgeName(cart *cartridge.Cartridge, input string) bool {
 	}
 	// Match hyphenated names expressed with spaces (e.g. "github trending").
 	return strings.Contains(name, "-") && strings.Contains(lower, strings.ReplaceAll(name, "-", " "))
+}
+
+func matchCartridgePhraseAlias(cart *cartridge.Cartridge, input string) bool {
+	lower := strings.ToLower(strings.TrimSpace(input))
+	if lower == "" {
+		return false
+	}
+	name := strings.ToLower(cart.Name)
+	for _, alias := range cartridgeIntentAliases[name] {
+		if strings.Contains(alias, " ") && strings.Contains(lower, alias) {
+			return true
+		}
+	}
+	return false
 }
 
 func matchCartridgeAlias(cart *cartridge.Cartridge, input string) bool {
@@ -512,14 +582,29 @@ func matchCartridgeAlias(cart *cartridge.Cartridge, input string) bool {
 }
 
 var cartridgeIntentAliases = map[string][]string{
-	"espn":            {"basketball", "football", "baseball", "hockey", "soccer", "nba", "nfl", "mlb", "nhl", "ncaa", "wnba", "mls", "scoreboard", "boxscore", "standings"},
+	"espn": {
+		"basketball", "football", "baseball", "hockey", "soccer",
+		"nba", "nfl", "mlb", "nhl", "ncaa", "wnba", "mls",
+		"scoreboard", "boxscore", "standings",
+		"who won", "game last night", "sports score", "sports scores",
+		"lakers", "warriors", "celtics", "knicks", "seahawks",
+		"mariners", "kraken", "chiefs", "yankees", "dodgers",
+		"49ers", "cowboys",
+	},
 	"hackernews":      {"hacker news", "ycombinator"},
 	"weather":         {"weather", "forecast", "temperature"},
-	"github-trending": {"github trending", "trending repos", "trending repositories"},
-	"chrome-history":  {"chrome history", "browser history", "visited pages"},
-	"techmeme":        {"techmeme", "tech news"},
-	"digg":            {"digg", "di.gg"},
-	"amazon-orders":   {"amazon orders", "amazon packages", "my amazon order"},
+	"github-trending": {"github trending", "trending github", "trending repos", "trending repositories"},
+	"chrome-history": {
+		"chrome history", "browser history", "browsing history",
+		"visited pages", "visit in chrome", "visited in chrome",
+		"pages did i visit", "recent tabs",
+	},
+	"techmeme": {"techmeme", "tech news"},
+	"digg":     {"digg", "di.gg"},
+	"amazon-orders": {
+		"amazon orders", "amazon order", "amazon packages", "amazon package",
+		"my amazon order", "amazon delivery", "amazon shipment", "track amazon",
+	},
 }
 
 func splitIntentTokens(s string) []string {

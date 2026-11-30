@@ -57,18 +57,56 @@ type rpcError struct {
 }
 
 // ServeStdio runs the newline-delimited JSON-RPC 2.0 MCP loop on r/w.
+// It returns promptly when ctx is cancelled (e.g., on SIGTERM/SIGINT) even if r
+// is still open and blocked awaiting input.
 func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
 	enc := json.NewEncoder(w)
 
-	for scanner.Scan() {
+	type scanResult struct {
+		line string
+		err  error
+		eof  bool
+	}
+	lines := make(chan scanResult, 1)
+	go func() {
+		defer close(lines)
+		for scanner.Scan() {
+			select {
+			case lines <- scanResult{line: scanner.Text()}:
+			case <-ctx.Done():
+				return
+			}
+		}
+		if err := scanner.Err(); err != nil {
+			select {
+			case lines <- scanResult{err: err}:
+			case <-ctx.Done():
+			}
+			return
+		}
+		select {
+		case lines <- scanResult{eof: true}:
+		case <-ctx.Done():
+		}
+	}()
+
+	for {
+		var res scanResult
+		var ok bool
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		default:
+		case res, ok = <-lines:
+			if !ok || res.eof {
+				return nil
+			}
+			if res.err != nil {
+				return res.err
+			}
 		}
-		line := strings.TrimSpace(scanner.Text())
+		line := strings.TrimSpace(res.line)
 		if line == "" {
 			continue
 		}
@@ -89,7 +127,6 @@ func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error
 			return err
 		}
 	}
-	return scanner.Err()
 }
 
 // Handle dispatches one JSON-RPC request and returns its response.

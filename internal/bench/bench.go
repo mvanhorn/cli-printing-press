@@ -219,7 +219,7 @@ func Run(ctx context.Context, c *cartridge.Cartridge, cmdName string, opts Optio
 		runs = 1
 	}
 
-	targetURL, err := resolveBenchURL(c, cmd)
+	targetURL, err := resolveBenchURL(c, cmd, opts.Params)
 	if err != nil {
 		return nil, err
 	}
@@ -318,15 +318,20 @@ func Run(ctx context.Context, c *cartridge.Cartridge, cmdName string, opts Optio
 
 // resolveBenchURL selects a benchmark URL strictly constrained to c.Trust.AllowedHosts.
 // Untrusted Homepage values are rejected so benchmarking can never contact hosts
-// outside the cartridge's allowlist.
-func resolveBenchURL(c *cartridge.Cartridge, cmd cartridge.CommandSpec) (string, error) {
+// outside the cartridge's allowlist, and `{param}` placeholders are expanded
+// using the exact same parameter resolution (defaults + strip_regex) as execution.
+func resolveBenchURL(c *cartridge.Cartridge, cmd cartridge.CommandSpec, provided map[string]string) (string, error) {
+	resolvedParams, err := cartridge.ResolveParams(cmd, provided)
+	if err != nil {
+		return "", err
+	}
 	candidates := []string{c.Homepage, cmd.URL}
 	if len(cmd.Steps) > 0 {
 		candidates = append(candidates, cmd.Steps[0].URL)
 	}
 	for _, raw := range candidates {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
+		trimmed := expandBenchURLTemplate(strings.TrimSpace(raw), resolvedParams)
+		if trimmed == "" || strings.Contains(trimmed, "{") || strings.Contains(trimmed, "}") {
 			continue
 		}
 		u, err := url.Parse(trimmed)
@@ -338,6 +343,19 @@ func resolveBenchURL(c *cartridge.Cartridge, cmd cartridge.CommandSpec) (string,
 		}
 	}
 	return "", fmt.Errorf("no benchmark URL within trust.allowed_hosts (%v) for cartridge %q", c.Trust.AllowedHosts, c.Name)
+}
+
+func expandBenchURLTemplate(raw string, params map[string]string) string {
+	if !strings.Contains(raw, "{") {
+		return raw
+	}
+	out := raw
+	for name, val := range params {
+		if trimmed := strings.TrimSpace(val); trimmed != "" {
+			out = strings.ReplaceAll(out, "{"+name+"}", url.PathEscape(trimmed))
+		}
+	}
+	return out
 }
 
 func defaultBrowserCapture(ctx context.Context, c *cartridge.Cartridge, targetURL string, baseClient *http.Client) (int, int64, string, error) {

@@ -288,29 +288,36 @@ func defaultHTMLDocument(doc *html.Node) map[string]any {
 func extractHTMLFields(scope *html.Node, fields map[string]FieldRule) map[string]any {
 	row := make(map[string]any, len(fields))
 	for name, rule := range fields {
-		target := scope
+		candidates := []*html.Node{scope}
 		if strings.TrimSpace(rule.Selector) != "" {
 			matches := querySelectorAll(scope, rule.Selector)
 			if len(matches) == 0 {
 				continue
 			}
-			target = matches[0]
-		}
-		var val string
-		if rule.Attr != "" {
-			val = nodeAttr(target, rule.Attr)
-		} else {
-			val = nodeTextContent(target)
+			candidates = matches
 		}
 		shouldTrim := true
 		if rule.Trim != nil {
 			shouldTrim = *rule.Trim
 		}
-		if shouldTrim {
-			val = collapseWhitespace(val)
-		}
-		if rule.Regex != "" {
-			val = applyFieldRegex(val, rule)
+		var val string
+		for _, target := range candidates {
+			var cand string
+			if rule.Attr != "" {
+				cand = nodeAttr(target, rule.Attr)
+			} else {
+				cand = nodeTextContent(target)
+			}
+			if shouldTrim {
+				cand = collapseWhitespace(cand)
+			}
+			if rule.Regex != "" {
+				cand = applyFieldRegex(cand, rule)
+			}
+			if cand != "" {
+				val = cand
+				break
+			}
 		}
 		if val == "" {
 			continue

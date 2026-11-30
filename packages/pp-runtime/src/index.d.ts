@@ -23,6 +23,7 @@ export interface ParamSpec {
   required?: boolean;
   default?: string;
   description?: string;
+  strip_regex?: string;
 }
 
 export interface FieldRule {

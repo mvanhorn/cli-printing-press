@@ -54,6 +54,12 @@ func TestRouteMatchesBuiltinCatalogAndFallback(t *testing.T) {
 				Description: "Costco warehouse receipt history CLI",
 				Homepage:    "https://www.costco.com",
 			},
+			{
+				Name:        "github",
+				Category:    "developer-tools",
+				Description: "GitHub API CLI",
+				Homepage:    "https://github.com",
+			},
 		},
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -155,7 +161,9 @@ func TestRouteMatchesBuiltinCatalogAndFallback(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, milkRoute.Matched)
 	assert.Equal(t, "instacart", milkRoute.App)
+	assert.Equal(t, "cartridge", milkRoute.Mode)
 	assert.True(t, milkRoute.Installed)
+	assert.Contains(t, milkRoute.Commands, "search")
 	assert.Contains(t, milkRoute.Alternatives, "costco")
 	assert.Equal(t, []string{
 		`instacart add costco "2% milk" --yes --json`,
@@ -167,6 +175,23 @@ func TestRouteMatchesBuiltinCatalogAndFallback(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, receiptRoute.Matched)
 	assert.Equal(t, "costco", receiptRoute.App)
+
+	// 6. Real-world natural-language phrasings route to the right built-in Cartridges.
+	for _, tc := range []struct {
+		query   string
+		wantApp string
+	}{
+		{"where is my amazon package?", "amazon-orders"},
+		{"who won the lakers game last night?", "espn"},
+		{"what pages did I visit in chrome today?", "chrome-history"},
+		{"trending github repos in go", "github-trending"},
+	} {
+		dec, rErr := client.Route(context.Background(), tc.query)
+		require.NoError(t, rErr)
+		assert.True(t, dec.Matched, "query=%q", tc.query)
+		assert.Equal(t, tc.wantApp, dec.App, "query=%q", tc.query)
+		assert.Equal(t, "cartridge", dec.Mode, "query=%q", tc.query)
+	}
 }
 
 func TestZeroGoPrebuiltBinaryInstallVerifiesChecksum(t *testing.T) {

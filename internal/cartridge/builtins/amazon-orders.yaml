@@ -43,7 +43,7 @@ commands:
         order_id:
           regex: '((?:\d{3}-\d{7}-\d{7}|D\d{2}-\d{7}-\d{7}))'
         placed:
-          regex: 'ORDER PLACED\s+([A-Za-z]+\s+\d{1,2},\s+\d{4})'
+          regex: '(?i)order placed\s+([A-Za-z]+\s+\d{1,2},\s+\d{4})'
         total:
           regex: '(\$[\d,]+\.\d{2})'
         status:
@@ -112,6 +112,6 @@ commands:
         status:
           selector: h1, .pt-promise-main-slot
         carrier:
-          regex: '((?:UPS|USPS|FedEx|AMZL|Amazon)[^|\n]{0,40})'
+          regex: '(?i)(?:shipped with|carrier|delivered by)\s*:?\s*([A-Za-z0-9 .-]{2,32})'
         tracking_id:
           regex: 'Tracking ID:?\s*([A-Z0-9-]+)'
