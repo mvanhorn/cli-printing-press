@@ -2,6 +2,7 @@ package heal
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -119,4 +120,54 @@ func TestApplySurgicalPatchAllowsReadOnlyGraphQLPOSTAndBlocksGraphQLMutations(t 
 	_, err = ApplySurgicalPatch(target, freshMut, "carts", "")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "mutating")
+}
+
+func TestExportContributionBundleScrubsStepBodyQueryAndParamSecrets(t *testing.T) {
+	c := &cartridge.Cartridge{
+		Schema:      cartridge.SchemaVersionV2,
+		Name:        "secret-cart",
+		Version:     "2.0.0",
+		Description: "Export scrub test",
+		Homepage:    "https://api.shop.example/?access_token=HOME_SECRET",
+		Trust:       cartridge.TrustPolicy{AllowedHosts: []string{"api.shop.example"}, ReadOnly: true},
+		Commands: map[string]cartridge.CommandSpec{
+			"search": {
+				Description: "Chained search",
+				Params: map[string]cartridge.ParamSpec{
+					"api_key": {Type: "string", Default: "PARAM_DEFAULT_SECRET"},
+					"query":   {Type: "string", Default: "milk"},
+				},
+				Query: map[string]string{"token": "QUERY_SECRET", "q": "{query}"},
+				Steps: []cartridge.StepSpec{
+					{
+						Name:    "step1",
+						Method:  "POST",
+						URL:     "https://api.shop.example/graphql?api_key=STEP_URL_SECRET",
+						Headers: map[string]string{"Authorization": "Bearer STEP_HDR_SECRET", "Accept": "application/json"},
+						Query:   map[string]string{"secret": "STEP_QUERY_SECRET"},
+						Body:    `{"operationName":"Search","variables":{"q":"milk","token":"STEP_BODY_SECRET"},"extensions":{"persistedQuery":{"sha256Hash":"keephash123"}}}`,
+					},
+				},
+			},
+		},
+	}
+
+	outDir := filepath.Join(t.TempDir(), "bundle")
+	require.NoError(t, ExportContributionBundle(outDir, c, []string{"test export"}))
+
+	exported, err := os.ReadFile(filepath.Join(outDir, "cartridge.yaml"))
+	require.NoError(t, err)
+	text := string(exported)
+	for _, secret := range []string{
+		"HOME_SECRET",
+		"PARAM_DEFAULT_SECRET",
+		"QUERY_SECRET",
+		"STEP_URL_SECRET",
+		"STEP_HDR_SECRET",
+		"STEP_QUERY_SECRET",
+		"STEP_BODY_SECRET",
+	} {
+		assert.NotContains(t, text, secret, "exported contribution bundle must scrub %s", secret)
+	}
+	assert.Contains(t, text, "keephash123", "non-secret GraphQL persistedQuery sha256Hash should be preserved")
 }
