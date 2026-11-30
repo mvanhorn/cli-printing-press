@@ -210,7 +210,7 @@ func discoverLibrarySpecs(root string) ([]specCandidate, error) {
 		return nil, fmt.Errorf("reading library dir %s: %w", root, err)
 	}
 	var out []specCandidate
-	specNames := []string{"spec.yaml", "spec.yml", "openapi.yaml", "openapi.json"}
+	specNames := []string{"spec.yaml", "spec.yml", "spec.json", "openapi.yaml", "openapi.json"}
 	findSpec := func(dir string) string {
 		for _, name := range specNames {
 			p := filepath.Join(dir, name)

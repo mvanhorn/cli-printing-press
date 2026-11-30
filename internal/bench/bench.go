@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -80,9 +81,12 @@ func Load(path string) (*Store, error) {
 	return &st, nil
 }
 
-// Save writes the benchmark store to disk with 0600 permissions.
+// Save atomically persists the benchmark store to disk with 0600 permissions
+// via a sibling temp file + fsync + rename so concurrent readers never see
+// truncated JSON.
 func Save(path string, st *Store) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	st.SchemaVersion = 1
@@ -90,7 +94,87 @@ func Save(path string, st *Store) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, raw, 0o600)
+	raw = append(raw, '\n')
+
+	tmpFile, err := os.CreateTemp(dir, ".bench-*.tmp")
+	if err != nil {
+		return fmt.Errorf("creating temp bench store: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("chmod temp bench store: %w", err)
+	}
+	if _, err := tmpFile.Write(raw); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("writing temp bench store: %w", err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("syncing temp bench store: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("closing temp bench store: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("committing bench store: %w", err)
+	}
+	cleanup = false
+	return nil
+}
+
+// UpdateStore acquires an exclusive lockfile around Load -> mutate -> atomic
+// Save so parallel `pp bench` invocations never overwrite each other's updates.
+func UpdateStore(path string, fn func(*Store) error) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("creating bench store dir: %w", err)
+	}
+	unlock, err := acquireBenchLock(path+".lock", 10*time.Second)
+	if err != nil {
+		return fmt.Errorf("locking benchmark store: %w", err)
+	}
+	defer unlock()
+
+	st, err := Load(path)
+	if err != nil {
+		return fmt.Errorf("loading benchmark store: %w", err)
+	}
+	if err := fn(st); err != nil {
+		return err
+	}
+	if err := Save(path, st); err != nil {
+		return fmt.Errorf("saving benchmark store: %w", err)
+	}
+	return nil
+}
+
+func acquireBenchLock(lockPath string, timeout time.Duration) (func(), error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+			_ = f.Close()
+			return func() { _ = os.Remove(lockPath) }, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, err
+		}
+		if info, statErr := os.Stat(lockPath); statErr == nil && time.Since(info.ModTime()) > 60*time.Second {
+			_ = os.Remove(lockPath)
+			continue
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("timed out waiting for lock %s", lockPath)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
 }
 
 // Lookup returns the latest measured benchmark entry for an app (if any).
@@ -118,7 +202,7 @@ func Lookup(app string) (*Entry, bool) {
 
 // Run executes a real read-only head-to-head latency + byte/token benchmark
 // between a Cartridge command and a background browser DOM capture, persisting
-// median results into ~/.pp/bench.json.
+// median results into ~/.pp/bench.json under a file lock.
 func Run(ctx context.Context, c *cartridge.Cartridge, cmdName string, opts Options) (*Entry, error) {
 	if c == nil {
 		return nil, errors.New("cartridge is required")
@@ -133,6 +217,11 @@ func Run(ctx context.Context, c *cartridge.Cartridge, cmdName string, opts Optio
 	runs := opts.Runs
 	if runs <= 0 {
 		runs = 1
+	}
+
+	targetURL, err := resolveBenchURL(c, cmd)
+	if err != nil {
+		return nil, err
 	}
 
 	var (
@@ -160,11 +249,10 @@ func Run(ctx context.Context, c *cartridge.Cartridge, cmdName string, opts Optio
 		cartSizes = append(cartSizes, len(encoded))
 	}
 
-	targetURL := resolveBenchURL(c, cmd)
 	captureFn := opts.BrowserCapture
 	if captureFn == nil {
 		captureFn = func(callCtx context.Context, u string) (int, int64, string, error) {
-			return defaultBrowserCapture(callCtx, u, opts.HTTPClient)
+			return defaultBrowserCapture(callCtx, c, u, opts.HTTPClient)
 		}
 	}
 
@@ -218,78 +306,165 @@ func Run(ctx context.Context, c *cartridge.Cartridge, cmdName string, opts Optio
 	if err != nil {
 		return nil, fmt.Errorf("resolving benchmark store path: %w", err)
 	}
-	st, err := Load(path)
-	if err != nil {
-		return nil, fmt.Errorf("loading benchmark store: %w", err)
-	}
-	st.Entries[strings.ToLower(c.Name)] = entry
-	st.Entries[strings.ToLower(c.Name+"."+cmdName)] = entry
-	if err := Save(path, st); err != nil {
-		return nil, fmt.Errorf("saving benchmark store: %w", err)
+	if err := UpdateStore(path, func(st *Store) error {
+		st.Entries[strings.ToLower(c.Name)] = entry
+		st.Entries[strings.ToLower(c.Name+"."+cmdName)] = entry
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	return &entry, nil
 }
 
-func resolveBenchURL(c *cartridge.Cartridge, cmd cartridge.CommandSpec) string {
-	if strings.TrimSpace(c.Homepage) != "" {
-		return strings.TrimSpace(c.Homepage)
-	}
-	if strings.TrimSpace(cmd.URL) != "" {
-		return strings.TrimSpace(cmd.URL)
-	}
+// resolveBenchURL selects a benchmark URL strictly constrained to c.Trust.AllowedHosts.
+// Untrusted Homepage values are rejected so benchmarking can never contact hosts
+// outside the cartridge's allowlist.
+func resolveBenchURL(c *cartridge.Cartridge, cmd cartridge.CommandSpec) (string, error) {
+	candidates := []string{c.Homepage, cmd.URL}
 	if len(cmd.Steps) > 0 {
-		return strings.TrimSpace(cmd.Steps[0].URL)
+		candidates = append(candidates, cmd.Steps[0].URL)
 	}
-	return ""
+	for _, raw := range candidates {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		u, err := url.Parse(trimmed)
+		if err != nil || u.Hostname() == "" {
+			continue
+		}
+		if c.HostAllowed(u.Hostname()) {
+			return trimmed, nil
+		}
+	}
+	return "", fmt.Errorf("no benchmark URL within trust.allowed_hosts (%v) for cartridge %q", c.Trust.AllowedHosts, c.Name)
 }
 
-func defaultBrowserCapture(ctx context.Context, targetURL string, client *http.Client) (int, int64, string, error) {
-	if targetURL == "" {
-		return 0, 0, "", errors.New("no benchmark URL available")
+func defaultBrowserCapture(ctx context.Context, c *cartridge.Cartridge, targetURL string, baseClient *http.Client) (int, int64, string, error) {
+	parsed, err := url.Parse(targetURL)
+	if err != nil || parsed.Hostname() == "" || !c.HostAllowed(parsed.Hostname()) {
+		return 0, 0, "", fmt.Errorf("benchmark target URL %q is not in trust.allowed_hosts", targetURL)
 	}
-	// Prefer a real background Ardia browser snapshot capture (zero focus steal).
-	if ardiaBin, err := exec.LookPath("ardia"); err == nil {
-		start := time.Now()
-		sessionID := fmt.Sprintf("pp-bench-%d", time.Now().UnixNano())
-		runArdia := func(callCtx context.Context, args ...string) ([]byte, error) {
-			full := append([]string{"browse", "--session", sessionID, "--no-changes", "--no-content-boundaries", "--full"}, args...)
-			proc := exec.CommandContext(callCtx, ardiaBin, full...)
-			proc.Env = append(os.Environ(), "ARDIA_BACKGROUND=1")
-			return proc.CombinedOutput()
-		}
-		if _, openErr := runArdia(ctx, "open", targetURL); openErr == nil {
-			defer func() {
-				cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				_, _ = runArdia(cleanCtx, "close", "--all")
-			}()
-			snapOut, snapErr := runArdia(ctx, "snapshot")
-			if snapErr == nil && len(snapOut) > 0 {
-				return len(snapOut), time.Since(start).Milliseconds(), "ardia-snapshot", nil
+
+	// Build a host-allowlisted HTTP client for preflight and HTTP baseline fallback.
+	transport := http.DefaultTransport
+	if baseClient != nil && baseClient.Transport != nil {
+		transport = baseClient.Transport
+	}
+	safeClient := &http.Client{
+		Transport: transport,
+		Timeout:   20 * time.Second,
+		CheckRedirect: func(next *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("stopped after 5 redirects")
+			}
+			if !c.HostAllowed(next.URL.Hostname()) {
+				return fmt.Errorf("benchmark redirect to disallowed host %q blocked by trust.allowed_hosts", next.URL.Hostname())
+			}
+			if len(via) > 0 && !strings.EqualFold(via[len(via)-1].URL.Hostname(), next.URL.Hostname()) {
+				next.Header.Del("Cookie")
+				next.Header.Del("Authorization")
+			}
+			return nil
+		},
+	}
+
+	// Prefer a real background Ardia browser snapshot capture (zero focus steal)
+	// only when no custom test HTTPClient was injected and Ardia is on PATH.
+	if baseClient == nil {
+		if ardiaBin, err := exec.LookPath("ardia"); err == nil {
+			// Preflight redirects against trust.allowed_hosts before Ardia navigates.
+			if preflightErr := preflightBenchRedirects(ctx, c, targetURL, transport); preflightErr != nil {
+				return 0, 0, "", preflightErr
+			}
+			start := time.Now()
+			sessionID := fmt.Sprintf("pp-bench-%d", time.Now().UnixNano())
+			runArdia := func(callCtx context.Context, args ...string) ([]byte, error) {
+				full := append([]string{"browse", "--session", sessionID, "--no-changes", "--no-content-boundaries", "--full"}, args...)
+				proc := exec.CommandContext(callCtx, ardiaBin, full...)
+				proc.Env = append(os.Environ(), "ARDIA_BACKGROUND=1")
+				return proc.CombinedOutput()
+			}
+			if _, openErr := runArdia(ctx, "open", targetURL); openErr == nil {
+				defer func() {
+					cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					_, _ = runArdia(cleanCtx, "close", "--all")
+				}()
+				landedOut, lErr := runArdia(ctx, "get", "url")
+				if lErr == nil {
+					if lu, pErr := url.Parse(strings.TrimSpace(string(landedOut))); pErr == nil && lu.Hostname() != "" && !c.HostAllowed(lu.Hostname()) {
+						return 0, 0, "", fmt.Errorf("benchmark browser landed on disallowed host %q", lu.Hostname())
+					}
+				}
+				snapOut, snapErr := runArdia(ctx, "snapshot")
+				if snapErr == nil && len(snapOut) > 0 {
+					return len(snapOut), time.Since(start).Milliseconds(), "ardia-snapshot", nil
+				}
 			}
 		}
 	}
 
-	// Fallback: direct full HTML fetch so headless CI / non-Ardia hosts still get real byte measurements.
-	if client == nil {
-		client = &http.Client{Timeout: 20 * time.Second}
-	}
+	// Host-allowlisted HTTP HTML baseline fallback.
 	start := time.Now()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return 0, 0, "", err
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)")
-	resp, err := client.Do(req)
+	resp, err := safeClient.Do(req)
 	if err != nil {
 		return 0, 0, "", err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return 0, 0, "", fmt.Errorf("baseline URL %s returned HTTP %d (refusing to record error page as benchmark)", targetURL, resp.StatusCode)
+	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
 		return 0, 0, "", err
 	}
 	return len(raw), time.Since(start).Milliseconds(), "http-html-baseline", nil
+}
+
+func preflightBenchRedirects(ctx context.Context, c *cartridge.Cartridge, rawURL string, transport http.RoundTripper) error {
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   5 * time.Second,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	cur := rawURL
+	for range 5 {
+		parsed, err := url.Parse(cur)
+		if err != nil || parsed.Hostname() == "" || !c.HostAllowed(parsed.Hostname()) {
+			return fmt.Errorf("benchmark URL %q is outside trust.allowed_hosts", cur)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodHead, cur, nil)
+		if err != nil {
+			return nil
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			loc := strings.TrimSpace(resp.Header.Get("Location"))
+			if loc == "" {
+				return fmt.Errorf("benchmark redirect HTTP %d missing Location", resp.StatusCode)
+			}
+			next, err := parsed.Parse(loc)
+			if err != nil || next.Hostname() == "" || !c.HostAllowed(next.Hostname()) {
+				return fmt.Errorf("benchmark redirect to disallowed host %q blocked by trust.allowed_hosts", next.Hostname())
+			}
+			cur = next.String()
+			continue
+		}
+		return nil
+	}
+	return errors.New("benchmark preflight stopped after 5 redirects")
 }
 
 func medianInt64(vals []int64) int64 {

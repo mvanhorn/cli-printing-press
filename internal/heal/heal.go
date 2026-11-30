@@ -2,6 +2,7 @@ package heal
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -358,7 +359,8 @@ func writePRBundle(dir string, c *cartridge.Cartridge, scrubbedChanges []string)
 }
 
 // scrubCartridgeForExport produces a clean deep copy of c with sensitive
-// headers and credential-bearing URL components stripped before sharing.
+// headers, query parameters, request bodies, step fields, homepage secrets, and
+// sensitive parameter defaults stripped before sharing.
 func scrubCartridgeForExport(c *cartridge.Cartridge) (*cartridge.Cartridge, error) {
 	raw, err := c.MarshalYAML()
 	if err != nil {
@@ -368,23 +370,112 @@ func scrubCartridgeForExport(c *cartridge.Cartridge) (*cartridge.Cartridge, erro
 	if err != nil {
 		return nil, err
 	}
+	if clone.Homepage != "" {
+		clone.Homepage = scrubURLSecrets(clone.Homepage)
+	}
 	for name, cmd := range clone.Commands {
 		if cmd.URL != "" {
 			cmd.URL = scrubURLSecrets(cmd.URL)
 		}
-		if len(cmd.Headers) > 0 {
-			cleanHeaders := make(map[string]string)
-			for k, v := range cmd.Headers {
-				if isSensitiveHeader(k) {
-					continue
+		cmd.Headers = scrubHeaderMap(cmd.Headers)
+		cmd.Query = scrubQueryMap(cmd.Query)
+		cmd.Body = scrubBodySecrets(cmd.Body)
+		if len(cmd.Params) > 0 {
+			for pName, pSpec := range cmd.Params {
+				if isSensitiveQueryParam(strings.ToLower(strings.TrimSpace(pName))) {
+					pSpec.Default = ""
+					cmd.Params[pName] = pSpec
 				}
-				cleanHeaders[k] = v
 			}
-			cmd.Headers = cleanHeaders
+		}
+		for i := range cmd.Steps {
+			st := cmd.Steps[i]
+			if st.URL != "" {
+				st.URL = scrubURLSecrets(st.URL)
+			}
+			st.Headers = scrubHeaderMap(st.Headers)
+			st.Query = scrubQueryMap(st.Query)
+			st.Body = scrubBodySecrets(st.Body)
+			cmd.Steps[i] = st
 		}
 		clone.Commands[name] = cmd
 	}
 	return clone, nil
+}
+
+func scrubHeaderMap(headers map[string]string) map[string]string {
+	if len(headers) == 0 {
+		return headers
+	}
+	clean := make(map[string]string, len(headers))
+	for k, v := range headers {
+		if isSensitiveHeader(k) {
+			continue
+		}
+		clean[k] = v
+	}
+	return clean
+}
+
+func scrubQueryMap(query map[string]string) map[string]string {
+	if len(query) == 0 {
+		return query
+	}
+	clean := make(map[string]string, len(query))
+	for k, v := range query {
+		if isSensitiveQueryParam(strings.ToLower(strings.TrimSpace(k))) {
+			clean[k] = "REDACTED"
+			continue
+		}
+		clean[k] = v
+	}
+	return clean
+}
+
+func scrubBodySecrets(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return raw
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil {
+		cleaned := scrubJSONExportValue(parsed)
+		if encoded, mErr := json.Marshal(cleaned); mErr == nil {
+			return string(encoded)
+		}
+	}
+	// Non-JSON body templates may contain literal secrets; strip if suspicious.
+	lower := strings.ToLower(trimmed)
+	for _, tok := range []string{"bearer ", "token", "secret", "password", "api_key", "apikey", "cookie"} {
+		if strings.Contains(lower, tok) {
+			return ""
+		}
+	}
+	return raw
+}
+
+func scrubJSONExportValue(v any) any {
+	switch typed := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		for k, val := range typed {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			if lk != "sha256hash" && (isSensitiveQueryParam(lk) || isSensitiveHeader(lk)) {
+				out[k] = "REDACTED"
+				continue
+			}
+			out[k] = scrubJSONExportValue(val)
+		}
+		return out
+	case []any:
+		out := make([]any, 0, len(typed))
+		for _, item := range typed {
+			out = append(out, scrubJSONExportValue(item))
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 func isSensitiveHeader(name string) bool {

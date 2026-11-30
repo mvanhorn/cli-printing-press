@@ -1118,13 +1118,23 @@ func newHealCmd() *cobra.Command {
 				return err
 			}
 			cmdName := args[1]
+			if _, exists := c.Commands[cmdName]; !exists {
+				return fmt.Errorf("unknown command %q on cartridge %q", cmdName, c.Name)
+			}
 
 			if contribute && prBundleDir == "" {
 				home, hErr := cartridge.HomeDir()
 				if hErr != nil {
 					return hErr
 				}
-				prBundleDir = filepath.Join(home, "contributions", fmt.Sprintf("%s-%s-%s", c.Name, cmdName, time.Now().UTC().Format("20060102-150405")))
+				contribRoot := filepath.Join(home, "contributions")
+				safeName := sanitizePathSlug(c.Name) + "-" + sanitizePathSlug(cmdName) + "-" + time.Now().UTC().Format("20060102-150405")
+				candidate := filepath.Join(contribRoot, safeName)
+				rel, relErr := filepath.Rel(contribRoot, candidate)
+				if relErr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+					return fmt.Errorf("invalid contribution bundle path for %s.%s", c.Name, cmdName)
+				}
+				prBundleDir = candidate
 			}
 
 			var journal *cartridge.Journal
@@ -1229,6 +1239,22 @@ func newHealCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&contribute, "contribute", false, "Emit a PII/auth-scrubbed PR bundle under ~/.pp/contributions/ ready to share with the Cartridge Registry")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output as JSON")
 	return cmd
+}
+
+func sanitizePathSlug(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	s := strings.Trim(b.String(), "-_")
+	if s == "" {
+		return "item"
+	}
+	return s
 }
 
 func newArdiaCmd() *cobra.Command {

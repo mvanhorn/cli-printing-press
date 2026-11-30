@@ -89,4 +89,71 @@ func TestRunPersistsMeasuredBenchmarkAndLookupFindsIt(t *testing.T) {
 	})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "benchmark store")
+
+	// Reset store and test host-allowlist enforcement + HTTP error-page rejection.
+	require.NoError(t, os.Remove(benchPath))
+
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/items":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"items":[{"id":"1"}]}`))
+		case "/redir-evil":
+			http.Redirect(w, r, "https://evil.example/page", http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte("not found"))
+		}
+	}))
+	defer errSrv.Close()
+	eu, err := url.Parse(errSrv.URL)
+	require.NoError(t, err)
+
+	// 1. Disallowed Homepage is ignored in favor of allowed command URL, and HTTP 404 baseline is rejected.
+	cBadHome := &cartridge.Cartridge{
+		Schema:      cartridge.SchemaVersionV2,
+		Name:        "bad-home",
+		Version:     "2.0.0",
+		Description: "Disallowed homepage test",
+		Homepage:    "https://evil.example/internal",
+		Trust:       cartridge.TrustPolicy{AllowedHosts: []string{eu.Hostname()}, ReadOnly: true},
+		Commands: map[string]cartridge.CommandSpec{
+			"list": {Method: "GET", URL: errSrv.URL + "/items", Extract: "$.items[*]"},
+		},
+	}
+	resolved, err := resolveBenchURL(cBadHome, cBadHome.Commands["list"])
+	require.NoError(t, err)
+	assert.Equal(t, errSrv.URL+"/items", resolved, "disallowed Homepage must never be chosen as benchmark URL")
+
+	// 2. HTTP 404 baseline fails instead of saving error page metrics.
+	c404 := &cartridge.Cartridge{
+		Schema:      cartridge.SchemaVersionV2,
+		Name:        "err-home",
+		Version:     "2.0.0",
+		Description: "404 homepage test",
+		Homepage:    errSrv.URL + "/missing",
+		Trust:       cartridge.TrustPolicy{AllowedHosts: []string{eu.Hostname()}, ReadOnly: true},
+		Commands: map[string]cartridge.CommandSpec{
+			"list": {Method: "GET", URL: errSrv.URL + "/items", Extract: "$.items[*]"},
+		},
+	}
+	_, err = Run(context.Background(), c404, "list", Options{HTTPClient: errSrv.Client()})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "HTTP 404")
+
+	// 3. Redirect to disallowed host is blocked by HTTP baseline CheckRedirect.
+	cRedir := &cartridge.Cartridge{
+		Schema:      cartridge.SchemaVersionV2,
+		Name:        "redir-home",
+		Version:     "2.0.0",
+		Description: "Disallowed redirect test",
+		Homepage:    errSrv.URL + "/redir-evil",
+		Trust:       cartridge.TrustPolicy{AllowedHosts: []string{eu.Hostname()}, ReadOnly: true},
+		Commands: map[string]cartridge.CommandSpec{
+			"list": {Method: "GET", URL: errSrv.URL + "/items", Extract: "$.items[*]"},
+		},
+	}
+	_, err = Run(context.Background(), cRedir, "list", Options{HTTPClient: errSrv.Client()})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "disallowed host")
 }

@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -55,7 +56,8 @@ func GenerateAuthToken() (string, error) {
 }
 
 // Handler returns the configured http.Handler for the `/v1/*` API surface,
-// enforcing origin checks, Bearer token auth, and JSON Content-Type validation.
+// enforcing CORS preflight handling for trusted localhost/extension origins,
+// Bearer token auth, and JSON Content-Type validation.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/health", s.handleHealth)
@@ -64,7 +66,26 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/exec", s.requireClientAuth(true, s.handleExec))
 	mux.HandleFunc("POST /v1/compile", s.requireClientAuth(true, s.handleCompile))
 	mux.HandleFunc("POST /v1/heal", s.requireClientAuth(true, s.handleHeal))
-	return mux
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		if origin != "" {
+			if !isTrustedOrigin(origin) {
+				writeError(w, http.StatusForbidden, cartridge.ClassBlocked, fmt.Sprintf("untrusted Origin %q rejected", origin))
+				return
+			}
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-PP-Token")
+			w.Header().Set("Access-Control-Max-Age", "300")
+		}
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) requireClientAuth(requireJSON bool, next http.HandlerFunc) http.HandlerFunc {
@@ -176,7 +197,7 @@ func (s *Server) ListenAndServe(ctx context.Context, host string, port int, sock
 		if port <= 0 {
 			port = DefaultPort
 		}
-		ln, err = net.Listen("tcp", fmt.Sprintf("%s:%d", bindHost, port))
+		ln, err = net.Listen("tcp", net.JoinHostPort(bindHost, strconv.Itoa(port)))
 		if err != nil {
 			return fmt.Errorf("listening on %s:%d: %w", bindHost, port, err)
 		}

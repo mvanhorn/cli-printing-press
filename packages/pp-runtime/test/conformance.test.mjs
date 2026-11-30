@@ -171,6 +171,66 @@ test("runtime safety: browser-session rejection, optional steps, parse-drift aut
     targetSrv.close();
     redirSrv.close();
   }
+
+  // 5. Quoted inputs in GraphQL/JSON body templates produce valid JSON while keeping numbers numeric.
+  let seenBody = "";
+  const quotedCart = {
+    schema: SCHEMA_V2,
+    name: "quoted-gql",
+    version: "2.0.0",
+    trust: { allowed_hosts: ["api.shop.test"], read_only: true },
+    commands: {
+      search: {
+        driver: "graphql",
+        method: "POST",
+        url: "https://api.shop.test/graphql",
+        params: { q: { required: true }, qty: { default: "2" } },
+        body: '{"variables":{"query":"{q}","qty":{qty}}}',
+      },
+    },
+  };
+  await executeCartridge(quotedCart, "search", {
+    params: { q: '12" skillet\\pan' },
+    transport: async (req) => {
+      seenBody = req.body;
+      return { status: 200, body: JSON.stringify({ ok: true }) };
+    },
+  });
+  const parsedBody = JSON.parse(seenBody);
+  assert.equal(parsedBody.variables.query, '12" skillet\\pan');
+  assert.equal(parsedBody.variables.qty, 2);
+
+  // 6. Configured env_bearer credentials are resolved or rejected cleanly when missing.
+  let seenBearer = null;
+  const authSrv = http.createServer((req, res) => {
+    seenBearer = req.headers.authorization || null;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ authed: true }));
+  });
+  await new Promise((resolve) => authSrv.listen(0, "127.0.0.1", resolve));
+  const authPort = authSrv.address().port;
+  try {
+    const authCart = {
+      schema: SCHEMA_V2,
+      name: "bearer-api",
+      version: "2.0.0",
+      trust: { allowed_hosts: ["127.0.0.1"], read_only: true },
+      auth: { strategy: "env_bearer", env_var: "PP_TEST_BEARER_TOKEN" },
+      commands: { me: { method: "GET", url: `http://127.0.0.1:${authPort}/me` } },
+    };
+    delete process.env.PP_TEST_BEARER_TOKEN;
+    await assert.rejects(
+      () => executeCartridge(authCart, "me"),
+      (err) => err instanceof ExecError && err.errorClass === "auth_error",
+    );
+    process.env.PP_TEST_BEARER_TOKEN = "tok_live_999";
+    const authRes = await executeCartridge(authCart, "me");
+    assert.deepEqual(authRes.data, { authed: true });
+    assert.equal(seenBearer, "Bearer tok_live_999");
+  } finally {
+    delete process.env.PP_TEST_BEARER_TOKEN;
+    authSrv.close();
+  }
 });
 
 test("conformance: multi-step execution, compaction, mutation gate, and auto-heal", async () => {

@@ -791,7 +791,66 @@ function detectGraphQLDrift(parsed, status) {
   }
 }
 
-function buildRequest(c, spec, driver, params) {
+function renderJSONTemplate(tmpl, params) {
+  const s = String(tmpl || "");
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (inString) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        out += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+        out += ch;
+        continue;
+      }
+    } else if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+
+    if (ch === "{") {
+      const closeIdx = s.indexOf("}", i + 1);
+      if (closeIdx > i + 1) {
+        const key = s.slice(i + 1, closeIdx);
+        if (Object.prototype.hasOwnProperty.call(params, key)) {
+          const val = String(params[key] ?? "");
+          if (inString) {
+            out += JSON.stringify(val).slice(1, -1);
+          } else if (isJSONScalarLiteral(val)) {
+            out += val.trim();
+          } else {
+            out += JSON.stringify(val);
+          }
+          i = closeIdx;
+          continue;
+        }
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function isJSONScalarLiteral(raw) {
+  const s = String(raw || "").trim();
+  if (s === "true" || s === "false" || s === "null") return true;
+  if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(s)) return true;
+  return false;
+}
+
+function buildRequest(c, spec, driver, params, applyDefaultAuth = false) {
   const renderedURL = renderTemplate(spec.url, params, true);
   const u = new URL(renderedURL);
   if (!isHostAllowed(u.hostname, c.trust?.allowed_hosts || [])) {
@@ -810,7 +869,7 @@ function buildRequest(c, spec, driver, params) {
   let body;
   if (driver === "graphql") {
     if (spec.body && spec.body.trim()) {
-      body = renderTemplate(spec.body, params, false);
+      body = renderJSONTemplate(spec.body, params);
     } else {
       const payload = { variables: params };
       if (spec.graphql_query) payload.query = spec.graphql_query;
@@ -819,13 +878,54 @@ function buildRequest(c, spec, driver, params) {
     }
     headers["Content-Type"] = "application/json";
   } else if (spec.body && spec.body.trim()) {
-    body = renderTemplate(spec.body, params, false);
+    const trimmed = spec.body.trim();
+    body = trimmed.startsWith("{") || trimmed.startsWith("[")
+      ? renderJSONTemplate(spec.body, params)
+      : renderTemplate(spec.body, params, false);
     headers["Content-Type"] = "application/json";
   }
   for (const [k, v] of Object.entries(spec.headers || {})) {
     headers[k] = renderTemplate(v, params, false);
   }
+  if (applyDefaultAuth) {
+    applyConfiguredAuth(c, headers, u);
+  }
   return { url: u.toString(), host: u.hostname, method, headers, body, allowedHosts: c.trust?.allowed_hosts || [] };
+}
+
+function applyConfiguredAuth(c, headers, urlObj) {
+  const auth = c?.auth;
+  const strat = String(auth?.strategy || "").toLowerCase().trim();
+  if (!strat || strat === "none") return;
+
+  const envMap = typeof process !== "undefined" && process?.env ? process.env : null;
+  if (strat === "env_bearer" || strat === "env_api_key" || strat === "header") {
+    const envVar = String(auth?.env_var || "").trim();
+    const secret = envVar && envMap ? String(envMap[envVar] || "").trim() : "";
+    if (!secret) {
+      throw new ExecError({
+        code: 4,
+        errorClass: "auth_error",
+        message: envVar
+          ? `missing required credential env var ${envVar} for auth strategy ${strat}`
+          : `auth strategy ${strat} requires env_var or a custom transport`,
+      });
+    }
+    if (auth?.query_param) {
+      urlObj.searchParams.set(auth.query_param, secret);
+      return;
+    }
+    const headerName = auth?.header || (strat === "env_bearer" ? "Authorization" : "X-API-Key");
+    const prefix = auth?.prefix !== undefined ? auth.prefix : strat === "env_bearer" ? "Bearer " : "";
+    headers[headerName] = prefix + secret;
+    return;
+  }
+
+  throw new ExecError({
+    code: 4,
+    errorClass: "auth_error",
+    message: `auth strategy ${strat} is not supported by default fetch transport (supply options.transport or run via pp serve)`,
+  });
 }
 
 export async function executeCartridge(cartridge, commandName, options = {}) {
@@ -921,7 +1021,7 @@ async function executeOnce(c, cmdName, opts) {
       }
       try {
         const stepDriver = effectiveStepDriver(step);
-        const req = buildRequest(c, step, stepDriver, params);
+        const req = buildRequest(c, step, stepDriver, params, !hasCustomTransport);
         const resp = await transport(req);
         httpStatus = resp.status;
         classifyStatus(resp.status, req.host, resp.body);
@@ -958,8 +1058,8 @@ async function executeOnce(c, cmdName, opts) {
       }
     }
   } else {
-    const req = buildRequest(c, cmd, driver, params);
     if (opts.dryRun) {
+      const req = buildRequest(c, cmd, driver, params, false);
       return {
         cartridge: c.name,
         command: cmdName,
@@ -977,6 +1077,7 @@ async function executeOnce(c, cmdName, opts) {
         message: `command ${c.name}.${cmdName} requires a browser-session transport (provide options.transport or run via pp serve / Ardia / Chrome)`,
       });
     }
+    const req = buildRequest(c, cmd, driver, params, !hasCustomTransport);
     const resp = await transport(req);
     httpStatus = resp.status;
     classifyStatus(resp.status, req.host, resp.body);

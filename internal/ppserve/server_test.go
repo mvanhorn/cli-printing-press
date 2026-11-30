@@ -85,6 +85,21 @@ func TestPPServeEndpointsAuthOriginContentTypeAndSocketSafety(t *testing.T) {
 	handler.ServeHTTP(rec, reqTextPlain)
 	assert.Equal(t, http.StatusUnsupportedMediaType, rec.Code)
 
+	// 2b. CORS preflight OPTIONS succeeds for trusted localhost origin and rejects untrusted origin.
+	reqOptOK := httptest.NewRequest(http.MethodOptions, "/v1/match", nil)
+	reqOptOK.Header.Set("Origin", "http://localhost:3000")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, reqOptOK)
+	assert.Equal(t, http.StatusNoContent, rec.Code)
+	assert.Equal(t, "http://localhost:3000", rec.Header().Get("Access-Control-Allow-Origin"))
+	assert.Contains(t, rec.Header().Get("Access-Control-Allow-Headers"), "Authorization")
+
+	reqOptEvil := httptest.NewRequest(http.MethodOptions, "/v1/match", nil)
+	reqOptEvil.Header.Set("Origin", "https://evil.example")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, reqOptEvil)
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+
 	// 3. Valid Bearer token + application/json succeeds on /v1/match.
 	req = httptest.NewRequest(http.MethodPost, "/v1/match", bytes.NewReader(matchBody))
 	req.Header.Set("Authorization", "Bearer "+testToken)
