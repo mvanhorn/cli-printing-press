@@ -190,7 +190,7 @@ func executeOnce(ctx context.Context, c *Cartridge, cmdName string, opts RunOpti
 		}
 	}
 
-	resolvedParams, err := resolveParams(cmd, opts.Params)
+	resolvedParams, err := ResolveParams(cmd, opts.Params)
 	if err != nil {
 		return nil, &ExecError{Code: ExitUsage, Class: ClassUsage, Message: err.Error()}
 	}
@@ -332,7 +332,9 @@ func executeOnce(ctx context.Context, c *Cartridge, cmdName string, opts RunOpti
 	}, nil
 }
 
-func resolveParams(cmd CommandSpec, provided map[string]string) (map[string]string, error) {
+// ResolveParams merges provided command parameters with defaults, applies any
+// configured strip_regex sanitization, and enforces required parameters.
+func ResolveParams(cmd CommandSpec, provided map[string]string) (map[string]string, error) {
 	resolved := make(map[string]string, len(cmd.Params)+len(provided))
 	maps.Copy(resolved, provided)
 	for name, spec := range cmd.Params {

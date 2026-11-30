@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/mvanhorn/cli-printing-press/v4/internal/cartridge"
@@ -104,4 +105,19 @@ resources:
 	assert.Equal(t, 1, colRep.Converted)
 	assert.Equal(t, 1, colRep.SkippedCount)
 	assert.Contains(t, colRep.Skipped[0].Reason, "duplicate output cartridge name")
+}
+
+func TestCompileFromSpecFilePreservesOpenAPIErrorPast2KBPrefix(t *testing.T) {
+	dir := t.TempDir()
+	specPath := filepath.Join(dir, "long-header.json")
+	longDesc := strings.Repeat("x", 3000)
+	// Put a >3 KB leading info.description before the top-level "openapi" key
+	// and omit paths so openapi.ParseFile returns an OpenAPI error rather than
+	// falling back to internal spec validation ("name is required").
+	content := `{"info":{"title":"Long Header API","version":"1.0.0","description":"` + longDesc + `"},"openapi":"3.0.3","paths":{}}`
+	require.NoError(t, os.WriteFile(specPath, []byte(content), 0o600))
+
+	_, err := CompileFromSpecFile(specPath, "long-header")
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "name is required")
 }

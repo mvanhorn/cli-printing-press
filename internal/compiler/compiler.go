@@ -17,6 +17,7 @@ import (
 	"github.com/mvanhorn/cli-printing-press/v4/internal/cartridge"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/openapi"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/spec"
+	"gopkg.in/yaml.v3"
 )
 
 // CompileResult reports the compiled Cartridge, companion SKILL.md, and
@@ -91,11 +92,23 @@ func CompileFromSpecFile(specPath, nameOverride string) (*CompileResult, error) 
 }
 
 func looksLikeOpenAPISpec(raw []byte) bool {
-	head := string(raw)
-	if len(head) > 2048 {
-		head = head[:2048]
+	// Parse top-level YAML/JSON document keys so long header comments or large
+	// leading info.description fields never hide the openapi/swagger marker.
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err == nil && len(doc.Content) > 0 {
+		root := doc.Content[0]
+		if root.Kind == yaml.MappingNode {
+			for i := 0; i+1 < len(root.Content); i += 2 {
+				key := strings.ToLower(strings.TrimSpace(root.Content[i].Value))
+				if key == "openapi" || key == "swagger" {
+					return true
+				}
+			}
+			return false
+		}
 	}
-	lower := strings.ToLower(head)
+	// Fallback for syntactically broken YAML/JSON files.
+	lower := strings.ToLower(string(raw))
 	return strings.Contains(lower, "openapi:") ||
 		strings.Contains(lower, `"openapi"`) ||
 		strings.Contains(lower, "swagger:") ||
