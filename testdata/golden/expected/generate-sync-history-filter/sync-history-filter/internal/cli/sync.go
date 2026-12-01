@@ -717,7 +717,7 @@ func syncResource(ctx context.Context, c interface {
 		}
 
 		if len(items) == 0 && !cursorPageHasContinuation(pageSize.cursorType, hasMore, nextCursor) {
-			if isEmptyPageResponse(data, responsePathForResource(resource, path)...) {
+			if isEmptyPageResponseForCursor(data, pageSize.nextCursorPath, responsePathForResource(resource, path)...) {
 				// Natural end: the API legitimately returned an empty page.
 				outcome.complete = true
 				break
@@ -1604,6 +1604,12 @@ func extractPageItemsWithPagination(data json.RawMessage, cursorParam, nextCurso
 	for _, responsePath := range responsePaths {
 		pathData, ok := responsePayloadAtPath(data, responsePath)
 		if !ok {
+			// Omitted repeated field. Keep the token, but hasMore stays
+			// false so a fresh token on every empty page cannot loop.
+			if isProtoJSONEmptyListEnvelope(envelope, responsePath, nextCursorPath) {
+				nextCursor, _ := extractPaginationFromEnvelope(envelope, cursorParam, nextCursorPath)
+				return []json.RawMessage{}, nextCursor, false
+			}
 			continue
 		}
 		pathItems, found := extractJSONItemsArray(pathData)
@@ -1837,6 +1843,10 @@ func extractObjectArray(raw json.RawMessage) ([]json.RawMessage, bool) {
 }
 
 func isEmptyPageResponse(data json.RawMessage, responsePaths ...string) bool {
+	return isEmptyPageResponseForCursor(data, "", responsePaths...)
+}
+
+func isEmptyPageResponseForCursor(data json.RawMessage, nextCursorPath string, responsePaths ...string) bool {
 	var direct []json.RawMessage
 	if err := json.Unmarshal(data, &direct); err == nil && !isJSONNull(data) {
 		return len(direct) == 0
@@ -1854,6 +1864,9 @@ func isEmptyPageResponse(data json.RawMessage, responsePaths ...string) bool {
 	for _, responsePath := range responsePaths {
 		pathData, ok := responsePayloadAtPath(data, responsePath)
 		if !ok {
+			if isProtoJSONEmptyListEnvelope(envelope, responsePath, nextCursorPath) {
+				return true
+			}
 			continue
 		}
 		if isJSONNull(pathData) {
