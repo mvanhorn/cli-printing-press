@@ -19,8 +19,14 @@ while [ $# -gt 0 ]; do
     *) url="$1"; shift ;;
   esac
 done
-echo '<html><nav>nav</nav><p>body</p></html>' > "$out"
-printf 'status=200\ncontent_type=text/html\neffective_url=%s\n' "$url"
+status="${STUB_STATUS:-200}"
+case "$url" in
+  *.md) ct=text/markdown; body='# native' ;;
+  *) ct=text/html; body='<html><nav>nav</nav><p>body</p></html>' ;;
+esac
+[ "$status" = 200 ] || body='error page'
+echo "$body" > "$out"
+printf 'status=%s\ncontent_type=%s\neffective_url=%s\n' "$status" "$ct" "$url"
 `
 
 func TestFetchDocsCacheHonorsRequestedRepresentation(t *testing.T) {
@@ -41,27 +47,35 @@ func TestFetchDocsCacheHonorsRequestedRepresentation(t *testing.T) {
 	writeStub("turndown-cli", "#!/bin/sh\ncat >/dev/null\n[ -z \"$TURNDOWN_FAIL\" ] || exit 1\necho '# converted'\n")
 
 	const url = "https://docs.example.com/guide"
-	run := func(cache string, md bool, extraEnv ...string) map[string]string {
+	invoke := func(cache string, args []string, extraEnv ...string) (map[string]string, error) {
 		t.Helper()
-		args := []string{script, url}
-		if md {
-			args = []string{script, "--md", url}
-		}
-		cmd := exec.Command("bash", args...)
+		cmd := exec.Command("bash", append([]string{script}, args...)...)
+		// Clear every stub knob so the parent environment cannot leak in.
 		cmd.Env = append(os.Environ(),
 			"TMPDIR="+cache,
 			"STUB_CALLS="+filepath.Join(cache, "calls"),
+			"STUB_STATUS=",
+			"TURNDOWN_FAIL=",
 			"PATH="+stubs+string(os.PathListSeparator)+os.Getenv("PATH"),
 		)
 		cmd.Env = append(cmd.Env, extraEnv...)
-		out, err := cmd.CombinedOutput()
-		require.NoError(t, err, string(out))
+		out, err := cmd.Output()
 		fields := map[string]string{}
 		for line := range strings.SplitSeq(string(out), "\n") {
 			if k, v, ok := strings.Cut(line, "="); ok {
 				fields[k] = v
 			}
 		}
+		return fields, err
+	}
+	run := func(cache string, md bool, extraEnv ...string) map[string]string {
+		t.Helper()
+		args := []string{url}
+		if md {
+			args = []string{"--md", url}
+		}
+		fields, err := invoke(cache, args, extraEnv...)
+		require.NoError(t, err)
 		return fields
 	}
 	fetchCount := func(cache string) int {
@@ -109,5 +123,33 @@ func TestFetchDocsCacheHonorsRequestedRepresentation(t *testing.T) {
 	require.Equal(t, 2, fetchCount(cache))
 	res = run(cache, true)
 	require.Equal(t, "text/markdown; converted-from=text/html", res["content_type"])
+	require.Equal(t, 2, fetchCount(cache))
+
+	// Caches written by the previous script kept converted --md results in the
+	// raw .meta file; a raw call must not return them.
+	cache = t.TempDir()
+	run(cache, true)
+	mdMeta, err := filepath.Glob(filepath.Join(cache, "printing-press-fetch-docs", "*.md.meta"))
+	require.NoError(t, err)
+	require.Len(t, mdMeta, 1)
+	legacy, err := os.ReadFile(mdMeta[0])
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(strings.TrimSuffix(mdMeta[0], ".md.meta")+".meta", legacy, 0o644))
+	res = run(cache, false)
+	require.Equal(t, "text/html", res["content_type"])
+	require.True(t, strings.HasSuffix(res["path"], ".html"), "%v", res)
+	require.Equal(t, 2, fetchCount(cache))
+
+	// For a native Markdown URL the raw and --md entries share one body file,
+	// so a failed raw --force refetch must also invalidate the --md entry.
+	cache = t.TempDir()
+	const mdURL = "https://docs.example.com/guide.md"
+	res, err = invoke(cache, []string{"--md", mdURL})
+	require.NoError(t, err)
+	require.Equal(t, "text/markdown", res["content_type"])
+	_, err = invoke(cache, []string{"--force", mdURL}, "STUB_STATUS=500")
+	require.Error(t, err)
+	_, err = invoke(cache, []string{"--md", mdURL})
+	require.Error(t, err, "--md must not report the overwritten error body as a 200")
 	require.Equal(t, 2, fetchCount(cache))
 }
