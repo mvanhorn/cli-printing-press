@@ -260,7 +260,7 @@ func read() string { return os.Getenv("STRIPE_API_KEY") }
 		assert.Len(t, got.UserConfig, 1)
 	})
 
-	t.Run("adds sensitive user_config for undeclared env reads on required-credential auth", func(t *testing.T) {
+	t.Run("scraped non-spec fields stay optional and sensitive only when secret-shaped", func(t *testing.T) {
 		dir := t.TempDir()
 		cli := CLIManifest{
 			APIName:     "rentalworks-home",
@@ -293,21 +293,27 @@ func refresh() (string, string) {
 		assert.Equal(t, "${user_config.rentalworks_home_token}", got.Server.MCPConfig.Env["RENTALWORKS_HOME_TOKEN"])
 		assert.Equal(t, "${user_config.rentalworks_home_username}", got.Server.MCPConfig.Env["RENTALWORKS_HOME_USERNAME"])
 		assert.Equal(t, "${user_config.rentalworks_home_password}", got.Server.MCPConfig.Env["RENTALWORKS_HOME_PASSWORD"])
+		token := got.UserConfig["rentalworks_home_token"]
+		assert.True(t, token.Required, "spec-declared bearer token stays required")
+		assert.True(t, token.Sensitive)
 
 		username, ok := got.UserConfig["rentalworks_home_username"]
 		require.True(t, ok)
 		assert.Equal(t, "RENTALWORKS_HOME_USERNAME", username.Title)
 		assert.Equal(t, "string", username.Type)
-		assert.True(t, username.Sensitive)
-		assert.True(t, username.Required, "credential-required bearer_token auth must propagate Required to discovered fields")
+		assert.False(t, username.Sensitive, "USERNAME is not secret-shaped")
+		assert.False(t, username.Required, "a scrape the spec does not declare must not block install")
 		assert.Contains(t, username.Description, "RentalWorks Home")
-		assert.Contains(t, username.Description, "credential refresh")
-		assert.NotContains(t, username.Description, "Optional.", "required-auth descriptions must not carry the Optional prefix")
+		assert.Contains(t, username.Description, "Optional.")
+		assert.Contains(t, username.Description, "not a credential")
+		assert.NotContains(t, username.Description, "credential refresh")
 
 		password, ok := got.UserConfig["rentalworks_home_password"]
 		require.True(t, ok)
-		assert.True(t, password.Sensitive)
-		assert.True(t, password.Required)
+		assert.True(t, password.Sensitive, "PASSWORD stays masked")
+		assert.False(t, password.Required)
+		assert.Contains(t, password.Description, "Optional.")
+		assert.Contains(t, password.Description, "Secret-shaped")
 	})
 
 	t.Run("optional auth keeps discovered fields optional", func(t *testing.T) {
@@ -532,9 +538,14 @@ func Load() {
 		assert.Equal(t, "${user_config.hudu_base_url}", got.Server.MCPConfig.Env["HUDU_BASE_URL"])
 		_, hasProfile := got.Server.MCPConfig.Env["PRINTING_PRESS_CLIENT_PROFILE"]
 		assert.False(t, hasProfile)
-		_, ok := got.UserConfig["hudu_base_url"]
+		key, ok := got.UserConfig["hudu_api_key"]
+		require.True(t, ok, "spec-declared API key must be promoted when the binary reads it")
+		assert.True(t, key.Required)
+		assert.True(t, key.Sensitive)
+		_, ok = got.UserConfig["hudu_base_url"]
 		assert.True(t, ok)
 		assert.True(t, got.UserConfig["hudu_base_url"].Required, "BASE_URL without a compile-time default stays required")
+		assert.False(t, got.UserConfig["hudu_base_url"].Sensitive)
 	})
 
 	t.Run("platform profile still declares required endpoint template vars", func(t *testing.T) {
@@ -677,8 +688,10 @@ func read() string { return os.Getenv("X_HIDDEN") }
 
 		got := readMCPBManifest(t, dir)
 		assert.Equal(t, "${user_config.x_hidden}", got.Server.MCPConfig.Env["X_HIDDEN"])
-		_, ok := got.UserConfig["x_hidden"]
-		assert.True(t, ok)
+		entry, ok := got.UserConfig["x_hidden"]
+		require.True(t, ok)
+		assert.False(t, entry.Required, "a scrape with no spec auth entry must not block install")
+		assert.False(t, entry.Sensitive)
 	})
 }
 
@@ -714,13 +727,22 @@ func refresh() (string, string) {
 	assert.Equal(t, "${user_config.rentalworks_home_username}", got.Server.MCPConfig.Env["RENTALWORKS_HOME_USERNAME"])
 	assert.Equal(t, "${user_config.rentalworks_home_password}", got.Server.MCPConfig.Env["RENTALWORKS_HOME_PASSWORD"])
 
-	for _, key := range []string{"rentalworks_home_username", "rentalworks_home_password"} {
-		entry, ok := got.UserConfig[key]
-		require.True(t, ok, "%s must be present in user_config", key)
-		assert.True(t, entry.Sensitive, "%s must be sensitive", key)
-		assert.True(t, entry.Required, "%s must be required when base auth requires credential", key)
-		assert.NotContains(t, entry.Description, "Optional.", "%s must not carry Optional prefix on required auth", key)
-	}
+	username, ok := got.UserConfig["rentalworks_home_username"]
+	require.True(t, ok)
+	assert.False(t, username.Required)
+	assert.False(t, username.Sensitive)
+	assert.Contains(t, username.Description, "Optional.")
+
+	password, ok := got.UserConfig["rentalworks_home_password"]
+	require.True(t, ok)
+	assert.False(t, password.Required, "a scraped password the spec does not declare must not block install")
+	assert.True(t, password.Sensitive)
+	assert.Contains(t, password.Description, "Optional.")
+
+	token, ok := got.UserConfig["rentalworks_home_token"]
+	require.True(t, ok)
+	assert.True(t, token.Required, "spec-declared bearer token stays required")
+	assert.True(t, token.Sensitive)
 }
 
 func TestWriteMCPBManifestFromStruct_ReconcilesConfigBaseURLWithPlatformProfile(t *testing.T) {
@@ -790,11 +812,18 @@ func u() (string, string) {
 	got := readMCPBManifest(t, dir)
 	assert.Equal(t, "${user_config.x_username}", got.Server.MCPConfig.Env["X_USERNAME"])
 	assert.Equal(t, "${user_config.x_password}", got.Server.MCPConfig.Env["X_PASSWORD"])
-	for _, key := range []string{"x_username", "x_password"} {
-		entry, ok := got.UserConfig[key]
-		require.True(t, ok, "%s must be in user_config after disk-read writer path", key)
-		assert.True(t, entry.Required, "%s must inherit required from bearer_token auth", key)
-	}
+	username, ok := got.UserConfig["x_username"]
+	require.True(t, ok)
+	assert.False(t, username.Required)
+	assert.False(t, username.Sensitive)
+	password, ok := got.UserConfig["x_password"]
+	require.True(t, ok)
+	assert.False(t, password.Required)
+	assert.True(t, password.Sensitive)
+	token, ok := got.UserConfig["x_token"]
+	require.True(t, ok, "spec-declared token must stay on the disk-read writer path")
+	assert.True(t, token.Required)
+	assert.True(t, token.Sensitive)
 }
 
 // TestWriteMCPBManifestFromStruct_AuthOptionalPropagates guards the
@@ -874,15 +903,29 @@ func cachePath() string {
 	_ = os.Getenv("XDG_CONFIG_HOME")
 	_ = os.Getenv("XDG_DATA_HOME")
 	_ = os.Getenv("XDG_STATE_HOME")
+	_ = os.Getenv("XDG_RUNTIME_DIR")
+	_ = os.Getenv("xdg_custom_home")
 	_ = os.Getenv("HOME")
 	_ = os.Getenv("USERPROFILE")
+	_ = os.Getenv("APPDATA")
+	_ = os.Getenv("LOCALAPPDATA")
+	_ = os.Getenv("PROGRAMFILES")
+	_ = os.Getenv("PROGRAMFILES(X86)")
+	_ = os.Getenv("PROGRAMDATA")
+	_ = os.Getenv("PATH")
+	_ = os.Getenv("TEMP")
+	_ = os.Getenv("TMP")
+	_ = os.Getenv("TMPDIR")
+	_ = os.Getenv("USERNAME")
+	_ = os.Getenv("HOMEDRIVE")
+	_ = os.Getenv("HOMEPATH")
 	return base + os.Getenv("REAL_API_KEY")
 }
 `)
 	got, err := scanClientEnvReads(dir)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"REAL_API_KEY"}, got,
-		"system env vars (XDG_*, HOME, USERPROFILE) must never reach user_config; only the credential REAL_API_KEY should survive")
+		"platform env vars must never reach user_config; only the credential REAL_API_KEY should survive")
 }
 
 // TestScanClientEnvReadsBacktickLiteral guards against a regression that
@@ -1393,4 +1436,473 @@ func TestMCPBVarRoundtripFlags(t *testing.T) {
 	var out MCPBVar
 	require.NoError(t, json.Unmarshal(data, &out))
 	assert.Equal(t, in, out)
+}
+
+func TestIsDeniedDiscoveredEnvVar(t *testing.T) {
+	t.Parallel()
+	denied := []string{
+		"APPDATA", "appdata", "LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
+		"PROGRAMDATA", "PATH", "TEMP", "TMP", "TMPDIR", "USERNAME", "HOMEDRIVE",
+		"HOMEPATH", "HOME", "USERPROFILE", "XDG_RUNTIME_DIR", "xdg_custom_dir",
+		"HUDU_CONFIG", "PRINTING_PRESS_VERIFY",
+	}
+	for _, name := range denied {
+		assert.Truef(t, isDeniedDiscoveredEnvVar(name), "%s must be denied", name)
+	}
+	kept := []string{
+		"RENTALWORKS_HOME_USERNAME", "SAMPLEBOOK_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
+		"SAMPLEBOOK_QUOTA_PROJECT", "NOTXDG_CACHE_HOME",
+	}
+	for _, name := range kept {
+		assert.Falsef(t, isDeniedDiscoveredEnvVar(name), "%s must stay eligible", name)
+	}
+}
+
+func TestDiscoveredEnvLooksSensitive(t *testing.T) {
+	t.Parallel()
+	sensitive := []string{
+		"FOO_API_KEY", "FOO_TOKEN", "FOO_PASSWORD", "FOO_SECRET", "FOO_PRIVATE_KEY",
+		"SESSION_COOKIE", "COOKIE_HEADER", "SERVICE_KEY", "KEY",
+	}
+	for _, name := range sensitive {
+		assert.Truef(t, discoveredEnvLooksSensitive(name), "%s", name)
+	}
+	plain := []string{
+		"GOOGLE_APPLICATION_CREDENTIALS", "GEMINI_NOTEBOOK_QUOTA_PROJECT", "N8N_URL",
+		"FACEBOOK_MARKET_DEBUG_GRAPHQL", "UNIFI_READ_ONLY", "UNIFI_INSECURE_SKIP_VERIFY",
+		"LOOPS_SEND_JOURNAL_DIR", "FOO_USERNAME", "TURKEY", "APPDATA",
+	}
+	for _, name := range plain {
+		assert.Falsef(t, discoveredEnvLooksSensitive(name), "%s", name)
+	}
+}
+
+func TestReconcileMCPBManifest_PlatformAndOptionalScrapes(t *testing.T) {
+	dir := t.TempDir()
+	cli := CLIManifest{
+		APIName:     "samplebook",
+		DisplayName: "Sample Book",
+		MCPBinary:   "samplebook-pp-mcp",
+		AuthType:    "api_key",
+		AuthEnvVarSpecs: []spec.AuthEnvVar{
+			{Name: "SAMPLEBOOK_API_KEY", Kind: spec.AuthEnvVarKindPerCall, Required: true, Sensitive: true},
+			{Name: "SAMPLEBOOK_CLIENT_ID", Kind: spec.AuthEnvVarKindAuthFlowInput, Required: true, Sensitive: false},
+			{Name: "SAMPLEBOOK_OPTIONAL_TOKEN", Kind: spec.AuthEnvVarKindPerCall, Required: false, Sensitive: true},
+		},
+	}
+	writeMCPBManifest(t, dir, MCPBManifest{
+		Name:   "samplebook-pp-mcp",
+		Server: MCPBServer{MCPConfig: MCPBLaunchSpec{}},
+	})
+	writeConfigFile(t, dir, "hooks.go", `package config
+
+import "os"
+
+func probe() {
+	_ = os.Getenv("APPDATA")
+	_ = os.Getenv("LOCALAPPDATA")
+	_ = os.Getenv("PROGRAMFILES")
+	_ = os.Getenv("PROGRAMFILES(X86)")
+	_ = os.Getenv("GOOGLE_APPLICATION_CREDENTIALS")
+	_ = os.Getenv("SAMPLEBOOK_QUOTA_PROJECT")
+	_ = os.Getenv("SAMPLEBOOK_DEBUG_HTTP")
+	_ = os.Getenv("SAMPLEBOOK_READ_ONLY")
+	_ = os.Getenv("SAMPLEBOOK_API_KEY")
+	_ = os.Getenv("SAMPLEBOOK_CLIENT_ID")
+	_ = os.Getenv("SAMPLEBOOK_OPTIONAL_TOKEN")
+	_ = os.Getenv("SAMPLEBOOK_REFRESH_TOKEN")
+}
+`)
+
+	require.NoError(t, reconcileMCPBManifestFromClient(dir, cli))
+	got := readMCPBManifest(t, dir)
+
+	for _, name := range []string{"APPDATA", "LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"} {
+		_, declared := got.Server.MCPConfig.Env[name]
+		assert.Falsef(t, declared, "%s must not be an install prompt", name)
+		_, configured := got.UserConfig[userConfigKey(name)]
+		assert.Falsef(t, configured, "%s must not be user_config", name)
+	}
+
+	apiKey := got.UserConfig["samplebook_api_key"]
+	assert.True(t, apiKey.Required, "spec-declared API key stays required")
+	assert.True(t, apiKey.Sensitive)
+
+	clientID := got.UserConfig["samplebook_client_id"]
+	assert.True(t, clientID.Required, "spec required flag stays required")
+	assert.False(t, clientID.Sensitive, "spec sensitive:false wins over a public client id")
+
+	optionalToken := got.UserConfig["samplebook_optional_token"]
+	assert.False(t, optionalToken.Required, "spec required:false must not be upgraded by the auth type")
+	assert.True(t, optionalToken.Sensitive)
+
+	for _, key := range []string{"google_application_credentials", "samplebook_quota_project", "samplebook_debug_http", "samplebook_read_only"} {
+		entry, ok := got.UserConfig[key]
+		require.Truef(t, ok, "%s should be declared optional", key)
+		assert.Falsef(t, entry.Required, "%s", key)
+		assert.Falsef(t, entry.Sensitive, "%s", key)
+		assert.Contains(t, entry.Description, "Optional.")
+	}
+
+	refresh := got.UserConfig["samplebook_refresh_token"]
+	assert.False(t, refresh.Required, "scraped alternate credential must not block install")
+	assert.True(t, refresh.Sensitive)
+}
+
+func TestReconcileMCPBManifest_AuthOptionalDemotesSpecCredential(t *testing.T) {
+	dir := t.TempDir()
+	cli := CLIManifest{
+		APIName:      "samplebook",
+		MCPBinary:    "samplebook-pp-mcp",
+		AuthType:     "api_key",
+		AuthOptional: true,
+		AuthEnvVars:  []string{"SAMPLEBOOK_API_KEY"},
+	}
+	writeMCPBManifest(t, dir, MCPBManifest{Name: "samplebook-pp-mcp", Server: MCPBServer{}})
+	writeConfigFile(t, dir, "hooks.go", `package config
+
+import "os"
+
+func probe() { _ = os.Getenv("SAMPLEBOOK_API_KEY") }
+`)
+
+	require.NoError(t, reconcileMCPBManifestFromClient(dir, cli))
+	got := readMCPBManifest(t, dir)
+	entry := got.UserConfig["samplebook_api_key"]
+	assert.False(t, entry.Required)
+	assert.True(t, entry.Sensitive)
+}
+
+func TestWriteMCPBManifest_PreservesOperatorEditsAndRepairsLegacyScrapes(t *testing.T) {
+	dir := t.TempDir()
+	writeConfigFile(t, dir, "hooks.go", `package config
+
+import "os"
+
+func probe() {
+	_ = os.Getenv("APPDATA")
+	_ = os.Getenv("SAMPLEBOOK_API_KEY")
+	_ = os.Getenv("SAMPLEBOOK_QUOTA_PROJECT")
+	_ = os.Getenv("GOOGLE_APPLICATION_CREDENTIALS")
+}
+`)
+	writeManifest(t, dir, CLIManifest{
+		APIName:     "samplebook",
+		DisplayName: "Sample Book",
+		CLIName:     "samplebook-pp-cli",
+		MCPBinary:   "samplebook-pp-mcp",
+		MCPReady:    "full",
+		AuthType:    "api_key",
+		AuthEnvVars: []string{"SAMPLEBOOK_API_KEY"},
+	})
+	writeMCPBManifest(t, dir, MCPBManifest{
+		ManifestVersion: MCPBManifestVersion,
+		Name:            "samplebook-pp-mcp",
+		Server: MCPBServer{MCPConfig: MCPBLaunchSpec{Env: map[string]string{
+			"SAMPLEBOOK_API_KEY":             "${user_config.samplebook_api_key}",
+			"SAMPLEBOOK_QUOTA_PROJECT":       "${user_config.samplebook_quota_project}",
+			"GOOGLE_APPLICATION_CREDENTIALS": "${user_config.google_application_credentials}",
+			"APPDATA":                        "${user_config.appdata}",
+			"NOTES_DIR":                      "${user_config.notes_dir}",
+		}}},
+		UserConfig: map[string]MCPBVar{
+			"samplebook_api_key": {
+				Type: "string", Title: "Operator token", Description: "Operator kept this optional for ADC.",
+				Required: false, Sensitive: true,
+			},
+			"samplebook_quota_project":       {Type: "string", Title: "SAMPLEBOOK_QUOTA_PROJECT", Required: true, Sensitive: true},
+			"google_application_credentials": {Type: "string", Title: "GOOGLE_APPLICATION_CREDENTIALS", Required: true, Sensitive: true},
+			"appdata":                        {Type: "string", Title: "APPDATA", Required: true, Sensitive: true},
+			"notes_dir":                      {Type: "string", Title: "Notes directory", Description: "Operator-added path.", Required: false},
+		},
+	})
+
+	require.NoError(t, WriteMCPBManifest(dir))
+	first := readMCPBManifest(t, dir)
+	apiKey := first.UserConfig["samplebook_api_key"]
+	assert.False(t, apiKey.Required, "operator cleared required on the spec credential")
+	assert.True(t, apiKey.Sensitive)
+	assert.Equal(t, "Operator kept this optional for ADC.", apiKey.Description)
+	assert.Equal(t, "Operator token", apiKey.Title)
+
+	quota := first.UserConfig["samplebook_quota_project"]
+	assert.False(t, quota.Required, "legacy required+sensitive scrape is repaired")
+	assert.False(t, quota.Sensitive)
+	assert.Contains(t, quota.Description, "Optional.")
+
+	adc := first.UserConfig["google_application_credentials"]
+	assert.False(t, adc.Required)
+	assert.False(t, adc.Sensitive)
+
+	_, hasAppData := first.Server.MCPConfig.Env["APPDATA"]
+	assert.False(t, hasAppData)
+	_, hasAppConfig := first.UserConfig["appdata"]
+	assert.False(t, hasAppConfig)
+
+	_, hasNotes := first.UserConfig["notes_dir"]
+	assert.False(t, hasNotes, "a prompt the classifier does not emit is not restored")
+	_, hasNotesEnv := first.Server.MCPConfig.Env["NOTES_DIR"]
+	assert.False(t, hasNotesEnv)
+
+	require.NoError(t, WriteMCPBManifest(dir))
+	second := readMCPBManifest(t, dir)
+	assert.Equal(t, first, second, "a second publish-style refresh must keep the operator correction")
+}
+
+func TestMergeOperatorMCPBUserConfig(t *testing.T) {
+	t.Parallel()
+	cli := CLIManifest{AuthType: "api_key", AuthEnvVars: []string{"FOO_API_KEY"}}
+
+	t.Run("legacy scrape is repaired without a preserve warning", func(t *testing.T) {
+		existing := MCPBManifest{
+			Server: MCPBServer{MCPConfig: MCPBLaunchSpec{Env: map[string]string{
+				"FOO_QUOTA_PROJECT": "${user_config.foo_quota_project}",
+			}}},
+			UserConfig: map[string]MCPBVar{
+				"foo_quota_project": {Required: true, Sensitive: true, Title: "old"},
+			},
+		}
+		fresh := MCPBManifest{
+			Server: MCPBServer{MCPConfig: MCPBLaunchSpec{Env: map[string]string{
+				"FOO_QUOTA_PROJECT": "${user_config.foo_quota_project}",
+			}}},
+			UserConfig: map[string]MCPBVar{
+				"foo_quota_project": {Required: false, Sensitive: false, Title: "FOO_QUOTA_PROJECT"},
+			},
+		}
+		merged, warnings, changed := mergeOperatorMCPBUserConfig(existing, fresh, cli)
+		assert.False(t, changed)
+		assert.Empty(t, warnings)
+		assert.False(t, merged.UserConfig["foo_quota_project"].Required)
+		assert.Equal(t, "FOO_QUOTA_PROJECT", merged.UserConfig["foo_quota_project"].Title)
+	})
+
+	t.Run("spec credential relaxation is preserved", func(t *testing.T) {
+		existing := MCPBManifest{UserConfig: map[string]MCPBVar{
+			"foo_api_key": {Type: "string", Title: "kept", Required: false, Sensitive: true},
+		}}
+		fresh := MCPBManifest{UserConfig: map[string]MCPBVar{
+			"foo_api_key": {Type: "string", Title: "FOO_API_KEY", Required: true, Sensitive: true},
+		}}
+		merged, warnings, changed := mergeOperatorMCPBUserConfig(existing, fresh, cli)
+		assert.True(t, changed)
+		require.Len(t, warnings, 1)
+		assert.Contains(t, warnings[0], "preserving operator MCPB user_config foo_api_key")
+		assert.False(t, merged.UserConfig["foo_api_key"].Required)
+		assert.Equal(t, "kept", merged.UserConfig["foo_api_key"].Title)
+	})
+
+	t.Run("platform var is stripped from a fresh manifest", func(t *testing.T) {
+		fresh := MCPBManifest{
+			Server: MCPBServer{MCPConfig: MCPBLaunchSpec{Env: map[string]string{
+				"APPDATA":     "${user_config.appdata}",
+				"FOO_API_KEY": "${user_config.foo_api_key}",
+			}}},
+			UserConfig: map[string]MCPBVar{
+				"appdata":     {Required: true, Sensitive: true},
+				"foo_api_key": {Required: true, Sensitive: true},
+			},
+		}
+		merged, warnings, changed := mergeOperatorMCPBUserConfig(fresh, fresh, cli)
+		assert.True(t, changed)
+		assert.Contains(t, warnings, "omitting platform env var APPDATA from MCPB user_config")
+		_, hasEnv := merged.Server.MCPConfig.Env["APPDATA"]
+		assert.False(t, hasEnv)
+		_, hasUser := merged.UserConfig["appdata"]
+		assert.False(t, hasUser)
+		assert.True(t, merged.UserConfig["foo_api_key"].Required)
+	})
+
+	t.Run("partial operator flags on a scrape are preserved", func(t *testing.T) {
+		existing := MCPBManifest{UserConfig: map[string]MCPBVar{
+			"foo_quota_project": {Type: "string", Title: "Quota", Required: false, Sensitive: true},
+		}}
+		fresh := MCPBManifest{UserConfig: map[string]MCPBVar{
+			"foo_quota_project": {Type: "string", Title: "FOO_QUOTA_PROJECT", Required: false, Sensitive: false},
+		}}
+		merged, warnings, changed := mergeOperatorMCPBUserConfig(existing, fresh, cli)
+		assert.True(t, changed)
+		require.Len(t, warnings, 1)
+		assert.Contains(t, warnings[0], "required=false sensitive=true")
+		assert.True(t, merged.UserConfig["foo_quota_project"].Sensitive)
+		assert.False(t, merged.UserConfig["foo_quota_project"].Required)
+		assert.Equal(t, "Quota", merged.UserConfig["foo_quota_project"].Title)
+	})
+
+	t.Run("classifier-omitted entry is not restored", func(t *testing.T) {
+		existing := MCPBManifest{
+			Server: MCPBServer{MCPConfig: MCPBLaunchSpec{Env: map[string]string{
+				"NOTES_DIR": "${user_config.notes_dir}",
+			}}},
+			UserConfig: map[string]MCPBVar{
+				"notes_dir": {Type: "string", Title: "Notes", Description: "added"},
+			},
+		}
+		fresh := MCPBManifest{}
+		merged, warnings, changed := mergeOperatorMCPBUserConfig(existing, fresh, cli)
+		assert.False(t, changed)
+		assert.Empty(t, warnings)
+		_, hasNotes := merged.UserConfig["notes_dir"]
+		assert.False(t, hasNotes)
+		_, hasEnv := merged.Server.MCPConfig.Env["NOTES_DIR"]
+		assert.False(t, hasEnv)
+	})
+}
+
+func TestSnapshotAndApplyOperatorMCPBOverridesErrors(t *testing.T) {
+	t.Run("missing manifest snapshots as nil", func(t *testing.T) {
+		assert.Nil(t, snapshotMCPBManifest(t.TempDir()))
+	})
+
+	t.Run("unparseable manifest snapshots as nil", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, MCPBManifestFilename), []byte("{"), 0o644))
+		assert.Nil(t, snapshotMCPBManifest(dir))
+	})
+
+	t.Run("directory path is not a readable manifest", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.Mkdir(filepath.Join(dir, MCPBManifestFilename), 0o755))
+		assert.Nil(t, snapshotMCPBManifest(dir))
+	})
+
+	t.Run("nil prior does not rewrite", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, MCPBManifestFilename)
+		body := []byte("{\n  \"name\": \"keep\"\n}\n")
+		require.NoError(t, os.WriteFile(path, body, 0o644))
+		require.NoError(t, applyOperatorMCPBOverrides(dir, nil, CLIManifest{}))
+		got, err := os.ReadFile(path)
+		require.NoError(t, err)
+		assert.Equal(t, string(body), string(got))
+	})
+
+	t.Run("missing file after a prior snapshot is an error", func(t *testing.T) {
+		err := applyOperatorMCPBOverrides(t.TempDir(), &MCPBManifest{}, CLIManifest{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "reading MCPB manifest for operator merge")
+	})
+
+	t.Run("invalid fresh manifest is an error", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, MCPBManifestFilename), []byte("{"), 0o644))
+		err := applyOperatorMCPBOverrides(dir, &MCPBManifest{Name: "prior"}, CLIManifest{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "parsing MCPB manifest for operator merge")
+	})
+
+	t.Run("corrupt manifest is replaced by the writer", func(t *testing.T) {
+		dir := t.TempDir()
+		writeConfigFile(t, dir, "hooks.go", `package config
+
+import "os"
+
+func probe() { _ = os.Getenv("SAMPLEBOOK_API_KEY") }
+`)
+		writeManifest(t, dir, CLIManifest{
+			APIName:     "samplebook",
+			MCPBinary:   "samplebook-pp-mcp",
+			MCPReady:    "full",
+			AuthType:    "api_key",
+			AuthEnvVars: []string{"SAMPLEBOOK_API_KEY"},
+		})
+		require.NoError(t, os.WriteFile(filepath.Join(dir, MCPBManifestFilename), []byte("not-json"), 0o644))
+		require.NoError(t, WriteMCPBManifest(dir))
+		got := readMCPBManifest(t, dir)
+		assert.True(t, got.UserConfig["samplebook_api_key"].Required)
+		assert.True(t, got.UserConfig["samplebook_api_key"].Sensitive)
+	})
+}
+
+func TestWriteManifestForGenerate_ExcludesPlatformEnvAndOptionalScrapes(t *testing.T) {
+	apiSpec := &spec.APISpec{
+		Name:      "samplebook",
+		Version:   "0.1.0",
+		BaseURL:   "https://api.samplebook.test/v1",
+		Owner:     "test-owner",
+		OwnerName: "Test Author",
+		Auth: spec.AuthConfig{
+			Type:    "api_key",
+			Header:  "x-api-key",
+			In:      "header",
+			EnvVars: []string{"SAMPLEBOOK_API_KEY"},
+		},
+		Config: spec.ConfigSpec{
+			Format: "toml",
+			Path:   "~/.config/samplebook-pp-cli/config.toml",
+		},
+		Resources: map[string]spec.Resource{
+			"notes": {
+				Description: "Notes",
+				Endpoints: map[string]spec.Endpoint{
+					"list": {Method: "GET", Path: "/notes", Description: "List notes"},
+				},
+			},
+		},
+	}
+
+	dir := filepath.Join(t.TempDir(), "samplebook-pp-cli")
+	require.NoError(t, generator.New(apiSpec, dir).Generate())
+	writeConfigFile(t, dir, "hooks.go", `package config
+
+import "os"
+
+func mcpbEnvProbe() {
+	_ = os.Getenv("APPDATA")
+	_ = os.Getenv("LOCALAPPDATA")
+	_ = os.Getenv("PROGRAMFILES")
+	_ = os.Getenv("PROGRAMFILES(X86)")
+	_ = os.Getenv("GOOGLE_APPLICATION_CREDENTIALS")
+	_ = os.Getenv("SAMPLEBOOK_QUOTA_PROJECT")
+	_ = os.Getenv("SAMPLEBOOK_DEBUG_HTTP")
+	_ = os.Getenv("SAMPLEBOOK_API_KEY")
+	_ = os.Getenv("SAMPLEBOOK_REFRESH_TOKEN")
+}
+`)
+
+	var sawGeneratedAPIKey bool
+	require.NoError(t, filepath.WalkDir(dir, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "hooks.go") {
+			return nil
+		}
+		body, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return readErr
+		}
+		if strings.Contains(string(body), "SAMPLEBOOK_API_KEY") {
+			sawGeneratedAPIKey = true
+		}
+		return nil
+	}))
+	require.True(t, sawGeneratedAPIKey, "generated CLI must read the spec-declared API key")
+
+	require.NoError(t, WriteManifestForGenerate(GenerateManifestParams{
+		APIName:   "samplebook",
+		OutputDir: dir,
+		Spec:      apiSpec,
+	}))
+
+	raw, err := os.ReadFile(filepath.Join(dir, MCPBManifestFilename))
+	require.NoError(t, err)
+	for _, name := range []string{"APPDATA", "LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"} {
+		assert.NotContains(t, string(raw), name)
+	}
+
+	got := readMCPBManifest(t, dir)
+	apiKey, ok := got.UserConfig["samplebook_api_key"]
+	require.True(t, ok)
+	assert.True(t, apiKey.Required)
+	assert.True(t, apiKey.Sensitive)
+	assert.Equal(t, "${user_config.samplebook_api_key}", got.Server.MCPConfig.Env["SAMPLEBOOK_API_KEY"])
+
+	for _, key := range []string{"google_application_credentials", "samplebook_quota_project", "samplebook_debug_http"} {
+		entry, exists := got.UserConfig[key]
+		require.Truef(t, exists, "%s", key)
+		assert.Falsef(t, entry.Required, "%s", key)
+		assert.Falsef(t, entry.Sensitive, "%s", key)
+	}
+	refresh, ok := got.UserConfig["samplebook_refresh_token"]
+	require.True(t, ok)
+	assert.False(t, refresh.Required)
+	assert.True(t, refresh.Sensitive)
 }

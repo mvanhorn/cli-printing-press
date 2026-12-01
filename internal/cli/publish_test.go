@@ -1352,6 +1352,103 @@ func TestPublishPackageStampsRuntimeVersionFromDestStash(t *testing.T) {
 	assert.NotContains(t, string(version), "var version")
 }
 
+func TestPublishPackagePreservesOperatorMCPBManifest(t *testing.T) {
+	home := setLibraryTestEnv(t)
+	cliDir := filepath.Join(home, "library", "test-pp-cli")
+	writePublishableTestCLI(t, cliDir)
+	stubPublishPackageValidation(t)
+	require.NoError(t, os.MkdirAll(filepath.Join(cliDir, "cmd", "test-pp-mcp"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(cliDir, "cmd", "test-pp-mcp", "main.go"), []byte("package main\nfunc main() {}\n"), 0o644))
+
+	manifest, err := pipeline.ReadCLIManifest(cliDir)
+	require.NoError(t, err)
+	manifest.AuthType = "api_key"
+	manifest.AuthEnvVars = []string{"TEST_API_KEY"}
+	manifest.MCPBinary = "test-pp-mcp"
+	writeTestManifest(t, cliDir, manifest)
+
+	configDir := filepath.Join(cliDir, "internal", "config")
+	require.NoError(t, os.MkdirAll(configDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, "hooks.go"), []byte(`package config
+
+import "os"
+
+func probe() {
+	_ = os.Getenv("APPDATA")
+	_ = os.Getenv("TEST_API_KEY")
+	_ = os.Getenv("TEST_QUOTA_PROJECT")
+	_ = os.Getenv("GOOGLE_APPLICATION_CREDENTIALS")
+}
+`), 0o644))
+	require.NoError(t, pipeline.WriteMCPBManifest(cliDir))
+
+	data, err := os.ReadFile(filepath.Join(cliDir, pipeline.MCPBManifestFilename))
+	require.NoError(t, err)
+	var edited pipeline.MCPBManifest
+	require.NoError(t, json.Unmarshal(data, &edited))
+	apiKey := edited.UserConfig["test_api_key"]
+	require.True(t, apiKey.Required, "classifier starts the spec credential required")
+	apiKey.Required = false
+	apiKey.Description = "Operator kept the token optional for ADC."
+	edited.UserConfig["test_api_key"] = apiKey
+	if edited.Server.MCPConfig.Env == nil {
+		edited.Server.MCPConfig.Env = map[string]string{}
+	}
+	edited.Server.MCPConfig.Env["APPDATA"] = "${user_config.appdata}"
+	edited.UserConfig["appdata"] = pipeline.MCPBVar{
+		Type: "string", Title: "APPDATA", Required: true, Sensitive: true,
+	}
+	rewritten, err := json.MarshalIndent(edited, "", "  ")
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(cliDir, pipeline.MCPBManifestFilename), append(rewritten, '\n'), 0o644))
+
+	packageOnce := func(t *testing.T) pipeline.MCPBManifest {
+		t.Helper()
+		target := filepath.Join(t.TempDir(), "staging")
+		cmd := newPublishCmd()
+		cmd.SetArgs([]string{
+			"package", "--dir", cliDir, "--category", "other", "--target", target,
+			"--module-path", "github.com/mvanhorn/printing-press-library/library/other/test", "--json",
+		})
+		output, err := runWithCapturedStdout(t, cmd.Execute)
+		require.NoError(t, err)
+		var result PackageResult
+		require.NoError(t, json.Unmarshal([]byte(output), &result))
+		staged, err := os.ReadFile(filepath.Join(result.StagedDir, pipeline.MCPBManifestFilename))
+		require.NoError(t, err)
+		var got pipeline.MCPBManifest
+		require.NoError(t, json.Unmarshal(staged, &got))
+		return got
+	}
+
+	first := packageOnce(t)
+	assertPublishedMCPBOperatorEdit(t, first)
+	second := packageOnce(t)
+	assertPublishedMCPBOperatorEdit(t, second)
+	assert.Equal(t, first.UserConfig["test_api_key"], second.UserConfig["test_api_key"])
+}
+
+func assertPublishedMCPBOperatorEdit(t *testing.T, got pipeline.MCPBManifest) {
+	t.Helper()
+	apiKey, ok := got.UserConfig["test_api_key"]
+	require.True(t, ok)
+	assert.False(t, apiKey.Required, "publish package must keep the operator required=false correction")
+	assert.True(t, apiKey.Sensitive)
+	assert.Equal(t, "Operator kept the token optional for ADC.", apiKey.Description)
+	_, hasAppData := got.Server.MCPConfig.Env["APPDATA"]
+	assert.False(t, hasAppData)
+	_, hasAppConfig := got.UserConfig["appdata"]
+	assert.False(t, hasAppConfig)
+	quota, ok := got.UserConfig["test_quota_project"]
+	require.True(t, ok)
+	assert.False(t, quota.Required)
+	assert.False(t, quota.Sensitive)
+	adc, ok := got.UserConfig["google_application_credentials"]
+	require.True(t, ok)
+	assert.False(t, adc.Required)
+	assert.False(t, adc.Sensitive)
+}
+
 func TestPublishPackageWritesMCPBManifestForMCPSurface(t *testing.T) {
 	home := setLibraryTestEnv(t)
 	cliDir := filepath.Join(home, "library", "test-pp-cli")
