@@ -1167,7 +1167,8 @@ type responsePathPaginatedClient struct {
 	client interface {
 		GetWithHeaders(ctx context.Context, path string, params map[string]string, headers map[string]string) (json.RawMessage, error)
 	}
-	responsePath string
+	responsePath   string
+	nextCursorPath string
 }
 
 func (c responsePathPaginatedClient) IsDryRun() bool {
@@ -1182,6 +1183,11 @@ func (c responsePathPaginatedClient) GetWithHeaders(ctx context.Context, path st
 	}
 	selected, ok := responsePayloadAtPath(data, c.responsePath)
 	if !ok {
+		// ProtoJSON omits an empty repeated field ({} or a page-token
+		// object). Unexpected siblings still take the not-found error.
+		if synthesized, ok := synthesizeProtoJSONOmittedList(data, c.responsePath, c.nextCursorPath); ok {
+			return synthesized, nil
+		}
 		return nil, fmt.Errorf("response_path %q not found in response", c.responsePath)
 	}
 	if !isJSONArray(selected) {
@@ -1205,7 +1211,7 @@ func paginatedGetWithResponsePath(ctx context.Context, c interface {
 	if responsePath == "" {
 		return paginatedGet(ctx, c, path, params, headers, fetchAll, cursorParam, paginationType, limitParam, defaultPageSize, nextCursorPath, hasMoreField)
 	}
-	wrapped := responsePathPaginatedClient{client: c, responsePath: responsePath}
+	wrapped := responsePathPaginatedClient{client: c, responsePath: responsePath, nextCursorPath: nextCursorPath}
 	data, err := paginatedGet(ctx, wrapped, path, params, headers, fetchAll, cursorParam, paginationType, limitParam, defaultPageSize, nextCursorPath, hasMoreField)
 	if err != nil || fetchAll {
 		return data, err
@@ -1409,6 +1415,12 @@ func paginatedGet(ctx context.Context, c interface {
 				}
 				if n := reportedCollectionTotal(obj); n > 0 {
 					reportedTotal = n
+				}
+
+				// Omitted repeated field: stop. A fresh token on every
+				// empty page would walk until the page cap.
+				if protoJSONOmittedListPage(obj) {
+					break
 				}
 
 				nextAdvance := resolvePaginatedNextCursor(obj, cursorLookupPath, cursorParam)
@@ -1712,6 +1724,10 @@ func fetchedPageItemCount(obj map[string]json.RawMessage, requestPath string) in
 // who otherwise compute totals against an incomplete set without
 // passing --all.
 func emitTruncationWarning(ctx context.Context, data json.RawMessage, nextCursorPath, hasMoreField, paginationType, cursorParam string) {
+	var omitted map[string]json.RawMessage
+	if json.Unmarshal(data, &omitted) == nil && protoJSONOmittedListPage(omitted) {
+		return
+	}
 	if slot, ok := listPageSlotFrom(ctx); ok && slot.Set && slot.Meta.HasMore && slot.Meta.NextCursor != "" {
 		platform.MarkContextTruncated(ctx, platform.TruncationReason{Kind: "page_limit", Configured: 1, Observed: 1, MoreAvailable: true})
 		hint := "pass --all to fetch every page"
@@ -2580,6 +2596,95 @@ func rawAtPath(obj map[string]json.RawMessage, path string) (json.RawMessage, bo
 		}
 	}
 	return nil, false
+}
+
+func synthesizeProtoJSONOmittedList(data json.RawMessage, responsePath, nextCursorPath string) (json.RawMessage, bool) {
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(data, &root); err != nil || root == nil {
+		return nil, false
+	}
+	if !isProtoJSONEmptyListEnvelope(root, responsePath, nextCursorPath) {
+		return nil, false
+	}
+	path := strings.TrimPrefix(strings.TrimSpace(responsePath), "$.")
+	empty := json.RawMessage("[]")
+	root[path] = empty
+	root[responsePathItemsKey] = empty
+	root[protoJSONOmittedListKey] = json.RawMessage("true")
+	out, err := json.Marshal(root)
+	if err != nil {
+		return nil, false
+	}
+	return out, true
+}
+
+// isProtoJSONEmptyListEnvelope reports a 2xx object whose single-segment
+// response path was omitted and whose other keys, if any, are pagination
+// metadata. Nested paths and unexpected siblings stay errors.
+func isProtoJSONEmptyListEnvelope(root map[string]json.RawMessage, responsePath string, extraCursorPaths ...string) bool {
+	if root == nil {
+		return false
+	}
+	path := strings.TrimPrefix(strings.TrimSpace(responsePath), "$.")
+	if path == "" || strings.Contains(path, ".") {
+		return false
+	}
+	if _, present := root[path]; present {
+		return false
+	}
+	extras := map[string]struct{}{}
+	for _, cursorPath := range extraCursorPaths {
+		cursorPath = strings.TrimPrefix(strings.TrimSpace(cursorPath), "$.")
+		if cursorPath == "" {
+			continue
+		}
+		top := cursorPath
+		if i := strings.IndexByte(top, '.'); i >= 0 {
+			top = top[:i]
+		}
+		if top != "" {
+			extras[top] = struct{}{}
+		}
+	}
+	for key := range root {
+		if protoJSONPaginationMetadataKeys[key] {
+			continue
+		}
+		if _, ok := extras[key]; ok {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+var protoJSONPaginationMetadataKeys = map[string]bool{
+	"next_cursor": true, "nextCursor": true, "NextCursor": true,
+	"next_token": true, "nextToken": true, "NextToken": true,
+	"next_page_token": true, "nextPageToken": true, "NextPageToken": true,
+	"page_token": true, "pageToken": true, "PageToken": true,
+	"end_cursor": true, "endCursor": true, "EndCursor": true,
+	"start_cursor": true, "startCursor": true, "StartCursor": true,
+	"cursor": true, "Cursor": true,
+	"after": true, "After": true,
+	"before": true, "Before": true,
+	"has_more": true, "hasMore": true, "HasMore": true,
+	"has_next": true, "hasNext": true, "HasNext": true,
+	"next_page": true, "nextPage": true, "NextPage": true,
+	"previous_page": true, "previousPage": true, "PreviousPage": true,
+	"page": true, "Page": true,
+	"page_size": true, "pageSize": true, "PageSize": true,
+	"per_page": true, "perPage": true, "PerPage": true,
+	"total": true, "Total": true,
+	"count": true, "Count": true,
+	"size": true, "Size": true,
+	"total_count": true, "totalCount": true, "TotalCount": true,
+	"total_size": true, "totalSize": true, "TotalSize": true,
+	"result_size_estimate": true, "resultSizeEstimate": true, "ResultSizeEstimate": true,
+	"links": true, "meta": true,
+	"pagination": true, "paging": true,
+	"response_metadata": true,
+	"next":              true, "prev": true, "previous": true, "first": true, "last": true,
 }
 
 func applyResponsePath(data json.RawMessage, responsePath string) json.RawMessage {
