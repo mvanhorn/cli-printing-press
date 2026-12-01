@@ -170,15 +170,19 @@ func isScannedEnvReadCall(call *ast.CallExpr) bool {
 	}
 }
 
-func isDeniedDiscoveredEnvVar(name string) bool {
+func isPlatformEnvVar(name string) bool {
 	upper := strings.ToUpper(name)
 	if _, deny := systemEnvVarDenylist[upper]; deny {
 		return true
 	}
-	if strings.HasPrefix(upper, "XDG_") {
-		return true
-	}
-	return strings.HasSuffix(upper, configFileEnvSuffix)
+	return strings.HasPrefix(upper, "XDG_")
+}
+
+func isDeniedDiscoveredEnvVar(name string) bool {
+	// _CONFIG is the generated config-file path (HUDU_CONFIG). It is not a
+	// platform variable: a spec-declared auth or endpoint input may use
+	// that suffix, and a refresh must not delete it.
+	return isPlatformEnvVar(name) || strings.HasSuffix(strings.ToUpper(name), configFileEnvSuffix)
 }
 
 // The writer already declared spec-driven auth and endpoint-template
@@ -470,7 +474,11 @@ func snapshotMCPBManifest(dir string) *MCPBManifest {
 // record is what freezes the whole file. The pre-fix scrape marked every
 // discovered variable required and sensitive; that signature on a name the
 // spec does not declare is repaired instead of preserved. Platform env vars
-// are dropped either way.
+// are dropped either way. A spec-declared name is kept even when it ends
+// in _CONFIG. An on-disk required:true that the current spec no longer
+// requires is the previous generation, so the spec update wins. An
+// on-disk required:false against a spec that still requires the credential
+// is the hand edit publish must keep.
 func applyOperatorMCPBOverrides(dir string, existing *MCPBManifest, cli CLIManifest) error {
 	if existing == nil {
 		return nil
@@ -520,7 +528,7 @@ func mergeOperatorMCPBUserConfig(existing, fresh MCPBManifest, cli CLIManifest) 
 
 	if fresh.Server.MCPConfig.Env != nil {
 		for name := range fresh.Server.MCPConfig.Env {
-			if !isDeniedDiscoveredEnvVar(name) {
+			if !isPlatformEnvVar(name) {
 				continue
 			}
 			delete(fresh.Server.MCPConfig.Env, name)
@@ -573,15 +581,28 @@ func mergeOperatorMCPBUserConfig(existing, fresh MCPBManifest, cli CLIManifest) 
 		}
 		// The old reconciler stored required+sensitive on every scrape.
 		// Repair that signature when the spec does not declare the name.
-		// Any other difference is an operator correction and stays.
 		if _, isSpec := declared[key]; !isSpec && prev.Required && prev.Sensitive && (!cur.Required || !cur.Sensitive) {
+			continue
+		}
+		// required:true on disk and required:false from the current spec is
+		// the previous generation (auth became optional, or an endpoint
+		// gained a default). Restoring it would block that spec update.
+		// required:false on disk against a spec that still requires the
+		// value is the hand edit publish package must keep.
+		if prev.Required && !cur.Required {
 			continue
 		}
 		warnings = append(warnings, fmt.Sprintf(
 			"preserving operator MCPB user_config %s required=%t sensitive=%t (classifier would set required=%t sensitive=%t)",
 			key, prev.Required, prev.Sensitive, cur.Required, cur.Sensitive,
 		))
-		fresh.UserConfig[key] = prev
+		if handWrittenMCPBEntry(prev, cur, envName) {
+			fresh.UserConfig[key] = prev
+		} else {
+			cur.Required = prev.Required
+			cur.Sensitive = prev.Sensitive
+			fresh.UserConfig[key] = cur
+		}
 		changed = true
 	}
 	sort.Strings(warnings)
@@ -589,10 +610,46 @@ func mergeOperatorMCPBUserConfig(existing, fresh MCPBManifest, cli CLIManifest) 
 }
 
 func deniedUserConfigKey(key, envName string) bool {
-	if isDeniedDiscoveredEnvVar(strings.ToUpper(key)) {
+	if isPlatformEnvVar(strings.ToUpper(key)) {
 		return true
 	}
-	return envName != "" && isDeniedDiscoveredEnvVar(envName)
+	return envName != "" && isPlatformEnvVar(envName)
+}
+
+// handWrittenMCPBEntry reports whether the on-disk user_config text was
+// edited by hand. Generated titles are the env var name or the current
+// classifier title, and generated descriptions name the MCP server or an
+// endpoint template variable.
+func handWrittenMCPBEntry(prev, cur MCPBVar, envName string) bool {
+	if prev.Type != "" && cur.Type != "" && prev.Type != cur.Type {
+		return true
+	}
+	title := strings.TrimSpace(prev.Title)
+	if title != "" && !strings.EqualFold(title, envName) && title != cur.Title {
+		return true
+	}
+	description := strings.TrimSpace(prev.Description)
+	if description == "" || description == cur.Description {
+		return false
+	}
+	return !generatedMCPBDescription(description)
+}
+
+func generatedMCPBDescription(description string) bool {
+	switch {
+	case strings.Contains(description, " MCP server."):
+		return true
+	case strings.Contains(description, "endpoint template variable {"):
+		return true
+	case strings.Contains(description, "Required by the generated client"):
+		return true
+	case strings.Contains(description, "not a credential"):
+		return true
+	case strings.Contains(description, "Secret-shaped value the generated client reads."):
+		return true
+	default:
+		return false
+	}
 }
 
 func lookupUserConfig(vars map[string]MCPBVar, key string) (MCPBVar, bool) {

@@ -1456,6 +1456,9 @@ func TestIsDeniedDiscoveredEnvVar(t *testing.T) {
 	for _, name := range kept {
 		assert.Falsef(t, isDeniedDiscoveredEnvVar(name), "%s must stay eligible", name)
 	}
+	assert.False(t, isPlatformEnvVar("HUDU_CONFIG"), "config-file suffix is a scrape filter, not a platform var")
+	assert.False(t, isPlatformEnvVar("SERVICE_ACCOUNT_CONFIG"))
+	assert.True(t, isPlatformEnvVar("APPDATA"))
 }
 
 func TestDiscoveredEnvLooksSensitive(t *testing.T) {
@@ -1571,6 +1574,66 @@ func probe() { _ = os.Getenv("SAMPLEBOOK_API_KEY") }
 	entry := got.UserConfig["samplebook_api_key"]
 	assert.False(t, entry.Required)
 	assert.True(t, entry.Sensitive)
+}
+
+func TestWriteMCPBManifest_KeepsDeclaredConfigNamesAndSpecUpdates(t *testing.T) {
+	dir := t.TempDir()
+	writeConfigFile(t, dir, "hooks.go", `package config
+
+import "os"
+
+func probe() {
+	_ = os.Getenv("APPDATA")
+	_ = os.Getenv("SERVICE_ACCOUNT_CONFIG")
+	_ = os.Getenv("SHOP_CONFIG")
+}
+`)
+	manifest := CLIManifest{
+		APIName:                      "samplebook",
+		DisplayName:                  "Sample Book",
+		CLIName:                      "samplebook-pp-cli",
+		MCPBinary:                    "samplebook-pp-mcp",
+		MCPReady:                     "full",
+		AuthType:                     "api_key",
+		AuthEnvVars:                  []string{"SERVICE_ACCOUNT_CONFIG"},
+		EndpointTemplateVars:         []string{"shop"},
+		EndpointTemplateEnvOverrides: map[string]string{"shop": "SHOP_CONFIG"},
+	}
+	writeManifest(t, dir, manifest)
+
+	require.NoError(t, WriteMCPBManifest(dir))
+	first := readMCPBManifest(t, dir)
+	assert.Contains(t, first.Server.MCPConfig.Env, "SERVICE_ACCOUNT_CONFIG")
+	assert.Contains(t, first.Server.MCPConfig.Env, "SHOP_CONFIG")
+	assert.True(t, first.UserConfig["service_account_config"].Required)
+	assert.True(t, first.UserConfig["shop_config"].Required)
+
+	first.Server.MCPConfig.Env["APPDATA"] = "${user_config.appdata}"
+	first.UserConfig["appdata"] = MCPBVar{Type: "string", Title: "APPDATA", Required: true, Sensitive: true}
+	writeMCPBManifest(t, dir, first)
+
+	require.NoError(t, WriteMCPBManifest(dir))
+	second := readMCPBManifest(t, dir)
+	assert.Contains(t, second.Server.MCPConfig.Env, "SERVICE_ACCOUNT_CONFIG")
+	assert.Contains(t, second.Server.MCPConfig.Env, "SHOP_CONFIG")
+	assert.True(t, second.UserConfig["service_account_config"].Required)
+	_, hasAppData := second.Server.MCPConfig.Env["APPDATA"]
+	assert.False(t, hasAppData)
+	_, hasAppConfig := second.UserConfig["appdata"]
+	assert.False(t, hasAppConfig)
+
+	manifest.AuthOptional = true
+	manifest.EndpointTemplateVarDefaults = map[string]string{"shop": "acme"}
+	writeManifest(t, dir, manifest)
+	require.NoError(t, WriteMCPBManifest(dir))
+	updated := readMCPBManifest(t, dir)
+	assert.False(t, updated.UserConfig["service_account_config"].Required, "auth.optional must clear a previously generated requirement")
+	assert.Contains(t, updated.UserConfig["service_account_config"].Description, "Optional.")
+	shop := updated.UserConfig["shop_config"]
+	assert.False(t, shop.Required, "an endpoint default must clear a previously generated requirement")
+	assert.Equal(t, "acme", shop.Default)
+	assert.Contains(t, updated.Server.MCPConfig.Env, "SERVICE_ACCOUNT_CONFIG")
+	assert.Contains(t, updated.Server.MCPConfig.Env, "SHOP_CONFIG")
 }
 
 func TestWriteMCPBManifest_PreservesOperatorEditsAndRepairsLegacyScrapes(t *testing.T) {
@@ -1746,6 +1809,72 @@ func TestMergeOperatorMCPBUserConfig(t *testing.T) {
 		assert.False(t, hasNotes)
 		_, hasEnv := merged.Server.MCPConfig.Env["NOTES_DIR"]
 		assert.False(t, hasEnv)
+	})
+
+	t.Run("declared config name is kept", func(t *testing.T) {
+		entry := MCPBVar{Type: "string", Title: "SERVICE_ACCOUNT_CONFIG", Description: "Sets SERVICE_ACCOUNT_CONFIG for the Sample Book MCP server.", Required: true, Sensitive: true}
+		manifest := MCPBManifest{
+			Server: MCPBServer{MCPConfig: MCPBLaunchSpec{Env: map[string]string{
+				"SERVICE_ACCOUNT_CONFIG": "${user_config.service_account_config}",
+				"SHOP_CONFIG":            "${user_config.shop_config}",
+			}}},
+			UserConfig: map[string]MCPBVar{
+				"service_account_config": entry,
+				"shop_config":            {Type: "string", Title: "SHOP_CONFIG", Description: "Sets SHOP_CONFIG for the endpoint template variable {shop}.", Required: true},
+			},
+		}
+		merged, warnings, changed := mergeOperatorMCPBUserConfig(manifest, manifest, CLIManifest{
+			AuthType:    "api_key",
+			AuthEnvVars: []string{"SERVICE_ACCOUNT_CONFIG"},
+		})
+		assert.False(t, changed)
+		assert.Empty(t, warnings)
+		assert.True(t, merged.UserConfig["service_account_config"].Required)
+		assert.Contains(t, merged.Server.MCPConfig.Env, "SERVICE_ACCOUNT_CONFIG")
+		assert.Contains(t, merged.Server.MCPConfig.Env, "SHOP_CONFIG")
+	})
+
+	t.Run("generated required yields when the spec stops requiring it", func(t *testing.T) {
+		existing := MCPBManifest{UserConfig: map[string]MCPBVar{
+			"foo_api_key": {Type: "string", Title: "FOO_API_KEY", Description: "Sets FOO_API_KEY for the Foo MCP server.", Required: true, Sensitive: true},
+		}}
+		fresh := MCPBManifest{UserConfig: map[string]MCPBVar{
+			"foo_api_key": {Type: "string", Title: "FOO_API_KEY", Description: "Optional. Sets FOO_API_KEY for the Foo MCP server.", Required: false, Sensitive: true},
+		}}
+		merged, warnings, changed := mergeOperatorMCPBUserConfig(existing, fresh, cli)
+		assert.False(t, changed)
+		assert.Empty(t, warnings)
+		assert.False(t, merged.UserConfig["foo_api_key"].Required)
+		assert.Contains(t, merged.UserConfig["foo_api_key"].Description, "Optional.")
+	})
+
+	t.Run("endpoint default replaces a generated requirement", func(t *testing.T) {
+		existing := MCPBManifest{UserConfig: map[string]MCPBVar{
+			"shop_config": {Type: "string", Title: "SHOP_CONFIG", Description: "Sets SHOP_CONFIG for the endpoint template variable {shop}.", Required: true},
+		}}
+		fresh := MCPBManifest{UserConfig: map[string]MCPBVar{
+			"shop_config": {Type: "string", Title: "SHOP_CONFIG", Description: "Sets SHOP_CONFIG for the endpoint template variable {shop}.", Required: false, Default: "acme"},
+		}}
+		merged, warnings, changed := mergeOperatorMCPBUserConfig(existing, fresh, cli)
+		assert.False(t, changed)
+		assert.Empty(t, warnings)
+		assert.False(t, merged.UserConfig["shop_config"].Required)
+		assert.Equal(t, "acme", merged.UserConfig["shop_config"].Default)
+	})
+
+	t.Run("flag-only relaxation keeps the current generated text", func(t *testing.T) {
+		description := "Sets FOO_API_KEY for the Foo MCP server."
+		existing := MCPBManifest{UserConfig: map[string]MCPBVar{
+			"foo_api_key": {Type: "string", Title: "FOO_API_KEY", Description: description, Required: false, Sensitive: true},
+		}}
+		fresh := MCPBManifest{UserConfig: map[string]MCPBVar{
+			"foo_api_key": {Type: "string", Title: "FOO_API_KEY", Description: description, Required: true, Sensitive: true},
+		}}
+		merged, warnings, changed := mergeOperatorMCPBUserConfig(existing, fresh, cli)
+		assert.True(t, changed)
+		require.Len(t, warnings, 1)
+		assert.False(t, merged.UserConfig["foo_api_key"].Required)
+		assert.Equal(t, description, merged.UserConfig["foo_api_key"].Description)
 	})
 }
 
