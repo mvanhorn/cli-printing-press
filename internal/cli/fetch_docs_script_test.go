@@ -152,4 +152,18 @@ func TestFetchDocsCacheHonorsRequestedRepresentation(t *testing.T) {
 	_, err = invoke(cache, []string{"--md", mdURL})
 	require.Error(t, err, "--md must not report the overwritten error body as a 200")
 	require.Equal(t, 2, fetchCount(cache))
+
+	// An HTML URL whose --md fetch failed with an HTTP error must not have that
+	// entry turned into a 200 by a later raw refetch: the body still needs
+	// conversion, so the next --md call converts it.
+	cache = t.TempDir()
+	_, err = invoke(cache, []string{"--md", url}, "STUB_STATUS=500")
+	require.Error(t, err)
+	res, err = invoke(cache, []string{"--force", url})
+	require.NoError(t, err)
+	require.Equal(t, "text/html", res["content_type"])
+	res = run(cache, true)
+	require.Equal(t, "text/markdown; converted-from=text/html", res["content_type"])
+	require.True(t, strings.HasSuffix(res["path"], ".md"), "%v", res)
+	require.Equal(t, 3, fetchCount(cache))
 }

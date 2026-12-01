@@ -190,11 +190,17 @@ raw_meta="$(
   printf 'effective_url=%s\n' "$effective_url"
 )"
 # The raw capture was just overwritten, so every metadata entry that points at
-# it must follow it (for native Markdown URLs the --md entry shares the file).
+# it must follow it. A native Markdown body is a valid --md result, so the
+# shared --md entry is updated; any other body still needs conversion, so an
+# --md entry pointing at it (e.g. a cached HTTP error) is invalidated instead.
 printf '%s\n' "$raw_meta" > "$RAW_META_FILE"
 if [[ -f "$MD_META_FILE" ]] &&
   [[ "$(awk -F= '$1 == "path" {print substr($0, index($0, "=") + 1)}' "$MD_META_FILE" 2>/dev/null || true)" == "$RAW_FILE" ]]; then
-  printf '%s\n' "$raw_meta" > "$MD_META_FILE"
+  if [[ "$ext" == "md" || "$ext" == "mdx" ]]; then
+    printf '%s\n' "$raw_meta" > "$MD_META_FILE"
+  else
+    rm -f "$MD_META_FILE"
+  fi
 fi
 
 if [[ "$status" != "200" ]]; then
