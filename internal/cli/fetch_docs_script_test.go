@@ -50,14 +50,21 @@ func TestFetchDocsCacheHonorsRequestedRepresentation(t *testing.T) {
 	invoke := func(cache string, args []string, extraEnv ...string) (map[string]string, error) {
 		t.Helper()
 		cmd := exec.Command("bash", append([]string{script}, args...)...)
-		// Clear every stub knob so the parent environment cannot leak in.
-		cmd.Env = append(os.Environ(),
-			"TMPDIR="+cache,
-			"STUB_CALLS="+filepath.Join(cache, "calls"),
-			"STUB_STATUS=",
-			"TURNDOWN_FAIL=",
-			"PATH="+stubs+string(os.PathListSeparator)+os.Getenv("PATH"),
-		)
+		// Build the environment from scratch so no harness, auth or stub
+		// settings leak in from the parent, and keep HOME, USERPROFILE and
+		// XDG_* inside a throwaway directory.
+		home := filepath.Join(cache, "home")
+		cmd.Env = []string{
+			"PATH=" + stubs + string(os.PathListSeparator) + os.Getenv("PATH"),
+			"HOME=" + home,
+			"USERPROFILE=" + home,
+			"XDG_CONFIG_HOME=" + filepath.Join(home, ".config"),
+			"XDG_DATA_HOME=" + filepath.Join(home, ".local", "share"),
+			"XDG_STATE_HOME=" + filepath.Join(home, ".local", "state"),
+			"XDG_CACHE_HOME=" + filepath.Join(home, ".cache"),
+			"TMPDIR=" + cache,
+			"STUB_CALLS=" + filepath.Join(cache, "calls"),
+		}
 		cmd.Env = append(cmd.Env, extraEnv...)
 		out, err := cmd.Output()
 		fields := map[string]string{}
