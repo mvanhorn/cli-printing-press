@@ -292,6 +292,9 @@ func WriteMCPBManifestFromStruct(dir string, m CLIManifest) error {
 	if m.MCPBinary == "" {
 		return nil
 	}
+	// Snapshot before the rewrite. publish package calls this on every
+	// package, and a hand-edited required/sensitive flag has to survive.
+	prior := snapshotMCPBManifest(dir)
 	// Generated os.Getenv names move with the CLI env prefix; endpoint
 	// metadata can still name the pre-rename variable. Bind against the
 	// name the printed client reads so the installer and first request
@@ -315,7 +318,14 @@ func WriteMCPBManifestFromStruct(dir string, m CLIManifest) error {
 	// refreshers, hand-written auth helpers). Runs from every writer
 	// call site so lock+promote and one-off bundle builds read the same
 	// reconciled file.
-	return reconcileMCPBManifestFromClient(dir, m)
+	if err := reconcileMCPBManifestFromClient(dir, m); err != nil {
+		return err
+	}
+	// Keep operator required/sensitive edits on keys the classifier still
+	// emits. Keys it dropped stay dropped. The legacy "every scrape is
+	// required and sensitive" shape is repaired; platform env vars are
+	// never put back.
+	return applyOperatorMCPBOverrides(dir, prior, m)
 }
 
 // marshalMCPBManifest serializes an MCPBManifest with the same encoder
