@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/mvanhorn/cli-printing-press/v4/internal/naming"
+	"github.com/mvanhorn/cli-printing-press/v4/internal/platform"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/spec"
 	"github.com/stretchr/testify/require"
 )
@@ -73,7 +74,7 @@ func TestGeneratedProtoJSONOmittedList(t *testing.T) {
 	requireGeneratedCompiles(t, outputDir)
 	runGoCommand(t, outputDir, "test", "./internal/cli", "-run", "TestProtoJSON", "-count=1")
 
-	bin := filepath.Join(outputDir, naming.CLI(apiSpec.Name))
+	bin := platform.ExecutablePath(filepath.Join(outputDir, naming.CLI(apiSpec.Name)))
 	runGoCommand(t, outputDir, "build", "-o", bin, "./cmd/"+naming.CLI(apiSpec.Name))
 
 	stdout, stderr, err := runProtoJSONCLI(t, bin, "--json", "notebooks")
@@ -228,11 +229,39 @@ func resetHits(hits *sync.Map) {
 	})
 }
 
+func protoJSONCLIEnv(t *testing.T) []string {
+	t.Helper()
+	home := t.TempDir()
+	configHome := filepath.Join(home, ".config")
+	dataHome := filepath.Join(home, ".local", "share")
+	stateHome := filepath.Join(home, ".local", "state")
+	cacheHome := filepath.Join(home, ".cache")
+	for _, dir := range []string{configHome, dataHome, stateHome, cacheHome} {
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+	}
+	prefix := naming.EnvPrefix("protojsonempty")
+	return harnessFreeEnv(
+		"HOME="+home,
+		"USERPROFILE="+home,
+		"XDG_CONFIG_HOME="+configHome,
+		"XDG_DATA_HOME="+dataHome,
+		"XDG_STATE_HOME="+stateHome,
+		"XDG_CACHE_HOME="+cacheHome,
+		prefix+"_CONFIG=",
+		prefix+"_CONFIG_DIR=",
+		prefix+"_DATA_DIR=",
+		prefix+"_STATE_DIR=",
+		prefix+"_CACHE_DIR=",
+		prefix+"_HOME=",
+	)
+}
+
 func runProtoJSONCLI(t *testing.T, bin string, args ...string) (string, string, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, append([]string{"--no-cache"}, args...)...)
+	cmd.Env = protoJSONCLIEnv(t)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
