@@ -57,7 +57,7 @@ func TestFetchDocsCacheHonorsRequestedRepresentation(t *testing.T) {
 		out, err := cmd.CombinedOutput()
 		require.NoError(t, err, string(out))
 		fields := map[string]string{}
-		for _, line := range strings.Split(string(out), "\n") {
+		for line := range strings.SplitSeq(string(out), "\n") {
 			if k, v, ok := strings.Cut(line, "="); ok {
 				fields[k] = v
 			}
