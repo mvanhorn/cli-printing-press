@@ -73,7 +73,7 @@ type Client struct {
 	cacheDir          string
 	limiter           *cliutil.AdaptiveLimiter
 	platformSession   *platform.Session
-	platformLimiterMu sync.Mutex
+	platformLimiterMu *sync.Mutex // Pointer so WithTier copies share the platform maps' lock.
 	platformLimiters  map[string]*platform.EndpointLimiter
 	platformBudgets   map[string]platform.EndpointBudget
 }
@@ -101,6 +101,9 @@ func (c *Client) BindPlatformSession(session *platform.Session) error {
 	}
 	if strings.TrimSpace(session.Paths.CacheDir) == "" {
 		return errors.New("bind platform session: isolated response cache path is empty")
+	}
+	if c.platformLimiterMu == nil {
+		c.platformLimiterMu = &sync.Mutex{} // clients built without New
 	}
 	c.platformSession = session
 	c.cacheDir = session.Paths.CacheDir
@@ -1306,12 +1309,13 @@ func New(cfg *config.Config, timeout time.Duration, rateLimit float64) *Client {
 	}
 	httpClient, tlsErr := newHTTPClient(timeout, cookieJar, tlsSettingsFromConfig(cfg))
 	c := &Client{
-		BaseURL:      strings.TrimRight(cfg.BaseURL, "/"),
-		Config:       cfg,
-		HTTPClient:   httpClient,
-		tlsConfigErr: tlsErr,
-		cacheDir:     cacheDir,
-		limiter:      newRateLimiter(rateLimit),
+		BaseURL:           strings.TrimRight(cfg.BaseURL, "/"),
+		Config:            cfg,
+		HTTPClient:        httpClient,
+		tlsConfigErr:      tlsErr,
+		cacheDir:          cacheDir,
+		limiter:           newRateLimiter(rateLimit),
+		platformLimiterMu: &sync.Mutex{},
 	}
 	c.sweepExpiredCache()
 	if httpClient == nil {
