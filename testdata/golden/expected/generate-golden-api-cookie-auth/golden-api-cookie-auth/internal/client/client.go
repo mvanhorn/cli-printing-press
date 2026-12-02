@@ -1309,13 +1309,14 @@ func New(cfg *config.Config, timeout time.Duration, rateLimit float64) *Client {
 	}
 	httpClient, tlsErr := newHTTPClient(timeout, cookieJar, tlsSettingsFromConfig(cfg))
 	c := &Client{
-		BaseURL:           strings.TrimRight(cfg.BaseURL, "/"),
-		Config:            cfg,
-		HTTPClient:        httpClient,
-		tlsConfigErr:      tlsErr,
-		cacheDir:          cacheDir,
-		limiter:           newRateLimiter(rateLimit),
 		platformLimiterMu: &sync.Mutex{},
+
+		BaseURL:      strings.TrimRight(cfg.BaseURL, "/"),
+		Config:       cfg,
+		HTTPClient:   httpClient,
+		tlsConfigErr: tlsErr,
+		cacheDir:     cacheDir,
+		limiter:      newRateLimiter(rateLimit),
 	}
 	c.sweepExpiredCache()
 	if httpClient == nil {

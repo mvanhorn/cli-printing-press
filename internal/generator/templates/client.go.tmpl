@@ -1736,6 +1736,8 @@ func New(cfg *config.Config, timeout time.Duration, rateLimit float64) *Client {
 	}
 	sess.AttachTo(httpClient)
 	c := &Client{
+		platformLimiterMu: &sync.Mutex{},
+
 		BaseURL:    strings.TrimRight(cfg.BaseURL, "/"),
 {{- if .BasePath}}
 		BasePath:   normalizeBasePath(cfg.BasePath),
@@ -1745,7 +1747,6 @@ func New(cfg *config.Config, timeout time.Duration, rateLimit float64) *Client {
 		tlsConfigErr: tlsErr,
 		cacheDir:   cacheDir,
 		limiter:    newRateLimiter(rateLimit),
-		platformLimiterMu: &sync.Mutex{},
 {{- if .HasTierRouting}}
 		limiters:   newTierLimiters(rateLimit),
 {{- end}}
@@ -1796,6 +1797,8 @@ func New(cfg *config.Config, timeout time.Duration, rateLimit float64) *Client {
 	httpClient, tlsErr := newHTTPClient(timeout, nil, tlsSettingsFromConfig(cfg))
 {{- end}}
 	c := &Client{
+		platformLimiterMu: &sync.Mutex{},
+
 		BaseURL:    strings.TrimRight(cfg.BaseURL, "/"),
 {{- if .BasePath}}
 		BasePath:   normalizeBasePath(cfg.BasePath),
@@ -1805,7 +1808,6 @@ func New(cfg *config.Config, timeout time.Duration, rateLimit float64) *Client {
 		tlsConfigErr: tlsErr,
 		cacheDir:   cacheDir,
 		limiter:    newRateLimiter(rateLimit),
-		platformLimiterMu: &sync.Mutex{},
 {{- if .HasTierRouting}}
 		limiters:   newTierLimiters(rateLimit),
 {{- end}}
