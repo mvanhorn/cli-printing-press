@@ -17,6 +17,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mvanhorn/cli-printing-press/v4/internal/artifacts"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/browsersniff"
@@ -668,13 +669,22 @@ func recordedValidateGate(err error) string {
 		message = strings.TrimSpace(message[:nl])
 	}
 	const maxLen = 160
-	if len(message) > maxLen {
-		message = message[:maxLen]
-	}
+	message = truncateUTF8(message, maxLen)
 	if message == "" {
 		return "validate"
 	}
 	return message
+}
+
+func truncateUTF8(message string, maxBytes int) string {
+	if maxBytes < 0 || len(message) <= maxBytes {
+		return message
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(message[cut]) {
+		cut--
+	}
+	return message[:cut]
 }
 
 func validationGateOf(err error) (string, bool) {
@@ -2768,10 +2778,7 @@ func finalizeForceMerge(snapshotDir, freshDir string, currentSpecBytes []byte, v
 		retidyAfterMerge(freshDir)
 	}
 	if err := repairPreserveBuildBreak(snapshotDir, freshDir, freshBackup, currentSpecBytes, validate, yes); err != nil {
-		if asExitError(err) != nil {
-			return err
-		}
-		return &ExitError{Code: ExitGenerationError, Err: fmt.Errorf("%w; snapshot preserved at %s", err, snapshotDir)}
+		return forceMergeRepairExit(err, snapshotDir)
 	}
 	if validate {
 		if validateMerged == nil {

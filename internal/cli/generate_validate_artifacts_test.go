@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/mvanhorn/cli-printing-press/v4/internal/pipeline"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/spec"
@@ -23,6 +24,16 @@ func TestRecordedValidateGate(t *testing.T) {
 	assert.Equal(t, "first line", recordedValidateGate(fmt.Errorf("first line\nsecond line")))
 	long := strings.Repeat("x", 200)
 	assert.Len(t, recordedValidateGate(fmt.Errorf("%s", long)), 160)
+	split := strings.Repeat("a", 159) + "é"
+	splitGate := recordedValidateGate(fmt.Errorf("%s", split))
+	assert.Equal(t, strings.Repeat("a", 159), splitGate)
+	assert.True(t, utf8.ValidString(splitGate))
+	kept := strings.Repeat("a", 158) + "é"
+	assert.Equal(t, kept, recordedValidateGate(fmt.Errorf("%s", kept)))
+	three := strings.Repeat("a", 158) + "日"
+	threeGate := recordedValidateGate(fmt.Errorf("%s", three))
+	assert.Equal(t, strings.Repeat("a", 158), threeGate)
+	assert.True(t, utf8.ValidString(threeGate))
 	assert.Equal(t, "validate", recordedValidateGate(fmt.Errorf("")))
 	assert.Equal(t, `gate " failed`, recordedValidateGate(fmt.Errorf(`gate " failed`)))
 
@@ -187,6 +198,72 @@ session:
 	manifest, readErr = pipeline.ReadCLIManifest(outputDir)
 	require.NoError(t, readErr)
 	assert.Equal(t, "govulncheck ./...", manifest.ValidateGateFailure)
+}
+
+func TestForceMergeRepairExitClassifiesBuildBreak(t *testing.T) {
+	t.Parallel()
+
+	build := &preserveBuildBreakError{err: fmt.Errorf("preserved files reintroduced a fresh-generation build break: go build ./...: exit status 1")}
+	wrapped := forceMergeRepairExit(build, "/tmp/snap")
+	gate, ok := validationGateOf(wrapped)
+	require.True(t, ok)
+	assert.Contains(t, gate, "preserved files reintroduced a fresh-generation build break")
+	assert.Contains(t, wrapped.Error(), "snapshot preserved at /tmp/snap")
+	assert.True(t, utf8.ValidString(gate))
+
+	restore := fmt.Errorf("restoring fresh tree after preserve build break: removing merged tree: boom")
+	restoreExit := forceMergeRepairExit(restore, "/tmp/snap")
+	_, ok = validationGateOf(restoreExit)
+	assert.False(t, ok)
+	assert.Contains(t, restoreExit.Error(), "restoring fresh tree")
+
+	merge := fmt.Errorf("merging snapshot: conflict")
+	mergeExit := forceMergeRepairExit(merge, "/tmp/snap")
+	_, ok = validationGateOf(mergeExit)
+	assert.False(t, ok)
+	assert.Contains(t, mergeExit.Error(), "merging snapshot")
+
+	already := &ExitError{Code: ExitGenerationError, Err: fmt.Errorf("validator unavailable")}
+	assert.Equal(t, already, forceMergeRepairExit(already, "/tmp/snap"))
+}
+
+func TestGenerateForcePreserveBuildBreakLeavesOwnedArtifacts(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	specPath := filepath.Join(dir, "spec.yaml")
+	outputDir := filepath.Join(dir, "buildbreak")
+	require.NoError(t, os.WriteFile(specPath, forceRegenMatrixSpec("buildbreak"), 0o644))
+
+	cmd := newGenerateCmd()
+	cmd.SetArgs([]string{"--spec", specPath, "--output", outputDir, "--validate=false"})
+	require.NoError(t, cmd.Execute())
+
+	novel := filepath.Join(outputDir, "internal", "cli", "novel_build_break.go")
+	require.NoError(t, os.WriteFile(novel, []byte("package cli\n\nvar _ = definitelyUndefinedNovelBuildBreak\n"), 0o644))
+
+	force := newGenerateCmd()
+	force.SetArgs([]string{"--spec", specPath, "--output", outputDir, "--validate=true", "--force", "--yes"})
+	err := force.Execute()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "validating post-merge generated project")
+	assert.Contains(t, err.Error(), "preserved files reintroduced a fresh-generation build break")
+	assert.Contains(t, err.Error(), "snapshot preserved")
+
+	manifest, readErr := pipeline.ReadCLIManifest(outputDir)
+	require.NoError(t, readErr)
+	assert.Contains(t, manifest.ValidateGateFailure, "preserved files reintroduced a fresh-generation build break")
+	assert.True(t, utf8.ValidString(manifest.ValidateGateFailure))
+	assert.FileExists(t, filepath.Join(outputDir, "spec.yaml"))
+	patchesInfo, statErr := os.Stat(filepath.Join(outputDir, pipeline.PatchesDirName))
+	require.NoError(t, statErr)
+	assert.True(t, patchesInfo.IsDir())
+
+	results := []shipcheckLegResult{{Name: "scorecard", ExitCode: 0}}
+	applyShipcheckScorecardHold(results, outputDir)
+	assert.True(t, results[0].Unverified)
+	assert.Contains(t, results[0].Detail, "scorecard hold: validate gate failed:")
+	assert.NotContains(t, results[0].Detail, "manifest evidence unavailable")
 }
 
 func TestWriteDocsGenerateArtifactsRecordsGate(t *testing.T) {
