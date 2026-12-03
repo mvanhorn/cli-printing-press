@@ -368,7 +368,7 @@ func TestGenerateStreamingWebSocketSurface(t *testing.T) {
 	assert.Contains(t, storeSrc, "func (s *Store) RecordRebaseEvent")
 
 	goMod := readGeneratedFile(t, outputDir, "go.mod")
-	assert.Contains(t, goMod, "github.com/gorilla/websocket")
+	assertFixedWebsocketRequire(t, goMod)
 
 	runGoCommand(t, outputDir, "mod", "tidy")
 	runGoCommand(t, outputDir, "test", "./internal/wsclient", "./internal/store", "./internal/cli")

@@ -3430,3 +3430,24 @@ func TestPublishPackageRejectsBareModulePathRequest(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "is a bare CLI name")
 }
+
+func TestValidatePublishManifestContractRejectsValidateGateFailure(t *testing.T) {
+	dir := t.TempDir()
+	manifest := pipeline.CLIManifest{
+		SchemaVersion:        pipeline.CurrentCLIManifestSchemaVersion,
+		APIName:              "example",
+		CLIName:              "example-pp-cli",
+		RunID:                "20260101-000000",
+		PrintingPressVersion: "v0.0.0",
+		Creator:              &spec.Person{Handle: "octocat", Name: "Octo Cat"},
+		Printer:              "octocat",
+		PrinterName:          "Octo Cat",
+		ValidateGateFailure:  "govulncheck ./...",
+	}
+	issues := validatePublishManifestContract(dir, manifest)
+	assert.Contains(t, strings.Join(issues, "\n"), "validate_gate_failure is set (govulncheck ./...)")
+
+	manifest.ValidateGateFailure = ""
+	issues = validatePublishManifestContract(dir, manifest)
+	assert.NotContains(t, strings.Join(issues, "\n"), "validate_gate_failure")
+}
