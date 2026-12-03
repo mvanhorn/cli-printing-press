@@ -1587,13 +1587,15 @@ not enough. `true` marks a GET action as state-changing (start, stop, restart,
 deploy). `false` marks a POST (or other non-GET) endpoint as a read so the
 generated command prints the response body instead of the mutation
 acknowledgment envelope. Unset RPC-over-GET operations without a read token
-fail closed (not `mcp:read-only`).
+fail closed (not `mcp:read-only`). A shared REST path is not RPC-over-GET, and
+a query parameter named `operation` on a concrete resource path is a filter.
+Dispatcher paths (`.cgi`, `/rpc`, `?method=` / `?operation=`) still fail closed.
 
 Parsed field: `Endpoint.Mutation`
 
 Rules:
 - Optional.
-- Unset means classify from the HTTP verb, operation name, path shape, and body shape. RPC-over-GET without a read signal is a write.
+- Unset means classify from the HTTP verb, operation name, path shape, and body shape. RPC-over-GET without a read signal is a write. Two REST GETs that share a path stay reads. A one-word collection name (`archive` on `/api/v1/archive`) and a read verb followed by a noun phrase (`list-bulk-update-history`) stay reads. A GET action still needs `mutation: true`, a multi-token mutation verb (`restartApplication`), or an action path (`/{id}/reboot`, `/RemoveStandard`).
 - Must be a native boolean.
 - Applies only at the operation level.
 - When set, the generator uses this value before HTTP-verb and operation-name
