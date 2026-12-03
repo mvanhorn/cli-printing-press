@@ -179,6 +179,94 @@ func TestEndpointIsWriteCommand(t *testing.T) {
 			want:     false,
 		},
 		{
+			name:     "GET collection named archive is read",
+			opName:   "archive",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/api/v1/archive"},
+			want:     false,
+		},
+		{
+			name:     "GET archive on a host-templated collection path is read",
+			opName:   "archive",
+			endpoint: spec.Endpoint{Method: "GET", Path: "https://{publication}.example.com/api/v1/archive"},
+			want:     false,
+		},
+		{
+			name:     "GET archive action after an id is write",
+			opName:   "archive",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/posts/{id}/archive"},
+			want:     true,
+		},
+		{
+			name:     "GET one-word delete on an item path stays write",
+			opName:   "delete",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/users/{id}"},
+			want:     true,
+		},
+		{
+			name:     "GET list-bulk-update-history noun phrase is read",
+			opName:   "list-bulk-update-history",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/link-genius/bulk-update/history"},
+			want:     false,
+		},
+		{
+			name:     "GET get-bulk-update-changes noun phrase is read",
+			opName:   "get-bulk-update-changes",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/link-genius/bulk-update/changes/{batch_id}"},
+			want:     false,
+		},
+		{
+			name:     "GET list-update-history without a conjunction is read",
+			opName:   "list-update-history",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/history"},
+			want:     false,
+		},
+		{
+			name:     "GET getOrCreate stays write",
+			opName:   "getOrCreate",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/users"},
+			want:     true,
+		},
+		{
+			name:     "GET getAndBulkDelete stays write",
+			opName:   "getAndBulkDelete",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/records"},
+			want:     true,
+		},
+		{
+			name:     "GET listThenBulkRemove stays write",
+			opName:   "listThenBulkRemove",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/records"},
+			want:     true,
+		},
+		{
+			name:     "GET list-bulk-delete-history without a conjunction is read",
+			opName:   "list-bulk-delete-history",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/history"},
+			want:     false,
+		},
+		{
+			name:   "GET operations-progress with an operation filter is read",
+			opName: "operations-progress",
+			endpoint: spec.Endpoint{
+				Method: "GET",
+				Path:   "/link-genius/operations/progress",
+				Params: []spec.Param{{Name: "operation", In: "query", Type: "string"}},
+			},
+			want: false,
+		},
+		{
+			name:     "GET progress with operation selector in the path is write",
+			opName:   "progress",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/gateway?operation=delete"},
+			want:     true,
+		},
+		{
+			name:     "GET categories on a shared REST path is read",
+			opName:   "categories",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/keyword-explorer", ResponsePath: "data.topCategories"},
+			want:     false,
+		},
+		{
 			name:     "HEAD endpoint is read",
 			opName:   "headStatus",
 			endpoint: spec.Endpoint{Method: "HEAD", Path: "/status"},
@@ -429,29 +517,202 @@ func TestGenerateGETActionPathEndpointsFailClosedMCPReadOnly(t *testing.T) {
 	requireGeneratedCompiles(t, outputDir)
 }
 
-func TestSharedGETRPCPathFailsClosedWithoutQuerySelector(t *testing.T) {
+func TestSharedGETPathStaysReadWithoutRPCSelector(t *testing.T) {
 	t.Parallel()
 
-	login := spec.Endpoint{Method: "GET", Path: "/webapi/entry"}
-	list := spec.Endpoint{Method: "GET", Path: "/webapi/entry"}
+	categories := spec.Endpoint{Method: "GET", Path: "/keyword-explorer", ResponsePath: "data.topCategories"}
+	search := spec.Endpoint{Method: "GET", Path: "/keyword-explorer", ResponsePath: "rows"}
 	resources := map[string]spec.Resource{
-		"session": {Endpoints: map[string]spec.Endpoint{"login": login}},
-		"files":   {Endpoints: map[string]spec.Endpoint{"list": list}},
+		"keywords": {Endpoints: map[string]spec.Endpoint{
+			"categories": categories,
+			"search":     search,
+		}},
 	}
-	shared := sharedGETRPCPaths(resources)
 
-	assert.True(t, endpointIsWriteCommandShared(login, "login", shared),
-		"shared-path GET login without a read token must fail closed")
-	assert.False(t, endpointIsWriteCommandShared(list, "list", shared),
-		"shared-path GET list keeps the read token")
+	assert.False(t, endpointIsWriteCommand(categories, "categories"),
+		"a paramless GET that shares its path with another read stays a read")
+	assert.False(t, endpointIsWriteCommand(search, "search"),
+		"the sibling GET on the same path stays a read")
+	assert.False(t, hasWriteCommands(resources),
+		"two REST GETs on one path are not a write surface")
+
+	login := spec.Endpoint{Method: "GET", Path: "/webapi/entry"}
 	assert.False(t, endpointIsWriteCommand(login, "login"),
-		"a lone GET /webapi/entry login is not RPC-shaped without siblings or a selector")
-	assert.True(t, hasWriteCommands(resources),
-		"a spec that shares one GET path across login and list is not read-only")
+		"a GET without a dispatcher shape or a method selector is not RPC")
+	assert.True(t, endpointIsWriteCommand(spec.Endpoint{
+		Method: "GET",
+		Path:   "/webapi/entry.cgi",
+		Params: []spec.Param{{Name: "method", In: "query", Type: "string"}},
+	}, "login"), "a method selector on a .cgi dispatcher still fails closed")
+}
+
+// TestGenerateReadOnlyGETShapes keeps plain GETs on the read template:
+// response_path extraction, mcp:read-only, and no mutation client call.
+// An explicit mutation and the other write verbs stay on the write path.
+func TestGenerateReadOnlyGETShapes(t *testing.T) {
+	t.Parallel()
+
+	mutating := true
+	apiSpec := minimalSpec("get-read-shapes")
+	apiSpec.Resources = map[string]spec.Resource{
+		"keywords": {
+			Description: "Keyword explorer",
+			Endpoints: map[string]spec.Endpoint{
+				"categories": {
+					Method:       "GET",
+					Path:         "/keyword-explorer",
+					Description:  "Top categories",
+					ResponsePath: "data.topCategories",
+				},
+				"search": {
+					Method:       "GET",
+					Path:         "/keyword-explorer",
+					Description:  "Search keywords",
+					ResponsePath: "rows",
+					Params:       []spec.Param{{Name: "q", In: "query", Type: "string"}},
+				},
+			},
+		},
+		"posts": {
+			Description: "Posts",
+			Endpoints: map[string]spec.Endpoint{
+				"archive": {
+					Method:       "GET",
+					Path:         "/api/v1/archive",
+					Description:  "Public archive of posts",
+					ResponsePath: "data.posts",
+				},
+			},
+		},
+		"link-genius": {
+			Description: "Link genius",
+			Endpoints: map[string]spec.Endpoint{
+				"list-bulk-update-history": {
+					Method:       "GET",
+					Path:         "/link-genius/bulk-update/history",
+					Description:  "List bulk update history",
+					ResponsePath: "data.history",
+				},
+				"get-bulk-update-changes": {
+					Method:       "GET",
+					Path:         "/link-genius/bulk-update/changes/{batch_id}",
+					Description:  "Get bulk update changes",
+					ResponsePath: "data.changes",
+				},
+				"operations-progress": {
+					Method:       "GET",
+					Path:         "/link-genius/operations/progress",
+					Description:  "Operation progress",
+					ResponsePath: "data.progress",
+					Params:       []spec.Param{{Name: "operation", In: "query", Type: "string", Required: true}},
+				},
+			},
+		},
+		"applications": {
+			Description: "Applications",
+			Endpoints: map[string]spec.Endpoint{
+				"listApplications": {
+					Method:      "GET",
+					Path:        "/applications",
+					Description: "List applications",
+				},
+				"restartApplication": {
+					Method:       "GET",
+					Path:         "/applications/{id}/restart",
+					Description:  "Restart an application",
+					Mutation:     &mutating,
+					ResponsePath: "data.ignored",
+				},
+			},
+		},
+		"widgets": {
+			Description: "Widgets",
+			Endpoints: map[string]spec.Endpoint{
+				"createWidget": {
+					Method:      "POST",
+					Path:        "/widgets",
+					Description: "Create a widget",
+					Body:        []spec.Param{{Name: "name", Type: "string", Required: true}},
+				},
+				"replaceWidget": {
+					Method:      "PUT",
+					Path:        "/widgets/{id}",
+					Description: "Replace a widget",
+					Body:        []spec.Param{{Name: "name", Type: "string"}},
+				},
+				"patchWidget": {
+					Method:      "PATCH",
+					Path:        "/widgets/{id}",
+					Description: "Patch a widget",
+					Body:        []spec.Param{{Name: "name", Type: "string"}},
+				},
+				"deleteWidget": {
+					Method:      "DELETE",
+					Path:        "/widgets/{id}",
+					Description: "Delete a widget",
+				},
+			},
+		},
+	}
+
+	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
+	gen := New(apiSpec, outputDir)
+	gen.VisionSet = VisionTemplateSet{Store: true, MCP: true}
+	require.NoError(t, gen.Generate())
+
+	reads := []struct {
+		endpointID   string
+		responsePath string
+		tool         string
+	}{
+		{"keywords.categories", "data.topCategories", "keywords_categories"},
+		{"keywords.search", "rows", "keywords_search"},
+		{"posts.archive", "data.posts", "posts_archive"},
+		{"link-genius.list-bulk-update-history", "data.history", "link-genius_list-bulk-update-history"},
+		{"link-genius.get-bulk-update-changes", "data.changes", "link-genius_get-bulk-update-changes"},
+		{"link-genius.operations-progress", "data.progress", "link-genius_operations-progress"},
+	}
+	for _, read := range reads {
+		src := readGeneratedCLIFileContaining(t, outputDir, `"pp:endpoint": "`+read.endpointID+`"`)
+		require.Contains(t, src, `"mcp:read-only": "true"`, read.endpointID)
+		require.Contains(t, src, "resolveReadWithStrategyAndResponsePath", read.endpointID)
+		require.Contains(t, src, `"`+read.responsePath+`"`, read.endpointID)
+		require.NotContains(t, src, "GetMutating", read.endpointID)
+	}
+
+	restart := readGeneratedCLIFileContaining(t, outputDir, `"pp:endpoint": "applications.restartApplication"`)
+	require.Contains(t, restart, "c.GetMutating(cmd.Context(), path, params)")
+	require.NotContains(t, restart, `"mcp:read-only": "true"`)
+	require.NotContains(t, restart, "resolveReadWithStrategyAndResponsePath")
+	require.NotContains(t, restart, `"data.ignored"`)
+
+	writes := []struct {
+		endpointID string
+		call       string
+	}{
+		{"widgets.createWidget", "c.PostWithParams("},
+		{"widgets.replaceWidget", "c.PutWithParams("},
+		{"widgets.patchWidget", "c.PatchWithParams("},
+		{"widgets.deleteWidget", "c.DeleteWithParams("},
+	}
+	for _, write := range writes {
+		src := readGeneratedCLIFileContaining(t, outputDir, `"pp:endpoint": "`+write.endpointID+`"`)
+		require.Contains(t, src, write.call, write.endpointID)
+		require.NotContains(t, src, `"mcp:read-only": "true"`, write.endpointID)
+	}
+
+	toolsSrc := readGeneratedFile(t, outputDir, "internal", "mcp", "tools.go")
+	for _, read := range reads {
+		assertMCPToolReadOnlyHint(t, toolsSrc, read.tool, true)
+	}
+	assertMCPToolReadOnlyHint(t, toolsSrc, "applications_restart_application", false)
+	assertMCPToolReadOnlyHint(t, toolsSrc, "widgets_create_widget", false)
+
+	requireGeneratedCompiles(t, outputDir)
 }
 
 // TestHasWriteCommands_PostAsQueryFlipsHasWriteFalse verifies the
-// classifier propagates through resourceHasWriteCommandShared and hasWriteCommands
+// classifier propagates through resourceHasWriteCommand and hasWriteCommands
 // so a resource containing only a POST search endpoint flips HasWriteCommands
 // to false — that signal drives the README's read-only branching.
 func TestHasWriteCommands_PostAsQueryFlipsHasWriteFalse(t *testing.T) {
