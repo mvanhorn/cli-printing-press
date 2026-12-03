@@ -214,35 +214,16 @@ func newGenerateCmd() *cobra.Command {
 
 				if snapshotDir != "" {
 					if err := finalizeForceMerge(snapshotDir, absOut, docYAML, validate, generateResult.Validate, yes); err != nil {
+						if _, ok := validationGateOf(err); ok {
+							writeDocsGenerateArtifacts(absOut, parsed, docsURL, researchDir, generateResult, err)
+						}
 						return err
 					}
 				}
 
-				runID := pipeline.ResolveRunIDFromResearchDir(researchDir)
-				if runID == "" {
-					fmt.Fprintln(os.Stderr, "warning: could not derive run_id from --research-dir; phase5 dogfood acceptance will refuse to write without it")
-				}
-				if err := pipeline.WriteManifestForGenerate(pipeline.GenerateManifestParams{
-					APIName:       parsed.Name,
-					DocsURL:       docsURL,
-					OutputDir:     absOut,
-					Description:   generateResult.ManifestDescription,
-					DisplayName:   generateResult.DisplayName,
-					Creator:       parsed.Creator,
-					Contributors:  parsed.Contributors,
-					Owner:         parsed.Owner,
-					Printer:       parsed.Printer,
-					PrinterName:   parsed.PrinterName,
-					RunID:         runID,
-					Spec:          parsed,
-					NovelFeatures: generateResult.NovelFeatures,
-					Homepage:      generateResult.Homepage,
-					DataSources:   generateResult.DataSources,
-				}); err != nil {
-					fmt.Fprintf(os.Stderr, "warning: could not write manifest: %v\n", err)
-				}
-				if err := pipeline.PersistGenerateCategory(researchDir, absOut, parsed.Category); err != nil {
-					fmt.Fprintf(os.Stderr, "warning: could not persist generate category: %v\n", err)
+				writeDocsGenerateArtifacts(absOut, parsed, docsURL, researchDir, generateResult, generateResult.ValidationErr)
+				if generateResult.ValidationErr != nil {
+					return generateResult.ValidationErr
 				}
 
 				fmt.Fprintf(os.Stderr, "Generated %s at %s (from docs)\n", parsed.Name, absOut)
@@ -364,10 +345,13 @@ func newGenerateCmd() *cobra.Command {
 					}
 					if snapshotDir != "" {
 						if err := finalizeForceMerge(snapshotDir, absOut, archivedDeviceSpec, validate, generateResult.Validate, yes); err != nil {
+							if _, ok := validationGateOf(err); ok {
+								writeArchivedDeviceSpec(absOut, archivedDeviceSpec)
+							}
 							return err
 						}
 					}
-					if !explicitOutput {
+					if generateResult.ValidationErr == nil && !explicitOutput {
 						derivedDir := deviceSpec.Name
 						currentBase := filepath.Base(absOut)
 						if currentBase != derivedDir {
@@ -379,8 +363,9 @@ func newGenerateCmd() *cobra.Command {
 							}
 						}
 					}
-					if err := os.WriteFile(filepath.Join(absOut, "device-spec.yaml"), artifacts.RedactArchivedSpecSecrets(archivedDeviceSpec), 0o644); err != nil {
-						fmt.Fprintf(os.Stderr, "warning: could not archive device spec: %v\n", err)
+					writeArchivedDeviceSpec(absOut, archivedDeviceSpec)
+					if generateResult.ValidationErr != nil {
+						return generateResult.ValidationErr
 					}
 					fmt.Fprintf(os.Stderr, "Generated %s at %s (from BLE device spec)\n", deviceSpec.Name, absOut)
 					autoBundleForHost(absOut, os.Stderr)
@@ -517,6 +502,9 @@ func newGenerateCmd() *cobra.Command {
 					primarySpec = specRawBytes[0]
 				}
 				if err := finalizeForceMerge(snapshotDir, absOut, primarySpec, validate, generateResult.Validate, yes); err != nil {
+					if _, ok := validationGateOf(err); ok {
+						writeSpecGenerateArtifacts(absOut, apiSpec, specs, specRawBytes, specFiles, specURL, researchDir, openAPIParseAuthPref, generateResult, err)
+					}
 					return err
 				}
 			}
@@ -525,7 +513,8 @@ func newGenerateCmd() *cobra.Command {
 			// directory to the spec-derived name so default-path runs land in the
 			// expected slot (e.g., spec title "Cal.com" derives "cal-com-pp-cli").
 			// When --output is explicit, the caller's chosen path is authoritative.
-			if !explicitOutput {
+			// A failed validate leaves the tree where generation wrote it.
+			if generateResult.ValidationErr == nil && !explicitOutput {
 				derivedDir := apiSpec.Name
 				currentBase := filepath.Base(absOut)
 				if currentBase != derivedDir {
@@ -538,44 +527,9 @@ func newGenerateCmd() *cobra.Command {
 				}
 			}
 
-			archiveBytes, archiveName, archiveOK := archiveSpecBytes(apiSpec, specs, specRawBytes)
-			runID := pipeline.ResolveRunIDFromResearchDir(researchDir)
-			if runID == "" {
-				fmt.Fprintln(os.Stderr, "warning: could not derive run_id from --research-dir; phase5 dogfood acceptance will refuse to write without it")
-			}
-			if err := pipeline.WriteManifestForGenerate(pipeline.GenerateManifestParams{
-				APIName:         apiSpec.Name,
-				SpecSrcs:        specFiles,
-				SpecArchiveName: archiveName,
-				SpecURL:         specURL,
-				OutputDir:       absOut,
-				Description:     generateResult.ManifestDescription,
-				DisplayName:     generateResult.DisplayName,
-				Creator:         apiSpec.Creator,
-				Contributors:    apiSpec.Contributors,
-				Owner:           apiSpec.Owner,
-				Printer:         apiSpec.Printer,
-				PrinterName:     apiSpec.PrinterName,
-				RunID:           runID,
-				Spec:            apiSpec,
-				AuthPreference:  openAPIParseAuthPref,
-				NovelFeatures:   generateResult.NovelFeatures,
-				Homepage:        generateResult.Homepage,
-				DataSources:     generateResult.DataSources,
-			}); err != nil {
-				fmt.Fprintf(os.Stderr, "warning: could not write manifest: %v\n", err)
-			}
-			if err := pipeline.PersistGenerateCategory(researchDir, absOut, apiSpec.Category); err != nil {
-				fmt.Fprintf(os.Stderr, "warning: could not persist generate category: %v\n", err)
-			}
-
-			// Archive a snapshot of the spec alongside the CLI; multi-spec
-			// runs use the merged form (see archiveSpecBytes for why).
-			if archiveOK {
-				data := artifacts.RedactArchivedSpecSecrets(archiveBytes)
-				if err := os.WriteFile(filepath.Join(absOut, archiveName), data, 0o644); err != nil {
-					fmt.Fprintf(os.Stderr, "warning: could not archive spec: %v\n", err)
-				}
+			writeSpecGenerateArtifacts(absOut, apiSpec, specs, specRawBytes, specFiles, specURL, researchDir, openAPIParseAuthPref, generateResult, generateResult.ValidationErr)
+			if generateResult.ValidationErr != nil {
+				return generateResult.ValidationErr
 			}
 
 			fmt.Fprintf(os.Stderr, "Generated %s at %s\n", apiSpec.Name, absOut)
@@ -659,6 +613,160 @@ func validateBeforeForceMerge(validate bool, snapshotDir string) bool {
 	return validate && snapshotDir == ""
 }
 
+// runGeneratedValidation runs a generated project's quality gates.
+// A test that does not call t.Parallel may replace it to force a gate failure.
+var runGeneratedValidation = func(validate func() error) error {
+	return validate()
+}
+
+// generateValidationError is a quality-gate failure after the tree was emitted.
+// Callers still write the manifest, archived spec, and patches directory, then
+// return this error so a later scorecard hold can name the gate.
+type generateValidationError struct {
+	gate string
+	err  error
+}
+
+func (e *generateValidationError) Error() string {
+	if e == nil || e.err == nil {
+		return "validating generated project"
+	}
+	return e.err.Error()
+}
+
+func (e *generateValidationError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
+func validationExit(context string, err error, suffix string) *ExitError {
+	return &ExitError{
+		Code: ExitGenerationError,
+		Err: &generateValidationError{
+			gate: recordedValidateGate(err),
+			err:  fmt.Errorf("%s: %w%s", context, err, suffix),
+		},
+	}
+}
+
+func recordedValidateGate(err error) string {
+	if err == nil {
+		return ""
+	}
+	const marker = `gate "`
+	message := err.Error()
+	if i := strings.Index(message, marker); i >= 0 {
+		rest := message[i+len(marker):]
+		if j := strings.IndexByte(rest, '"'); j > 0 {
+			return rest[:j]
+		}
+	}
+	message = strings.TrimSpace(message)
+	if nl := strings.IndexByte(message, '\n'); nl >= 0 {
+		message = strings.TrimSpace(message[:nl])
+	}
+	const maxLen = 160
+	if len(message) > maxLen {
+		message = message[:maxLen]
+	}
+	if message == "" {
+		return "validate"
+	}
+	return message
+}
+
+func validationGateOf(err error) (string, bool) {
+	var gateErr *generateValidationError
+	if err == nil || !errors.As(err, &gateErr) || gateErr == nil {
+		return "", false
+	}
+	gate := strings.TrimSpace(gateErr.gate)
+	if gate == "" {
+		gate = "validate"
+	}
+	return gate, true
+}
+
+func writeDocsGenerateArtifacts(absOut string, parsed *spec.APISpec, docsURL, researchDir string, generateResult generateProjectResult, validationErr error) {
+	runID := pipeline.ResolveRunIDFromResearchDir(researchDir)
+	if runID == "" {
+		fmt.Fprintln(os.Stderr, "warning: could not derive run_id from --research-dir; phase5 dogfood acceptance will refuse to write without it")
+	}
+	gate, _ := validationGateOf(validationErr)
+	if err := pipeline.WriteManifestForGenerate(pipeline.GenerateManifestParams{
+		APIName:             parsed.Name,
+		DocsURL:             docsURL,
+		OutputDir:           absOut,
+		Description:         generateResult.ManifestDescription,
+		DisplayName:         generateResult.DisplayName,
+		Creator:             parsed.Creator,
+		Contributors:        parsed.Contributors,
+		Owner:               parsed.Owner,
+		Printer:             parsed.Printer,
+		PrinterName:         parsed.PrinterName,
+		RunID:               runID,
+		Spec:                parsed,
+		NovelFeatures:       generateResult.NovelFeatures,
+		Homepage:            generateResult.Homepage,
+		DataSources:         generateResult.DataSources,
+		ValidateGateFailure: gate,
+	}); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not write manifest: %v\n", err)
+	}
+	if err := pipeline.PersistGenerateCategory(researchDir, absOut, parsed.Category); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not persist generate category: %v\n", err)
+	}
+}
+
+func writeSpecGenerateArtifacts(absOut string, apiSpec *spec.APISpec, specs []*spec.APISpec, specRawBytes [][]byte, specFiles []string, specURL, researchDir, authPreference string, generateResult generateProjectResult, validationErr error) {
+	archiveBytes, archiveName, archiveOK := archiveSpecBytes(apiSpec, specs, specRawBytes)
+	runID := pipeline.ResolveRunIDFromResearchDir(researchDir)
+	if runID == "" {
+		fmt.Fprintln(os.Stderr, "warning: could not derive run_id from --research-dir; phase5 dogfood acceptance will refuse to write without it")
+	}
+	gate, _ := validationGateOf(validationErr)
+	if err := pipeline.WriteManifestForGenerate(pipeline.GenerateManifestParams{
+		APIName:             apiSpec.Name,
+		SpecSrcs:            specFiles,
+		SpecArchiveName:     archiveName,
+		SpecURL:             specURL,
+		OutputDir:           absOut,
+		Description:         generateResult.ManifestDescription,
+		DisplayName:         generateResult.DisplayName,
+		Creator:             apiSpec.Creator,
+		Contributors:        apiSpec.Contributors,
+		Owner:               apiSpec.Owner,
+		Printer:             apiSpec.Printer,
+		PrinterName:         apiSpec.PrinterName,
+		RunID:               runID,
+		Spec:                apiSpec,
+		AuthPreference:      authPreference,
+		NovelFeatures:       generateResult.NovelFeatures,
+		Homepage:            generateResult.Homepage,
+		DataSources:         generateResult.DataSources,
+		ValidateGateFailure: gate,
+	}); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not write manifest: %v\n", err)
+	}
+	if err := pipeline.PersistGenerateCategory(researchDir, absOut, apiSpec.Category); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not persist generate category: %v\n", err)
+	}
+	if archiveOK {
+		data := artifacts.RedactArchivedSpecSecrets(archiveBytes)
+		if err := os.WriteFile(filepath.Join(absOut, archiveName), data, 0o644); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: could not archive spec: %v\n", err)
+		}
+	}
+}
+
+func writeArchivedDeviceSpec(absOut string, archived []byte) {
+	if err := os.WriteFile(filepath.Join(absOut, "device-spec.yaml"), artifacts.RedactArchivedSpecSecrets(archived), 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not archive device spec: %v\n", err)
+	}
+}
+
 type generateProjectOptions struct {
 	validate                            bool
 	polish                              bool
@@ -678,6 +786,7 @@ type generateProjectResult struct {
 	DataSources         []pipeline.DataSource
 	Polished            bool
 	Validate            func() error
+	ValidationErr       error
 }
 
 func runGenerateProject(apiSpec *spec.APISpec, absOut string, opts generateProjectOptions) (generateProjectResult, error) {
@@ -734,20 +843,22 @@ func runGenerateProject(apiSpec *spec.APISpec, absOut string, opts generateProje
 	validateGeneratedProject := func() error {
 		return gen.Validate()
 	}
-	if opts.validate {
-		if err := validateGeneratedProject(); err != nil {
-			return generateProjectResult{}, &ExitError{Code: ExitGenerationError, Err: fmt.Errorf("validating generated project: %w", err)}
-		}
-	}
-	return generateProjectResult{
+	result := generateProjectResult{
 		NovelFeatures:       novelFeatures,
 		ManifestDescription: manifestDescription,
 		DisplayName:         gen.ManifestDisplayName(),
 		Homepage:            researchHomepage(research),
 		DataSources:         researchDataSources(research),
-		Polished:            runGeneratePolishPass(opts.polish, apiSpec.Name, absOut),
 		Validate:            validateGeneratedProject,
-	}, nil
+	}
+	if opts.validate {
+		if err := runGeneratedValidation(validateGeneratedProject); err != nil {
+			result.ValidationErr = validationExit("validating generated project", err, "")
+			return result, nil
+		}
+	}
+	result.Polished = runGeneratePolishPass(opts.polish, apiSpec.Name, absOut)
+	return result, nil
 }
 
 func runGenerateDeviceProject(deviceSpec *devicespec.DeviceSpec, absOut string, opts generateProjectOptions) (generateProjectResult, error) {
@@ -758,16 +869,18 @@ func runGenerateDeviceProject(deviceSpec *devicespec.DeviceSpec, absOut string, 
 	validateGeneratedProject := func() error {
 		return gen.Validate()
 	}
+	result := generateProjectResult{
+		DisplayName: deviceSpec.DisplayName,
+		Validate:    validateGeneratedProject,
+	}
 	if opts.validate {
-		if err := validateGeneratedProject(); err != nil {
-			return generateProjectResult{}, &ExitError{Code: ExitGenerationError, Err: fmt.Errorf("validating generated device project: %w", err)}
+		if err := runGeneratedValidation(validateGeneratedProject); err != nil {
+			result.ValidationErr = validationExit("validating generated device project", err, "")
+			return result, nil
 		}
 	}
-	return generateProjectResult{
-		DisplayName: deviceSpec.DisplayName,
-		Polished:    runGeneratePolishPass(opts.polish, deviceSpec.Name, absOut),
-		Validate:    validateGeneratedProject,
-	}, nil
+	result.Polished = runGeneratePolishPass(opts.polish, deviceSpec.Name, absOut)
+	return result, nil
 }
 
 func archivedDeviceSpecBytes(source []byte, deviceSpec *devicespec.DeviceSpec, cliName string) ([]byte, error) {
@@ -2664,8 +2777,8 @@ func finalizeForceMerge(snapshotDir, freshDir string, currentSpecBytes []byte, v
 		if validateMerged == nil {
 			return &ExitError{Code: ExitGenerationError, Err: fmt.Errorf("validating post-merge generated project: validator unavailable; snapshot preserved at %s", snapshotDir)}
 		}
-		if err := validateMerged(); err != nil {
-			return &ExitError{Code: ExitGenerationError, Err: fmt.Errorf("validating post-merge generated project: %w; snapshot preserved at %s", err, snapshotDir)}
+		if err := runGeneratedValidation(validateMerged); err != nil {
+			return validationExit("validating post-merge generated project", err, fmt.Sprintf("; snapshot preserved at %s", snapshotDir))
 		}
 	}
 	if removeErr := os.RemoveAll(snapshotDir); removeErr != nil {

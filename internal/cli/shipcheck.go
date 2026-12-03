@@ -408,6 +408,10 @@ func applyShipcheckScorecardHold(results []shipcheckLegResult, dir string) {
 		markShipcheckScorecardHold(results, "scorecard hold: manifest evidence unavailable")
 		return
 	}
+	if gate := strings.TrimSpace(manifest.ValidateGateFailure); gate != "" {
+		markShipcheckScorecardHold(results, "scorecard hold: validate gate failed: "+gate)
+		return
+	}
 	if manifest.Scorecard == nil {
 		markShipcheckScorecardHold(results, "scorecard hold: unverified dimensions were not persisted")
 		return

@@ -172,6 +172,11 @@ type CLIManifest struct {
 	NovelFeaturesBuilt []NovelFeatureManifest `json:"novel_features_built,omitempty"`
 	Scorecard          *CLIManifestScorecard  `json:"scorecard,omitempty"`
 	Verify             *CLIManifestVerify     `json:"verify,omitempty"`
+	// ValidateGateFailure is the quality-gate name when generate --validate
+	// failed after emitting the tree. Empty after a passing or skipped
+	// validate. Shipcheck names it so a later hold is not "manifest
+	// evidence unavailable".
+	ValidateGateFailure string `json:"validate_gate_failure,omitempty"`
 	// VerifySyncResource names the only resource verify's data-pipeline
 	// probe may sync. It must also be one of the CLI's declared sync
 	// resources. Empty lets the probe choose from that declared list.
@@ -883,6 +888,7 @@ func orderedCLIManifestKeys(raw map[string]json.RawMessage) []string {
 		"novel_features_built",
 		"verify",
 		"scorecard",
+		"validate_gate_failure",
 	}
 
 	keys := make([]string, 0, len(raw))
@@ -1123,25 +1129,26 @@ func manifestAuthEnvVarSpecs(parsed *spec.APISpec) []spec.AuthEnvVar {
 // PipelineState), the standalone generate command only knows the spec
 // sources and output directory.
 type GenerateManifestParams struct {
-	APIName         string
-	SpecSrcs        []string // --spec args (URLs or file paths)
-	SpecArchiveName string   // archive filename selected by generate, when one will be shipped
-	SpecURL         string   // --spec-url: explicit provenance URL (when --spec is a local downloaded file)
-	DocsURL         string   // --docs URL, if used
-	OutputDir       string
-	Description     string                 // best generated user-facing manifest description
-	DisplayName     string                 // best generated user-facing manifest display name
-	Creator         spec.Person            // resolved creator (manifest preserve > legacy fields > git config)
-	Contributors    []spec.Person          // resolved contributors, preserved from the existing manifest
-	Owner           string                 // legacy, derived from Creator.Handle (dual-write)
-	Printer         string                 // legacy, derived from Creator.Handle (dual-write)
-	PrinterName     string                 // legacy, derived from Creator.Name (dual-write)
-	RunID           string                 // from --research-dir/state.json when available, legacy basename fallback otherwise
-	Spec            *spec.APISpec          // parsed spec for MCP metadata (nil if unavailable)
-	AuthPreference  string                 // resolved OpenAPI securityScheme preference selected for this generate
-	NovelFeatures   []NovelFeatureManifest // transcendence features from research (nil if unavailable)
-	Homepage        string                 // validated research homepage; "" when research had none
-	DataSources     []DataSource
+	APIName             string
+	SpecSrcs            []string // --spec args (URLs or file paths)
+	SpecArchiveName     string   // archive filename selected by generate, when one will be shipped
+	SpecURL             string   // --spec-url: explicit provenance URL (when --spec is a local downloaded file)
+	DocsURL             string   // --docs URL, if used
+	OutputDir           string
+	Description         string                 // best generated user-facing manifest description
+	DisplayName         string                 // best generated user-facing manifest display name
+	Creator             spec.Person            // resolved creator (manifest preserve > legacy fields > git config)
+	Contributors        []spec.Person          // resolved contributors, preserved from the existing manifest
+	Owner               string                 // legacy, derived from Creator.Handle (dual-write)
+	Printer             string                 // legacy, derived from Creator.Handle (dual-write)
+	PrinterName         string                 // legacy, derived from Creator.Name (dual-write)
+	RunID               string                 // from --research-dir/state.json when available, legacy basename fallback otherwise
+	Spec                *spec.APISpec          // parsed spec for MCP metadata (nil if unavailable)
+	AuthPreference      string                 // resolved OpenAPI securityScheme preference selected for this generate
+	NovelFeatures       []NovelFeatureManifest // transcendence features from research (nil if unavailable)
+	Homepage            string                 // validated research homepage; "" when research had none
+	DataSources         []DataSource
+	ValidateGateFailure string // quality-gate name when this generate's validate failed; empty clears a prior failure
 }
 
 // runIDPattern matches legacy and skill-allocated pipeline run_id basenames.
@@ -1416,6 +1423,7 @@ func WriteManifestForGenerate(p GenerateManifestParams) error {
 	if preserveExisting && len(existing.DataSources) > 0 {
 		m.DataSources = existing.DataSources
 	}
+	m.ValidateGateFailure = strings.TrimSpace(p.ValidateGateFailure)
 	if len(p.NovelFeatures) > 0 {
 		m.NovelFeatures = p.NovelFeatures
 	} else if p.NovelFeatures != nil {
@@ -1465,6 +1473,9 @@ func WriteManifestForGenerate(p GenerateManifestParams) error {
 	}
 	if preserveExisting && strings.TrimSpace(m.AuthPreference) == "" {
 		clearFields["auth_preference"] = struct{}{}
+	}
+	if preserveExisting && strings.TrimSpace(m.ValidateGateFailure) == "" {
+		clearFields["validate_gate_failure"] = struct{}{}
 	}
 	if preserveExisting {
 		if m.SpecURL != "" && m.SpecPath == "" {

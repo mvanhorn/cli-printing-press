@@ -60,10 +60,9 @@ func TestGenerateCookieAuthEmitsWebSocketEval(t *testing.T) {
 			assert.Contains(t, authGo, "SetWriteDeadline",
 				"the helper must bound the WS write so a stuck connection cannot hang auth")
 
-			// go.mod must include the gorilla/websocket dependency.
+			// go.mod must include a gorilla/websocket version govulncheck accepts.
 			goMod := readGeneratedFile(t, outputDir, "go.mod")
-			assert.Contains(t, goMod, "github.com/gorilla/websocket",
-				"go.mod should require gorilla/websocket for cookie/composed auth CLIs")
+			assertFixedWebsocketRequire(t, goMod)
 		})
 	}
 }
@@ -86,8 +85,7 @@ func TestGenerateNonCookieAuthSkipsWebSocketDep(t *testing.T) {
 	require.NoError(t, New(apiSpec, outputDir).Generate())
 
 	goMod := readGeneratedFile(t, outputDir, "go.mod")
-	assert.NotContains(t, goMod, "github.com/gorilla/websocket",
-		"go.mod for non-cookie auth must not pull gorilla/websocket")
+	assertNoWebsocketRequire(t, goMod)
 
 	authGo := readGeneratedFile(t, outputDir, "internal", "cli", "auth.go")
 	assert.NotContains(t, authGo, "evalDocumentCookieViaCDP",
