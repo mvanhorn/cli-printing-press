@@ -2966,8 +2966,9 @@ func endpointIsWriteCommand(endpoint spec.Endpoint, opName string) bool {
 			return true
 		}
 		if readOperationIDPrefixes[leading] {
-			// "list-bulk-update-history" names a noun. Only a conjunction
-			// (getOrCreate, listAndDelete) makes the later token a verb.
+			// "list-bulk-update-history" names a noun. A conjunction
+			// (getOrCreate, getAndBulkDelete) makes a later token a verb,
+			// including when a modifier sits between them.
 			return leadingTokenHasConjoinedWriteFragment(tokens)
 		}
 		return endpointLooksLikeRPC(endpoint)
@@ -3050,7 +3051,8 @@ func leadingTokenHasWriteFragment(tokens []string) bool {
 }
 
 // writeConjunctions join a read verb to a mutation verb (getOrCreate,
-// fetchAndUpdate). A later "update" without one is part of a noun phrase.
+// getAndBulkDelete). Tokens between the conjunction and the verb are
+// modifiers. A later "update" with no conjunction is part of a noun phrase.
 var writeConjunctions = map[string]bool{
 	"and":  true,
 	"or":   true,
@@ -3058,11 +3060,14 @@ var writeConjunctions = map[string]bool{
 }
 
 func leadingTokenHasConjoinedWriteFragment(tokens []string) bool {
+	afterConjunction := false
 	for i := 1; i < len(tokens); i++ {
-		if !writeOperationIDFragments[strings.ToLower(tokens[i])] {
+		tok := strings.ToLower(tokens[i])
+		if writeConjunctions[tok] {
+			afterConjunction = true
 			continue
 		}
-		if i >= 2 && writeConjunctions[strings.ToLower(tokens[i-1])] {
+		if afterConjunction && writeOperationIDFragments[tok] {
 			return true
 		}
 	}

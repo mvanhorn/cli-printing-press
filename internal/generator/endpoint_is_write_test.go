@@ -227,6 +227,24 @@ func TestEndpointIsWriteCommand(t *testing.T) {
 			want:     true,
 		},
 		{
+			name:     "GET getAndBulkDelete stays write",
+			opName:   "getAndBulkDelete",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/records"},
+			want:     true,
+		},
+		{
+			name:     "GET listThenBulkRemove stays write",
+			opName:   "listThenBulkRemove",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/records"},
+			want:     true,
+		},
+		{
+			name:     "GET list-bulk-delete-history without a conjunction is read",
+			opName:   "list-bulk-delete-history",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/history"},
+			want:     false,
+		},
+		{
 			name:   "GET operations-progress with an operation filter is read",
 			opName: "operations-progress",
 			endpoint: spec.Endpoint{

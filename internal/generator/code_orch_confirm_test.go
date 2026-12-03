@@ -27,6 +27,7 @@ func TestCodeOrchEndpointNeedsConfirm(t *testing.T) {
 		{name: "post", ep: spec.Endpoint{Method: "POST", Path: "/items"}, op: "create", want: true},
 		{name: "post read-only meta", ep: spec.Endpoint{Method: "POST", Path: "/reports", Meta: readOnly}, op: "create"},
 		{name: "get delete item", ep: spec.Endpoint{Method: "GET", Path: "/items/1"}, op: "delete-item", want: true},
+		{name: "get and bulk delete", ep: spec.Endpoint{Method: "GET", Path: "/records"}, op: "getAndBulkDelete", want: true},
 		{name: "get list mutation", ep: spec.Endpoint{Method: "GET", Path: "/items", Mutation: &mut}, op: "list", want: true},
 		{name: "get show", ep: spec.Endpoint{Method: "GET", Path: "/marked/1"}, op: "show"},
 	}

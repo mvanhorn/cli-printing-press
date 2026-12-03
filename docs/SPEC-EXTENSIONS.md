@@ -1595,7 +1595,7 @@ Parsed field: `Endpoint.Mutation`
 
 Rules:
 - Optional.
-- Unset means classify from the HTTP verb, operation name, path shape, and body shape. RPC-over-GET without a read signal is a write. Two REST GETs that share a path stay reads. A one-word collection name (`archive` on `/api/v1/archive`) and a read verb followed by a noun phrase (`list-bulk-update-history`) stay reads. A GET action still needs `mutation: true`, a multi-token mutation verb (`restartApplication`), or an action path (`/{id}/reboot`, `/RemoveStandard`).
+- Unset means classify from the HTTP verb, operation name, path shape, and body shape. RPC-over-GET without a read signal is a write. Two REST GETs that share a path stay reads. A one-word collection name (`archive` on `/api/v1/archive`) and a read verb followed by a noun phrase (`list-bulk-update-history`) stay reads. A conjunction followed later by a write verb is a write even when a modifier sits between them (`getAndBulkDelete`). A GET action still needs `mutation: true`, a multi-token mutation verb (`restartApplication`), or an action path (`/{id}/reboot`, `/RemoveStandard`).
 - Must be a native boolean.
 - Applies only at the operation level.
 - When set, the generator uses this value before HTTP-verb and operation-name
