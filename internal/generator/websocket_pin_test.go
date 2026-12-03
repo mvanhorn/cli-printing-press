@@ -114,7 +114,7 @@ func websocketVersionAffected(version string) bool {
 }
 
 func goModRequireVersion(goMod, module string) string {
-	for _, line := range strings.Split(goMod, "\n") {
+	for line := range strings.SplitSeq(goMod, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "//") {
 			continue
