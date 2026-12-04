@@ -67,6 +67,36 @@ func newSettingsCreateCmd(flags *rootFlags) *cobra.Command {
 				if err := json.Unmarshal(stdinData, &jsonBody); err != nil {
 					return fmt.Errorf("parsing stdin JSON: %w", err)
 				}
+				if jsonBody == nil {
+					if cmd.Flags().Changed("archived") || cmd.Flags().Changed("confirmed") || cmd.Flags().Changed("enabled") || cmd.Flags().Changed("label") {
+						return usageErr(fmt.Errorf("--stdin JSON is null and cannot merge body flags"))
+					}
+				} else if cmd.Flags().Changed("archived") || cmd.Flags().Changed("confirmed") || cmd.Flags().Changed("enabled") || cmd.Flags().Changed("label") {
+					if cmd.Flags().Changed("archived") {
+						if err := stdinBodySet(jsonBody, "archived", "archived", "archived", bodyArchived); err != nil {
+							return err
+						}
+					}
+					if cmd.Flags().Changed("confirmed") {
+						parsedConfirmed, err := strconv.ParseBool(bodyConfirmed)
+						if err != nil {
+							return fmt.Errorf("parsing --confirmed as bool: %w", err)
+						}
+						if err := stdinBodySet(jsonBody, "confirmed", "confirmed", "confirmed", parsedConfirmed); err != nil {
+							return err
+						}
+					}
+					if cmd.Flags().Changed("enabled") {
+						if err := stdinBodySet(jsonBody, "enabled", "enabled", "enabled", bodyEnabled); err != nil {
+							return err
+						}
+					}
+					if cmd.Flags().Changed("label") {
+						if err := stdinBodySet(jsonBody, "label", "label", "label", bodyLabel); err != nil {
+							return err
+						}
+					}
+				}
 				body = jsonBody
 			} else {
 				bodyMap := map[string]any{}
@@ -246,7 +276,7 @@ func newSettingsCreateCmd(flags *rootFlags) *cobra.Command {
 	cmd.Flags().StringVar(&bodyConfirmed, "confirmed", "", "Confirmed")
 	cmd.Flags().BoolVar(&bodyEnabled, "enabled", false, "Enabled")
 	cmd.Flags().StringVar(&bodyLabel, "label", "", "Label")
-	cmd.Flags().BoolVar(&stdinBody, "stdin", false, "Read request body as JSON from stdin")
+	cmd.Flags().BoolVar(&stdinBody, "stdin", false, "Read request body as JSON from stdin. Explicitly set body flags are merged into that JSON")
 
 	return cmd
 }

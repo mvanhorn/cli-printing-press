@@ -352,7 +352,7 @@ func new{{cmdIdent .PromotedName}}PromotedCmd(flags *rootFlags) *cobra.Command {
 {{- end}}
 {{- else if eq (upper .Endpoint.Method) "DELETE"}}
 {{- if $isRaw}}
-			rawBody, err := readRawRequestBody(rawBodyFile, stdinBody)
+{{rawStdinBodyFlagGuard .Endpoint "\t\t\t"}}			rawBody, err := readRawRequestBody(rawBodyFile, stdinBody)
 			if err != nil {
 				return err
 			}
@@ -377,7 +377,7 @@ func new{{cmdIdent .PromotedName}}PromotedCmd(flags *rootFlags) *cobra.Command {
 {{- end}}
 {{- else if or (eq (upper .Endpoint.Method) "POST") (eq (upper .Endpoint.Method) "PUT") (eq (upper .Endpoint.Method) "PATCH")}}
 {{- if $isRaw}}
-			rawBody, err := readRawRequestBody(rawBodyFile, stdinBody)
+{{rawStdinBodyFlagGuard .Endpoint "\t\t\t"}}			rawBody, err := readRawRequestBody(rawBodyFile, stdinBody)
 			if err != nil {
 				return err
 			}
@@ -781,7 +781,7 @@ func new{{cmdIdent .PromotedName}}PromotedCmd(flags *rootFlags) *cobra.Command {
 {{- bodyFlagRegs .Endpoint}}
 {{- if $isRaw}}
 	cmd.Flags().StringVar(&rawBodyFile, "file", "", "Read the raw request body from a file (use - for stdin)")
-	cmd.Flags().BoolVar(&stdinBody, "stdin", false, "Read the raw request body from stdin")
+	cmd.Flags().BoolVar(&stdinBody, "stdin", false, "Read the raw request body from stdin{{if endpointHasMergeableBodyFlags .Endpoint}}. Body flags cannot be combined with --stdin{{end}}")
 	cmd.Flags().StringVar(&rawContentType, "content-type", {{printf "%q" .Endpoint.RequestContentType}}, "Content-Type for the raw request body")
 {{- end}}
 {{- if $supportsAllPagination}}

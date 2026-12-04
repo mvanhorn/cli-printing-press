@@ -120,6 +120,76 @@ func readRawRequestBody(filePath string, stdin bool) ([]byte, error) {
 }
 
 {{- end}}
+{{- if specMergesStdinObjectFlags .APISpec}}
+// json.Marshal makes a Go int equal a JSON number and ignores object key order.
+func stdinBodyValuesEqual(a, b any) bool {
+	ab, aErr := json.Marshal(a)
+	bb, bErr := json.Marshal(b)
+	if aErr != nil || bErr != nil {
+		return false
+	}
+	return bytes.Equal(ab, bb)
+}
+
+func stdinBodySet(parent map[string]any, key, keyPath, flag string, value any) error {
+	existing, ok := parent[key]
+	if !ok {
+		parent[key] = value
+		return nil
+	}
+	if stdinBodyValuesEqual(existing, value) {
+		return nil
+	}
+	return usageErr(fmt.Errorf("--%s conflicts with --stdin JSON key %q: the flag and the JSON set different values", flag, keyPath))
+}
+{{- if specNeedsStdinBodyChild .APISpec}}
+
+// A present null stays a conflict: do not replace it with an object.
+func stdinBodyChild(parent map[string]any, key, keyPath string) (map[string]any, error) {
+	existing, ok := parent[key]
+	if !ok {
+		created := map[string]any{}
+		parent[key] = created
+		return created, nil
+	}
+	asMap, ok := existing.(map[string]any)
+	if !ok {
+		return nil, usageErr(fmt.Errorf("--stdin JSON key %q is not an object, so body flags cannot be merged into it", keyPath))
+	}
+	return asMap, nil
+}
+{{- end}}
+{{- if specMergesStdinJSONFlag .APISpec}}
+
+// Each --body-json key is one value. Nested objects are not field-merged.
+func mergeStdinJSONObjectFlag(dst map[string]any, overlay map[string]any, flag string) error {
+	if dst == nil {
+		return usageErr(fmt.Errorf("--stdin JSON is null and cannot merge body flags"))
+	}
+	keys := make([]string, 0, len(overlay))
+	for key := range overlay {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if err := stdinBodySet(dst, key, key, flag, overlay[key]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+{{- end}}
+{{- end}}
+{{- if specRefusesStdinBodyFlags .APISpec}}
+
+func refuseChangedStdinBodyFlags(kind string, flags []string) error {
+	if len(flags) == 0 {
+		return nil
+	}
+	sort.Strings(flags)
+	return usageErr(fmt.Errorf("--stdin reads a %s and cannot merge body flags: %s", kind, strings.Join(flags, ", ")))
+}
+{{- end}}
 {{- if hasArrayQueryParams .APISpec}}
 func appendArrayQueryParam(path, name, raw, style string, explode bool) string {
 	values := make([]string, 0)

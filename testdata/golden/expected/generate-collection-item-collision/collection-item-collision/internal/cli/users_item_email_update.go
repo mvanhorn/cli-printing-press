@@ -220,7 +220,7 @@ func newUsersItemEmailUpdateCmd(flags *rootFlags) *cobra.Command {
 			return printErr
 		},
 	}
-	cmd.Flags().BoolVar(&stdinBody, "stdin", false, "Read request body as JSON from stdin")
+	cmd.Flags().BoolVar(&stdinBody, "stdin", false, "Read request body as JSON from stdin. Explicitly set body flags are merged into that JSON")
 
 	return cmd
 }

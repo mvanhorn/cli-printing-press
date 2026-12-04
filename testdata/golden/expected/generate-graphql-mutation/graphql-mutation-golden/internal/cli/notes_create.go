@@ -62,6 +62,17 @@ func newNotesCreateCmd(flags *rootFlags) *cobra.Command {
 				if err := json.Unmarshal(stdinData, &jsonBody); err != nil {
 					return fmt.Errorf("parsing stdin JSON: %w", err)
 				}
+				if jsonBody == nil {
+					if cmd.Flags().Changed("title") {
+						return usageErr(fmt.Errorf("--stdin JSON is null and cannot merge body flags"))
+					}
+				} else if cmd.Flags().Changed("title") {
+					if cmd.Flags().Changed("title") {
+						if err := stdinBodySet(jsonBody, "title", "title", "title", bodyTitle); err != nil {
+							return err
+						}
+					}
+				}
 				body = jsonBody
 			} else {
 				bodyMap := map[string]any{}
@@ -222,7 +233,7 @@ func newNotesCreateCmd(flags *rootFlags) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&bodyTitle, "title", "", "Issue title")
-	cmd.Flags().BoolVar(&stdinBody, "stdin", false, "Read request body as JSON from stdin")
+	cmd.Flags().BoolVar(&stdinBody, "stdin", false, "Read request body as JSON from stdin. Explicitly set body flags are merged into that JSON")
 
 	return cmd
 }

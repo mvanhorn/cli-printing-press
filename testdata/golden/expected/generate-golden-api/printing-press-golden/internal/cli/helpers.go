@@ -80,6 +80,28 @@ func readSecretFromStdin(r io.Reader) (string, error) {
 	return token, nil
 }
 
+// json.Marshal makes a Go int equal a JSON number and ignores object key order.
+func stdinBodyValuesEqual(a, b any) bool {
+	ab, aErr := json.Marshal(a)
+	bb, bErr := json.Marshal(b)
+	if aErr != nil || bErr != nil {
+		return false
+	}
+	return bytes.Equal(ab, bb)
+}
+
+func stdinBodySet(parent map[string]any, key, keyPath, flag string, value any) error {
+	existing, ok := parent[key]
+	if !ok {
+		parent[key] = value
+		return nil
+	}
+	if stdinBodyValuesEqual(existing, value) {
+		return nil
+	}
+	return usageErr(fmt.Errorf("--%s conflicts with --stdin JSON key %q: the flag and the JSON set different values", flag, keyPath))
+}
+
 // noColor is set by the --no-color flag
 var noColor bool
 

@@ -80,6 +80,27 @@ func newProjectsTasksUpdateProjectCmd(flags *rootFlags) *cobra.Command {
 				if err := json.Unmarshal(stdinData, &jsonBody); err != nil {
 					return fmt.Errorf("parsing stdin JSON: %w", err)
 				}
+				if jsonBody == nil {
+					if cmd.Flags().Changed("completed") || cmd.Flags().Changed("priority") || cmd.Flags().Changed("title") {
+						return usageErr(fmt.Errorf("--stdin JSON is null and cannot merge body flags"))
+					}
+				} else if cmd.Flags().Changed("completed") || cmd.Flags().Changed("priority") || cmd.Flags().Changed("title") {
+					if cmd.Flags().Changed("completed") {
+						if err := stdinBodySet(jsonBody, "completed", "completed", "completed", bodyCompleted); err != nil {
+							return err
+						}
+					}
+					if cmd.Flags().Changed("priority") {
+						if err := stdinBodySet(jsonBody, "priority", "priority", "priority", bodyPriority); err != nil {
+							return err
+						}
+					}
+					if cmd.Flags().Changed("title") {
+						if err := stdinBodySet(jsonBody, "title", "title", "title", bodyTitle); err != nil {
+							return err
+						}
+					}
+				}
 				body = jsonBody
 			} else {
 				bodyMap := map[string]any{}
@@ -253,7 +274,7 @@ func newProjectsTasksUpdateProjectCmd(flags *rootFlags) *cobra.Command {
 	cmd.Flags().BoolVar(&bodyCompleted, "completed", false, "Completed")
 	cmd.Flags().StringVar(&bodyPriority, "priority", "", "Priority")
 	cmd.Flags().StringVar(&bodyTitle, "title", "", "Title")
-	cmd.Flags().BoolVar(&stdinBody, "stdin", false, "Read request body as JSON from stdin")
+	cmd.Flags().BoolVar(&stdinBody, "stdin", false, "Read request body as JSON from stdin. Explicitly set body flags are merged into that JSON")
 
 	return cmd
 }

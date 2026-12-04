@@ -79,6 +79,27 @@ func newProjectsCreateCmd(flags *rootFlags) *cobra.Command {
 				if err := json.Unmarshal(stdinData, &jsonBody); err != nil {
 					return fmt.Errorf("parsing stdin JSON: %w", err)
 				}
+				if jsonBody == nil {
+					if cmd.Flags().Changed("name") || cmd.Flags().Changed("owner-email") || cmd.Flags().Changed("visibility") {
+						return usageErr(fmt.Errorf("--stdin JSON is null and cannot merge body flags"))
+					}
+				} else if cmd.Flags().Changed("name") || cmd.Flags().Changed("owner-email") || cmd.Flags().Changed("visibility") {
+					if cmd.Flags().Changed("name") {
+						if err := stdinBodySet(jsonBody, "name", "name", "name", bodyName); err != nil {
+							return err
+						}
+					}
+					if cmd.Flags().Changed("owner-email") {
+						if err := stdinBodySet(jsonBody, "owner_email", "owner_email", "owner-email", bodyOwnerEmail); err != nil {
+							return err
+						}
+					}
+					if cmd.Flags().Changed("visibility") {
+						if err := stdinBodySet(jsonBody, "visibility", "visibility", "visibility", bodyVisibility); err != nil {
+							return err
+						}
+					}
+				}
 				body = jsonBody
 			} else {
 				bodyMap := map[string]any{}
@@ -252,7 +273,7 @@ func newProjectsCreateCmd(flags *rootFlags) *cobra.Command {
 	cmd.Flags().StringVar(&bodyName, "name", "", "Name")
 	cmd.Flags().StringVar(&bodyOwnerEmail, "owner-email", "", "Owner email")
 	cmd.Flags().StringVar(&bodyVisibility, "visibility", "", "Visibility")
-	cmd.Flags().BoolVar(&stdinBody, "stdin", false, "Read request body as JSON from stdin")
+	cmd.Flags().BoolVar(&stdinBody, "stdin", false, "Read request body as JSON from stdin. Explicitly set body flags are merged into that JSON")
 
 	return cmd
 }

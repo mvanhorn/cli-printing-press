@@ -42,6 +42,17 @@ func newSetsSearchCmd(flags *rootFlags) *cobra.Command {
 				if err := json.Unmarshal(stdinData, &jsonBody); err != nil {
 					return fmt.Errorf("parsing stdin JSON: %w", err)
 				}
+				if jsonBody == nil {
+					if cmd.Flags().Changed("query") {
+						return usageErr(fmt.Errorf("--stdin JSON is null and cannot merge body flags"))
+					}
+				} else if cmd.Flags().Changed("query") {
+					if cmd.Flags().Changed("query") {
+						if err := stdinBodySet(jsonBody, "query", "query", "query", bodyQuery); err != nil {
+							return err
+						}
+					}
+				}
 				body = jsonBody
 			} else {
 				bodyMap := map[string]any{}
@@ -115,7 +126,7 @@ func newSetsSearchCmd(flags *rootFlags) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&bodyQuery, "query", "", "Free-text query")
-	cmd.Flags().BoolVar(&stdinBody, "stdin", false, "Read request body as JSON from stdin")
+	cmd.Flags().BoolVar(&stdinBody, "stdin", false, "Read request body as JSON from stdin. Explicitly set body flags are merged into that JSON")
 
 	return cmd
 }

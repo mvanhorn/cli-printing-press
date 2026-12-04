@@ -500,7 +500,7 @@ func new{{cmdIdent .FuncPrefix .EndpointName}}Cmd(flags *rootFlags) *cobra.Comma
 {{- end}}
 {{- end}}
 {{- if $isRaw}}
-			rawBody, err := readRawRequestBody(rawBodyFile, stdinBody)
+{{rawStdinBodyFlagGuard .Endpoint "\t\t\t"}}			rawBody, err := readRawRequestBody(rawBodyFile, stdinBody)
 			if err != nil {
 				return err
 			}
@@ -550,7 +550,7 @@ func new{{cmdIdent .FuncPrefix .EndpointName}}Cmd(flags *rootFlags) *cobra.Comma
 					return fmt.Errorf("parsing stdin JSON: expected JSON array, got null")
 				}
 {{- end}}
-				body = jsonBody
+{{applyStdinBodyFlags .Endpoint "\t\t\t\t"}}
 			} else {
 {{- if and .Endpoint.BodyJSONFallback .Endpoint.BodyIsArray}}
 				body = []any{}
@@ -587,7 +587,7 @@ func new{{cmdIdent .FuncPrefix .EndpointName}}Cmd(flags *rootFlags) *cobra.Comma
 {{- end}}
 {{- end}}
 {{- if $isRaw}}
-			rawBody, err := readRawRequestBody(rawBodyFile, stdinBody)
+{{rawStdinBodyFlagGuard .Endpoint "\t\t\t"}}			rawBody, err := readRawRequestBody(rawBodyFile, stdinBody)
 			if err != nil {
 				return err
 			}
@@ -612,7 +612,7 @@ func new{{cmdIdent .FuncPrefix .EndpointName}}Cmd(flags *rootFlags) *cobra.Comma
 					return fmt.Errorf("parsing stdin JSON: expected JSON array, got null")
 				}
 {{- end}}
-				body = jsonBody
+{{applyStdinBodyFlags .Endpoint "\t\t\t\t"}}
 			} else {
 {{- if and .Endpoint.BodyJSONFallback .Endpoint.BodyIsArray}}
 				body = []any{}
@@ -653,7 +653,7 @@ func new{{cmdIdent .FuncPrefix .EndpointName}}Cmd(flags *rootFlags) *cobra.Comma
 {{- end}}
 {{- end}}
 {{- if $isRaw}}
-			rawBody, err := readRawRequestBody(rawBodyFile, stdinBody)
+{{rawStdinBodyFlagGuard .Endpoint "\t\t\t"}}			rawBody, err := readRawRequestBody(rawBodyFile, stdinBody)
 			if err != nil {
 				return err
 			}
@@ -711,7 +711,7 @@ func new{{cmdIdent .FuncPrefix .EndpointName}}Cmd(flags *rootFlags) *cobra.Comma
 					return fmt.Errorf("parsing stdin JSON: expected JSON array, got null")
 				}
 {{- end}}
-				body = jsonBody
+{{applyStdinBodyFlags .Endpoint "\t\t\t\t"}}
 			} else {
 {{- if and .Endpoint.BodyJSONFallback .Endpoint.BodyIsArray}}
 				body = []any{}
@@ -746,7 +746,7 @@ func new{{cmdIdent .FuncPrefix .EndpointName}}Cmd(flags *rootFlags) *cobra.Comma
 {{- end}}
 {{- end}}
 {{- if $isRaw}}
-			rawBody, err := readRawRequestBody(rawBodyFile, stdinBody)
+{{rawStdinBodyFlagGuard .Endpoint "\t\t\t"}}			rawBody, err := readRawRequestBody(rawBodyFile, stdinBody)
 			if err != nil {
 				return err
 			}
@@ -804,7 +804,7 @@ func new{{cmdIdent .FuncPrefix .EndpointName}}Cmd(flags *rootFlags) *cobra.Comma
 					return fmt.Errorf("parsing stdin JSON: expected JSON array, got null")
 				}
 {{- end}}
-				body = jsonBody
+{{applyStdinBodyFlags .Endpoint "\t\t\t\t"}}
 			} else {
 {{- if and .Endpoint.BodyJSONFallback .Endpoint.BodyIsArray}}
 				body = []any{}
@@ -1253,9 +1253,11 @@ func new{{cmdIdent .FuncPrefix .EndpointName}}Cmd(flags *rootFlags) *cobra.Comma
 {{- end}}
 {{- if or $isRaw (and (or (eq .Endpoint.Method "POST") (eq .Endpoint.Method "PUT") (eq .Endpoint.Method "PATCH")) (not $isMultipart) (not $isForm)) (and (eq .Endpoint.Method "DELETE") $hasJSONBody)}}
 {{- if $isRaw}}
-	cmd.Flags().BoolVar(&stdinBody, "stdin", false, "Read the raw request body from stdin")
+	cmd.Flags().BoolVar(&stdinBody, "stdin", false, "Read the raw request body from stdin{{if endpointHasMergeableBodyFlags .Endpoint}}. Body flags cannot be combined with --stdin{{end}}")
+{{- else if .Endpoint.BodyIsArray}}
+	cmd.Flags().BoolVar(&stdinBody, "stdin", false, "Read request body as a JSON array from stdin. Body flags cannot be combined with --stdin")
 {{- else}}
-	cmd.Flags().BoolVar(&stdinBody, "stdin", false, "Read request body as JSON from stdin")
+	cmd.Flags().BoolVar(&stdinBody, "stdin", false, "Read request body as JSON from stdin. Explicitly set body flags are merged into that JSON")
 {{- end}}
 {{- end}}
 {{- if .IsAsync}}
