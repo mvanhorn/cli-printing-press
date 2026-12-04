@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -78,6 +79,131 @@ func readSecretFromStdin(r io.Reader) (string, error) {
 		return "", fmt.Errorf("empty token on stdin")
 	}
 	return token, nil
+}
+func decodeStdinJSON(data []byte, dest any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(dest); err != nil {
+		return err
+	}
+	// More() is false for a trailing ] or }, which json.Unmarshal rejects.
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return fmt.Errorf("invalid character after top-level value")
+		}
+		return err
+	}
+	return nil
+}
+
+// UseNumber keeps integer text exact. Marshal matches identical JSON. Numbers
+// compare as rationals, including 1 with 1.0 and integers past the float64
+// mantissa, and arrays or objects walk their children the same way.
+func stdinBodyValuesEqual(a, b any) bool {
+	ab, aErr := json.Marshal(a)
+	bb, bErr := json.Marshal(b)
+	if aErr == nil && bErr == nil && bytes.Equal(ab, bb) {
+		return true
+	}
+	switch av := a.(type) {
+	case []any:
+		bv, ok := b.([]any)
+		if !ok || len(av) != len(bv) || (av == nil) != (bv == nil) {
+			return false
+		}
+		for i := range av {
+			if !stdinBodyValuesEqual(av[i], bv[i]) {
+				return false
+			}
+		}
+		return true
+	case map[string]any:
+		bv, ok := b.(map[string]any)
+		if !ok || len(av) != len(bv) || (av == nil) != (bv == nil) {
+			return false
+		}
+		for key, value := range av {
+			other, ok := bv[key]
+			if !ok || !stdinBodyValuesEqual(value, other) {
+				return false
+			}
+		}
+		return true
+	default:
+		ar, aok := stdinBodyRat(a)
+		br, bok := stdinBodyRat(b)
+		return aok && bok && ar.Cmp(br) == 0
+	}
+}
+
+func stdinBodyRat(v any) (*big.Rat, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		return stdinBodyRatFromText(n.String())
+	case float64:
+		r := new(big.Rat)
+		if r.SetFloat64(n) == nil {
+			return nil, false
+		}
+		return r, true
+	case float32:
+		r := new(big.Rat)
+		if r.SetFloat64(float64(n)) == nil {
+			return nil, false
+		}
+		return r, true
+	case int:
+		return new(big.Rat).SetInt64(int64(n)), true
+	case int8:
+		return new(big.Rat).SetInt64(int64(n)), true
+	case int16:
+		return new(big.Rat).SetInt64(int64(n)), true
+	case int32:
+		return new(big.Rat).SetInt64(int64(n)), true
+	case int64:
+		return new(big.Rat).SetInt64(n), true
+	case uint:
+		return new(big.Rat).SetUint64(uint64(n)), true
+	case uint8:
+		return new(big.Rat).SetUint64(uint64(n)), true
+	case uint16:
+		return new(big.Rat).SetUint64(uint64(n)), true
+	case uint32:
+		return new(big.Rat).SetUint64(uint64(n)), true
+	case uint64:
+		return new(big.Rat).SetUint64(n), true
+	default:
+		return nil, false
+	}
+}
+
+func stdinBodyRatFromText(s string) (*big.Rat, bool) {
+	if r, ok := new(big.Rat).SetString(s); ok {
+		return r, true
+	}
+	prec := uint(len(s)*4 + 64)
+	f, _, err := big.ParseFloat(s, 10, prec, big.ToNearestEven)
+	if err != nil {
+		return nil, false
+	}
+	r, acc := f.Rat(nil)
+	if acc != big.Exact {
+		return nil, false
+	}
+	return r, true
+}
+
+func stdinBodySet(parent map[string]any, key, keyPath, flag string, value any) error {
+	existing, ok := parent[key]
+	if !ok {
+		parent[key] = value
+		return nil
+	}
+	if stdinBodyValuesEqual(existing, value) {
+		return nil
+	}
+	return usageErr(fmt.Errorf("--%s conflicts with --stdin JSON key %q: the flag and the JSON set different values", flag, keyPath))
 }
 
 // noColor is set by the --no-color flag

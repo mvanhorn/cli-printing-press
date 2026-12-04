@@ -457,6 +457,14 @@ func New(s *spec.APISpec, outputDir string) *Generator {
 		"bodyMap":                             bodyMap,
 		"bodyMapForEndpoint":                  bodyMapForEndpoint,
 		"bodyMapForEndpointVars":              bodyMapForEndpointVars,
+		"applyStdinBodyFlags":                 applyStdinBodyFlags,
+		"rawStdinBodyFlagGuard":               rawStdinBodyFlagGuard,
+		"endpointHasMergeableBodyFlags":       endpointHasMergeableBodyFlags,
+		"specMergesStdinObjectFlags":          specMergesStdinObjectFlags,
+		"specNeedsStdinBodyChild":             specNeedsStdinBodyChild,
+		"specMergesStdinJSONFlag":             specMergesStdinJSONFlag,
+		"specRefusesStdinBodyFlags":           specRefusesStdinBodyFlags,
+		"specDecodesStdinJSON":                specDecodesStdinJSON,
 		"assignJSONBodyMap":                   assignJSONBodyMap,
 		"declareJSONBodyMap":                  declareJSONBodyMap,
 		"bodyVarDecls":                        bodyVarDecls,
@@ -9088,11 +9096,37 @@ func renderBodyMap(b *strings.Builder, body []spec.Param, depth int, indent, map
 }
 
 func renderBodyMapMode(b *strings.Builder, body []spec.Param, depth int, indent, mapVar, identPrefix, flagPrefix string, parentSupplied bool) {
+	renderBodyMapModeChanged(b, body, depth, indent, mapVar, identPrefix, flagPrefix, "", parentSupplied, false)
+}
+
+// changedOnly merges explicitly set flags onto an existing JSON object.
+// Unset flags, including non-zero defaults, must not add keys. Expanded
+// objects deep-merge; a JSON object flag stays one atomic value.
+func renderBodyMapModeChanged(b *strings.Builder, body []spec.Param, depth int, indent, mapVar, identPrefix, flagPrefix, keyPath string, parentSupplied, changedOnly bool) {
 	for _, p := range body {
 		id := paramIdent(p)
 		ident := identPrefix + toCamel(id)
 		flag := joinFlag(flagPrefix, publicFlagName(p))
 		if p.Type == "object" && len(p.Fields) > 0 && depth+1 < maxBodyFlagDepth {
+			childPath := p.BodyWireName()
+			if keyPath != "" {
+				childPath = keyPath + "." + childPath
+			}
+			if changedOnly {
+				activation := bodyFieldsChangedOnlyExpr(p.Fields, depth+1, flag, ident)
+				if activation == "" {
+					continue
+				}
+				childVar := "stdinChild" + ident
+				fmt.Fprintf(b, "%sif %s {\n", indent, activation)
+				fmt.Fprintf(b, "%s\t%s, stdinErr := stdinBodyChild(%s, %q, %q)\n", indent, childVar, mapVar, p.BodyWireName(), childPath)
+				fmt.Fprintf(b, "%s\tif stdinErr != nil {\n", indent)
+				fmt.Fprintf(b, "%s\t\treturn stdinErr\n", indent)
+				fmt.Fprintf(b, "%s\t}\n", indent)
+				renderBodyMapModeChanged(b, p.Fields, depth+1, indent+"\t", childVar, ident, flag, childPath, false, true)
+				fmt.Fprintf(b, "%s}\n", indent)
+				continue
+			}
 			if !p.Required && optionalObjectDefersUntilSupplied(p.Fields, depth+1) {
 				renderSuppliedOptionalObject(b, p, depth, indent, mapVar, identPrefix, flagPrefix)
 				continue
@@ -9114,34 +9148,46 @@ func renderBodyMapMode(b *strings.Builder, body []spec.Param, depth int, indent,
 		forceScalar := parentSupplied && bodyScalarRequiredDefault(p)
 		_, forceEmpty := emptyContainerBodyDefault(p)
 		forceEmpty = parentSupplied && forceEmpty
+		if changedOnly {
+			forceScalar = false
+			forceEmpty = false
+		}
+		leafPresence := bodyLeafPresenceExpr(p, ident, flag)
+		if changedOnly {
+			leafPresence = bodyFlagChangedExpr(p, flag)
+		}
 		if forceScalar && !bodyLeafDecodesJSON(p) {
-			fmt.Fprintf(b, "%s%s[%q] = body%s\n", indent, mapVar, p.BodyWireName(), ident)
+			writeBodyAssign(b, indent, mapVar, p.BodyWireName(), keyPath, flag, "body"+ident, changedOnly)
 			continue
 		}
 		if isStringCSVArrayParam(p) {
-			fmt.Fprintf(b, "%sif cmd.Flags().Changed(%q) {\n", indent, flag)
+			csvGuard := fmt.Sprintf("cmd.Flags().Changed(%q)", flag)
+			if changedOnly {
+				csvGuard = bodyFlagChangedExpr(p, flag)
+			}
+			fmt.Fprintf(b, "%sif %s {\n", indent, csvGuard)
 			if strings.EqualFold(strings.TrimSpace(p.ItemType), "object") {
-				fmt.Fprintf(b, "%s\t%s[%q] = %s\n", indent, mapVar, p.BodyWireName(), csvArrayValueExpr(p, "body"+ident))
+				writeBodyAssign(b, indent+"\t", mapVar, p.BodyWireName(), keyPath, flag, csvArrayValueExpr(p, "body"+ident), changedOnly)
 			} else {
 				fmt.Fprintf(b, "%s\tparsed%s, parseErr := %s\n", indent, ident, csvArrayValueExpr(p, "body"+ident))
 				fmt.Fprintf(b, "%s\tif parseErr != nil {\n", indent)
 				fmt.Fprintf(b, "%s\t\treturn fmt.Errorf(\"parsing --%s list: %%w\", parseErr)\n", indent, flag)
 				fmt.Fprintf(b, "%s\t}\n", indent)
-				fmt.Fprintf(b, "%s\t%s[%q] = parsed%s\n", indent, mapVar, p.BodyWireName(), ident)
+				writeBodyAssign(b, indent+"\t", mapVar, p.BodyWireName(), keyPath, flag, "parsed"+ident, changedOnly)
 			}
 			fmt.Fprintf(b, "%s}\n", indent)
 			continue
 		}
 		if isJSONOrScalarParam(p) {
-			renderBodyLeafBlock(b, indent, bodyLeafPresenceExpr(p, ident, flag), !forceScalar && !forceEmpty, func(in string) {
+			renderBodyLeafBlock(b, indent, leafPresence, !forceScalar && !forceEmpty, func(in string) {
 				fmt.Fprintf(b, "%sif looksLikeJSONComposite(body%s) {\n", in, ident)
 				fmt.Fprintf(b, "%s\tvar parsed%s any\n", in, ident)
 				fmt.Fprintf(b, "%s\tif err := json.Unmarshal([]byte(body%s), &parsed%s); err != nil {\n", in, ident, ident)
 				fmt.Fprintf(b, "%s\t\treturn fmt.Errorf(\"parsing --%s JSON: %%w\", err)\n", in, flag)
 				fmt.Fprintf(b, "%s\t}\n", in)
-				fmt.Fprintf(b, "%s\t%s[%q] = parsed%s\n", in, mapVar, p.BodyWireName(), ident)
+				writeBodyAssign(b, in+"\t", mapVar, p.BodyWireName(), keyPath, flag, "parsed"+ident, changedOnly)
 				fmt.Fprintf(b, "%s} else {\n", in)
-				fmt.Fprintf(b, "%s\t%s[%q] = body%s\n", in, mapVar, p.BodyWireName(), ident)
+				writeBodyAssign(b, in+"\t", mapVar, p.BodyWireName(), keyPath, flag, "body"+ident, changedOnly)
 				fmt.Fprintf(b, "%s}\n", in)
 			})
 			continue
@@ -9163,7 +9209,7 @@ func renderBodyMapMode(b *strings.Builder, body []spec.Param, depth int, indent,
 			if isEncodedJSONStringParam(p) {
 				rhs = "body" + ident
 			}
-			renderBodyLeafBlock(b, indent, bodyLeafPresenceExpr(p, ident, flag), !forceScalar && !forceEmpty, func(in string) {
+			renderBodyLeafBlock(b, indent, leafPresence, !forceScalar && !forceEmpty, func(in string) {
 				fmt.Fprintf(b, "%svar parsed%s any\n", in, ident)
 				fmt.Fprintf(b, "%sif err := json.Unmarshal([]byte(body%s), &parsed%s); err != nil {\n", in, ident, ident)
 				fmt.Fprintf(b, "%s\treturn fmt.Errorf(\"parsing --%s JSON: %%w\", err)\n", in, flag)
@@ -9183,7 +9229,7 @@ func renderBodyMapMode(b *strings.Builder, body []spec.Param, depth int, indent,
 						renderRequiredJSONObjectChecks(b, p.Fields, in, valueVar, flag, ident, "")
 					}
 				}
-				fmt.Fprintf(b, "%s%s[%q] = %s\n", in, mapVar, p.BodyWireName(), emitted)
+				writeBodyAssign(b, in, mapVar, p.BodyWireName(), keyPath, flag, emitted, changedOnly)
 			})
 			continue
 		}
@@ -9197,20 +9243,20 @@ func renderBodyMapMode(b *strings.Builder, body []spec.Param, depth int, indent,
 			// false" from "user did not touch the flag" and is correct
 			// for POST, PUT, and PATCH. Internal YAML specs use "boolean";
 			// the OpenAPI parser normalizes to "bool".
-			fmt.Fprintf(b, "%sif %s {\n", indent, bodyLeafPresenceExpr(p, ident, flag))
-			fmt.Fprintf(b, "%s\t%s[%q] = body%s\n", indent, mapVar, p.BodyWireName(), ident)
+			fmt.Fprintf(b, "%sif %s {\n", indent, leafPresence)
+			writeBodyAssign(b, indent+"\t", mapVar, p.BodyWireName(), keyPath, flag, "body"+ident, changedOnly)
 			fmt.Fprintf(b, "%s}\n", indent)
 			continue
 		}
-		fmt.Fprintf(b, "%sif %s {\n", indent, bodyLeafPresenceExpr(p, ident, flag))
+		fmt.Fprintf(b, "%sif %s {\n", indent, leafPresence)
 		if isStringBackedBoolParam(p) {
 			fmt.Fprintf(b, "%s\tparsed%s, err := strconv.ParseBool(body%s)\n", indent, ident, ident)
 			fmt.Fprintf(b, "%s\tif err != nil {\n", indent)
 			fmt.Fprintf(b, "%s\t\treturn fmt.Errorf(\"parsing --%s as bool: %%w\", err)\n", indent, flag)
 			fmt.Fprintf(b, "%s\t}\n", indent)
-			fmt.Fprintf(b, "%s\t%s[%q] = parsed%s\n", indent, mapVar, p.BodyWireName(), ident)
+			writeBodyAssign(b, indent+"\t", mapVar, p.BodyWireName(), keyPath, flag, "parsed"+ident, changedOnly)
 		} else {
-			fmt.Fprintf(b, "%s\t%s[%q] = body%s\n", indent, mapVar, p.BodyWireName(), ident)
+			writeBodyAssign(b, indent+"\t", mapVar, p.BodyWireName(), keyPath, flag, "body"+ident, changedOnly)
 		}
 		fmt.Fprintf(b, "%s}\n", indent)
 	}

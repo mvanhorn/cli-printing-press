@@ -481,7 +481,7 @@ components:
 
 	src, err := os.ReadFile(postFile)
 	require.NoError(t, err)
-	assert.Contains(t, string(src), `"Read request body as JSON from stdin"`)
+	assert.Contains(t, string(src), `"Read request body as JSON from stdin. Explicitly set body flags are merged into that JSON"`)
 	assert.NotContains(t, string(src), "deeply nested fields not exposed as flags")
 }
 

@@ -63,8 +63,19 @@ func newStoresCreateCmd(flags *rootFlags) *cobra.Command {
 					return fmt.Errorf("reading stdin: %w", err)
 				}
 				var jsonBody map[string]any
-				if err := json.Unmarshal(stdinData, &jsonBody); err != nil {
+				if err := decodeStdinJSON(stdinData, &jsonBody); err != nil {
 					return fmt.Errorf("parsing stdin JSON: %w", err)
+				}
+				if jsonBody == nil {
+					if cmd.Flags().Changed("store-code") || cmd.Flags().Changed("code") {
+						return usageErr(fmt.Errorf("--stdin JSON is null and cannot merge body flags"))
+					}
+				} else if cmd.Flags().Changed("store-code") || cmd.Flags().Changed("code") {
+					if cmd.Flags().Changed("store-code") || cmd.Flags().Changed("code") {
+						if err := stdinBodySet(jsonBody, "store_code", "store_code", "store-code", bodyStoreCode); err != nil {
+							return err
+						}
+					}
 				}
 				body = jsonBody
 			} else {
@@ -232,7 +243,7 @@ func newStoresCreateCmd(flags *rootFlags) *cobra.Command {
 	cmd.Flags().StringVar(&bodyStoreCode, "store-code", "", "Store code")
 	cmd.Flags().StringVar(&bodyStoreCode, "code", "", "Store code")
 	_ = cmd.Flags().MarkHidden("code")
-	cmd.Flags().BoolVar(&stdinBody, "stdin", false, "Read request body as JSON from stdin")
+	cmd.Flags().BoolVar(&stdinBody, "stdin", false, "Read request body as JSON from stdin. Explicitly set body flags are merged into that JSON")
 
 	return cmd
 }
