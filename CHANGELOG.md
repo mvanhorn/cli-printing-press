@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.36.3](https://github.com/mvanhorn/cli-printing-press/compare/v4.36.2...v4.36.3) (2026-12-04)
+
+
+### Bug Fixes
+
+* **cli:** merge set body flags into --stdin JSON ([#5540](https://github.com/mvanhorn/cli-printing-press/issues/5540)) ([9e897da](https://github.com/mvanhorn/cli-printing-press/commit/9e897da5a1726a1f7c6178afbf4d1d211315f3e1))
+
 ## [4.36.2](https://github.com/mvanhorn/cli-printing-press/compare/v4.36.1...v4.36.2) (2026-12-03)
 
 
