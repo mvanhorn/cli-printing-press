@@ -525,6 +525,32 @@ func TestStdinBodyJSONFlagMergesAndConflicts(t *testing.T) {
 	if conflict.calls != 0 || !strings.Contains(conflict.err.Error(), "--body-json") {
 		t.Fatalf("conflict err=%v calls=%d", conflict.err, conflict.calls)
 	}
+
+	same := runStdin(t, ` + "`" + `{"x":[1.0]}` + "`" + `, "shapes", "create", "--stdin", "--body-json", ` + "`" + `{"x":[1]}` + "`" + `)
+	if same.err != nil || same.calls != 1 {
+		t.Fatalf("equivalent array err=%v calls=%d", same.err, same.calls)
+	}
+
+	nested := runStdin(t, ` + "`" + `{"x":[1]}` + "`" + `, "shapes", "create", "--stdin", "--body-json", ` + "`" + `{"x":[2]}` + "`" + `)
+	requireUsage(t, nested.err)
+	if nested.calls != 0 {
+		t.Fatalf("nested conflict calls = %d", nested.calls)
+	}
+}
+
+func TestStdinRejectsTrailingJSON(t *testing.T) {
+	got := runStdin(t, ` + "`" + `{"comment":"x"}}` + "`" + `, "records", "update", "rec-1", "--stdin")
+	if got.err == nil || got.calls != 0 {
+		t.Fatalf("trailing brace err=%v calls=%d", got.err, got.calls)
+	}
+	extra := runStdin(t, ` + "`" + `{"comment":"x"}{"a":1}` + "`" + `, "records", "update", "rec-1", "--stdin")
+	if extra.err == nil || extra.calls != 0 {
+		t.Fatalf("extra value err=%v calls=%d", extra.err, extra.calls)
+	}
+	bracket := runStdin(t, ` + "`" + `{"comment":"x"}]` + "`" + `, "records", "update", "rec-1", "--stdin")
+	if bracket.err == nil || bracket.calls != 0 {
+		t.Fatalf("trailing bracket err=%v calls=%d", bracket.err, bracket.calls)
+	}
 }
 
 func TestStdinArrayRefusesBodyFlags(t *testing.T) {
@@ -649,6 +675,22 @@ func TestStdinBodyHelpers(t *testing.T) {
 	}
 	if stdinBodyValuesEqual(json.Number("9007199254740993"), 1) {
 		t.Fatal("different integers compared equal")
+	}
+	if !stdinBodyValuesEqual([]any{json.Number("1.0")}, []any{json.Number("1")}) || !stdinBodyValuesEqual(map[string]any{"x": []any{json.Number("1.0")}}, map[string]any{"x": []any{float64(1)}}) {
+		t.Fatal("nested number text")
+	}
+	if stdinBodyValuesEqual([]any{json.Number("1")}, []any{json.Number("2")}) || stdinBodyValuesEqual(map[string]any(nil), map[string]any{}) {
+		t.Fatal("different structures compared equal")
+	}
+	var decoded any
+	if err := decodeStdinJSON([]byte("{\"name\":\"x\"}}"), &decoded); err == nil {
+		t.Fatal("trailing brace accepted")
+	}
+	if err := decodeStdinJSON([]byte("{\"name\":\"x\"}]"), &decoded); err == nil {
+		t.Fatal("trailing bracket accepted")
+	}
+	if err := decodeStdinJSON([]byte("{\"name\":\"x\"}"), &decoded); err != nil {
+		t.Fatal(err)
 	}
 	parent := map[string]any{"comment": "why"}
 	if err := stdinBodySet(parent, "comment", "comment", "comment", "why"); err != nil {

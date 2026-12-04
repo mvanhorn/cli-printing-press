@@ -86,24 +86,55 @@ func decodeStdinJSON(data []byte, dest any) error {
 	if err := dec.Decode(dest); err != nil {
 		return err
 	}
-	if dec.More() {
-		return fmt.Errorf("invalid character after top-level value")
+	// More() is false for a trailing ] or }, which json.Unmarshal rejects.
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return fmt.Errorf("invalid character after top-level value")
+		}
+		return err
 	}
 	return nil
 }
 
-// UseNumber keeps integer text exact. Marshal matches objects, strings, and
-// floats that round-trip; the rational compare matches 1 with 1.0 and a Go
-// int with a JSON integer past the float64 mantissa.
+// UseNumber keeps integer text exact. Marshal matches identical JSON. Numbers
+// compare as rationals, including 1 with 1.0 and integers past the float64
+// mantissa, and arrays or objects walk their children the same way.
 func stdinBodyValuesEqual(a, b any) bool {
 	ab, aErr := json.Marshal(a)
 	bb, bErr := json.Marshal(b)
 	if aErr == nil && bErr == nil && bytes.Equal(ab, bb) {
 		return true
 	}
-	ar, aok := stdinBodyRat(a)
-	br, bok := stdinBodyRat(b)
-	return aok && bok && ar.Cmp(br) == 0
+	switch av := a.(type) {
+	case []any:
+		bv, ok := b.([]any)
+		if !ok || len(av) != len(bv) || (av == nil) != (bv == nil) {
+			return false
+		}
+		for i := range av {
+			if !stdinBodyValuesEqual(av[i], bv[i]) {
+				return false
+			}
+		}
+		return true
+	case map[string]any:
+		bv, ok := b.(map[string]any)
+		if !ok || len(av) != len(bv) || (av == nil) != (bv == nil) {
+			return false
+		}
+		for key, value := range av {
+			other, ok := bv[key]
+			if !ok || !stdinBodyValuesEqual(value, other) {
+				return false
+			}
+		}
+		return true
+	default:
+		ar, aok := stdinBodyRat(a)
+		br, bok := stdinBodyRat(b)
+		return aok && bok && ar.Cmp(br) == 0
+	}
 }
 
 func stdinBodyRat(v any) (*big.Rat, bool) {
