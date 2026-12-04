@@ -517,10 +517,13 @@ func syncResource(ctx context.Context, c interface {
 	// side-effect free so a preflight skip or dry-run cannot reset another
 	// tenant's checkpoint; BindSyncScope commits the scope once the walk runs.
 	scopeKey := syncCheckpointScope(resource, false, userParams, syncClientTemplateVars(c), syncActivePathContext())
-	persistedCursor, lastSynced, existingCount, stateErr := db.ReadSyncScope(resource, scopeKey)
+	// One read gives the resume point and the record that describes it, so
+	// the claim below can check that neither changed while the walk planned.
+	base, stateErr := db.ReadSyncBase(resource, scopeKey)
 	if stateErr != nil {
 		return syncResult{Resource: resource, Err: stateErr, Duration: time.Since(started)}
 	}
+	persistedCursor, lastSynced, existingCount := base.Cursor, base.SyncedAt, base.Count
 	existingCursor := persistedCursor
 	if !full {
 		if storedCount, err := db.Count(resource); err == nil && storedCount == 0 {
@@ -582,13 +585,18 @@ func syncResource(ctx context.Context, c interface {
 			return syncResult{Resource: resource, Err: stateErr, Duration: time.Since(started)}
 		}
 		existingCount = bindCount
-		storedFilters, storedFiltersKnown, stateErr = db.StoredSyncFiltersHash(resource, scopeKey)
-		if stateErr != nil {
-			return syncResult{Resource: resource, Err: stateErr, Duration: time.Since(started)}
-		}
+		storedFilters, storedFiltersKnown = base.FiltersHash, base.FiltersKnown
 		recordedFilters, recordedFiltersKnown = syncRecordedFiltersHash(ownFilters, fromScratch, storedFilters, storedFiltersKnown)
-		if err := db.StartSyncAttemptInScope(resource, scopeKey, persistedCursor, existingCount, runID, recordedFilters, recordedFiltersKnown); err != nil {
+		carried := ownFilters == "" && !fromScratch
+		claimedFilters, claimedKnown, err := syncClaimAttempt(db, resource, scopeKey, base, persistedCursor, existingCount, runID, recordedFilters, recordedFiltersKnown, carried)
+		if err != nil {
 			return syncResult{Resource: resource, Err: fmt.Errorf("saving sync progress for %s: starting attempt: %w", resource, err), Duration: time.Since(started)}
+		}
+		if claimedFilters != recordedFilters || claimedKnown != recordedFiltersKnown {
+			// The base changed under the walk: what it would carry forward is
+			// no longer known, including at a page-cap stamp.
+			storedFilters, storedFiltersKnown = "", false
+			recordedFilters, recordedFiltersKnown = claimedFilters, claimedKnown
 		}
 	}
 	var progressCount int64
@@ -2721,6 +2729,29 @@ func currentSyncRunID() string {
 		syncRunState.id = newSyncRunID()
 	}
 	return syncRunState.id
+}
+
+// syncClaimAttempt starts a walk's attempt on the checkpoint it planned from.
+// The claim is a compare-and-swap on base: if another walk changed the
+// cursor, run or filter record since base was read, a record that only
+// carried base forward (carried) no longer describes anything this walk can
+// vouch for, so it is recorded as unknown (NULL) instead, and the row is
+// claimed anyway. Unknown is never reported as covered, the rows the walk
+// fetches still land, and the next from-scratch walk records a fresh value.
+// Restarting from scratch would instead discard the walk's plan (its resume
+// cursor and since window) and could repeat a long walk on every race. A
+// record that does not depend on base (the walk's own filters, a from-scratch
+// walk, a parent-derived record) is claimed unchanged. It returns the record
+// actually stored.
+func syncClaimAttempt(db *store.Store, resource, scopeKey string, base store.SyncBase, cursor string, count int, runID, filters string, filtersKnown, carried bool) (string, bool, error) {
+	claimed, err := db.StartSyncAttemptFromBase(resource, scopeKey, base, cursor, count, runID, filters, filtersKnown)
+	if err != nil || claimed {
+		return filters, filtersKnown, err
+	}
+	if carried {
+		filters, filtersKnown = "", false
+	}
+	return filters, filtersKnown, db.StartSyncAttemptInScope(resource, scopeKey, cursor, count, runID, filters, filtersKnown)
 }
 
 // syncCheckpointSupersededResult reports a walk whose checkpoint another

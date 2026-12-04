@@ -527,6 +527,7 @@ func (s *Store) backfillColumns(ctx context.Context, conn *sql.Conn) error {
 		// wrote it or which filters narrowed that run. See SyncCoverage.
 		{table: "sync_state", column: "sync_run_id", decl: "TEXT"},
 		{table: "sync_state", column: "filters_hash", decl: "TEXT"},
+		{table: "sync_state", column: "covered_as_of", decl: "DATETIME"},
 		// Pre-v14 playbook rows have no surface. Default cli so existing
 		// notes stay on the trusted recall fields.
 		{table: "learning_playbooks", column: "ingress_surface", decl: "TEXT NOT NULL DEFAULT 'cli'"},
@@ -605,7 +606,8 @@ func (s *Store) migrate(ctx context.Context) error {
 			last_attempt_complete INTEGER NOT NULL DEFAULT 0,
 			scope_key TEXT NOT NULL DEFAULT '',
 			sync_run_id TEXT,
-			filters_hash TEXT
+			filters_hash TEXT,
+			covered_as_of DATETIME
 		)`,
 		resourcesFTSCreateSQL,
 		// CLI Printing Press: learn migrations
@@ -3599,7 +3601,7 @@ func (s *Store) SaveSyncStateAt(resourceType, cursor string, count int, at time.
 		 VALUES (?, ?, ?, ?, 1)
 		 ON CONFLICT(resource_type) DO UPDATE SET last_cursor = excluded.last_cursor,
 		 last_synced_at = excluded.last_synced_at, total_count = excluded.total_count,
-		 last_attempt_complete = 1, sync_run_id = NULL, filters_hash = NULL`,
+		 last_attempt_complete = 1, sync_run_id = NULL, filters_hash = NULL, covered_as_of = NULL`,
 		resourceType, cursor, at.UTC().Format(time.RFC3339), count,
 	)
 	return err
@@ -3615,7 +3617,7 @@ func (s *Store) SaveSyncProgress(resourceType, cursor string, count int) error {
 		 VALUES (?, ?, NULL, ?, 0)
 		 ON CONFLICT(resource_type) DO UPDATE SET last_cursor = excluded.last_cursor,
 		 total_count = excluded.total_count, last_attempt_complete = 0,
-		 sync_run_id = NULL, filters_hash = NULL`,
+		 sync_run_id = NULL, filters_hash = NULL, covered_as_of = NULL`,
 		resourceType, cursor, count,
 	)
 	return err
@@ -3635,7 +3637,7 @@ func (s *Store) SaveSyncStateInScope(resourceType, scopeKey, cursor string, coun
 func (s *Store) SaveSyncStateAtInScope(resourceType, scopeKey, cursor string, count int, at time.Time) error {
 	return s.updateSyncCheckpointInScope(resourceType,
 		`UPDATE sync_state SET last_cursor = ?, last_synced_at = ?, total_count = ?, last_attempt_complete = 1,
-		 sync_run_id = NULL, filters_hash = NULL
+		 sync_run_id = NULL, filters_hash = NULL, covered_as_of = NULL
 		 WHERE resource_type = ? AND scope_key = ?`,
 		cursor, at.UTC().Format(time.RFC3339), count, resourceType, scopeKey,
 	)
@@ -3648,7 +3650,7 @@ func (s *Store) SaveSyncStateAtInScope(resourceType, scopeKey, cursor string, co
 func (s *Store) SaveSyncProgressInScope(resourceType, scopeKey, cursor string, count int) error {
 	return s.updateSyncCheckpointInScope(resourceType,
 		`UPDATE sync_state SET last_cursor = ?, total_count = ?, last_attempt_complete = 0,
-		 sync_run_id = NULL, filters_hash = NULL
+		 sync_run_id = NULL, filters_hash = NULL, covered_as_of = NULL
 		 WHERE resource_type = ? AND scope_key = ?`,
 		cursor, count, resourceType, scopeKey,
 	)
@@ -3689,10 +3691,93 @@ func (s *Store) StartSyncAttemptInScope(resourceType, scopeKey, cursor string, c
 		run = runID
 	}
 	return s.updateSyncCheckpointInScope(resourceType,
-		`UPDATE sync_state SET last_cursor = ?, total_count = ?, last_attempt_complete = 0, sync_run_id = ?, filters_hash = ?
+		`UPDATE sync_state SET last_cursor = ?, total_count = ?, last_attempt_complete = 0, sync_run_id = ?, filters_hash = ?, covered_as_of = NULL
 		 WHERE resource_type = ? AND scope_key = ?`,
 		cursor, count, run, hash, resourceType, scopeKey,
 	)
+}
+
+// SyncBase is one read of a checkpoint: the resume point a walk plans from
+// and the run and filter record that describe it, taken together so the walk
+// can later claim the row only if none of it changed in between. A missing
+// row or another scope reads as the empty checkpoint BindSyncScope would
+// leave: no cursor, no watermark, and an unknown run and filter record.
+type SyncBase struct {
+	Cursor       string
+	SyncedAt     time.Time
+	Count        int
+	FiltersHash  string
+	FiltersKnown bool
+	// CoveredAsOf is the coverage bound an earlier dependent walk recorded
+	// (see SaveSyncStateBoundedInRun), or zero when it recorded none.
+	CoveredAsOf time.Time
+
+	cursor sql.NullString
+	runID  sql.NullString
+	hash   sql.NullString
+}
+
+// ReadSyncBase reads the checkpoint for scopeKey in one statement. Like
+// ReadSyncScope it writes nothing, so a dry run or a preflight skip leaves
+// another tenant's row alone.
+func (s *Store) ReadSyncBase(resourceType, scopeKey string) (SyncBase, error) {
+	var savedScope sql.NullString
+	var savedTime, coveredAsOf sql.NullTime
+	var base SyncBase
+	err := s.db.QueryRow(
+		`SELECT last_cursor, last_synced_at, total_count, scope_key, sync_run_id, filters_hash, covered_as_of FROM sync_state WHERE resource_type = ?`,
+		resourceType,
+	).Scan(&base.cursor, &savedTime, &base.Count, &savedScope, &base.runID, &base.hash, &coveredAsOf)
+	if err == sql.ErrNoRows || (err == nil && savedScope.String != scopeKey) {
+		return SyncBase{cursor: sql.NullString{Valid: true}}, nil
+	}
+	if err != nil {
+		return SyncBase{}, err
+	}
+	base.Cursor = base.cursor.String
+	base.SyncedAt = savedTime.Time
+	base.FiltersHash = base.hash.String
+	base.FiltersKnown = base.hash.Valid
+	base.CoveredAsOf = coveredAsOf.Time
+	return base, nil
+}
+
+// StartSyncAttemptFromBase is StartSyncAttemptInScope as a compare-and-swap:
+// it claims the row only while its cursor, run id and filter record still
+// match base. It returns false, writing nothing, when another walk changed
+// the row after base was read; the caller then decides what it can still
+// record and claims the row with StartSyncAttemptInScope.
+func (s *Store) StartSyncAttemptFromBase(resourceType, scopeKey string, base SyncBase, cursor string, count int, runID, filtersHash string, filtersKnown bool) (bool, error) {
+	var hash any
+	if filtersKnown {
+		hash = filtersHash
+	}
+	var run any
+	if runID != "" {
+		run = runID
+	}
+	var baseRun, baseHash any
+	if base.runID.Valid {
+		baseRun = base.runID.String
+	}
+	if base.hash.Valid {
+		baseHash = base.hash.String
+	}
+	s.lockForWrite()
+	defer s.unlockAfterWrite()
+	res, err := s.db.Exec(
+		`UPDATE sync_state SET last_cursor = ?, total_count = ?, last_attempt_complete = 0, sync_run_id = ?, filters_hash = ?, covered_as_of = NULL
+		 WHERE resource_type = ? AND scope_key = ? AND IFNULL(last_cursor, '') = ? AND sync_run_id IS ? AND filters_hash IS ?`,
+		cursor, count, run, hash, resourceType, scopeKey, base.cursor.String, baseRun, baseHash,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 // ErrSyncCheckpointSuperseded reports that another sync run took over a
@@ -3715,6 +3800,24 @@ func (s *Store) SaveSyncStateAtInRun(resourceType, scopeKey, runID, cursor strin
 	return s.updateSyncCheckpointInRun(resourceType, scopeKey, runID,
 		`last_cursor = ?, last_synced_at = ?, total_count = ?, last_attempt_complete = 1`,
 		cursor, at.UTC().Format(time.RFC3339), count,
+	)
+}
+
+// SaveSyncStateBoundedInRun records a completed checkpoint whose coverage is
+// bounded by an earlier snapshot: a dependent walk can only cover the parents
+// its parent checkpoint enumerated, as of that checkpoint's time.
+// last_synced_at is still the time of this walk, so freshness and
+// auto-refresh see the resource as just synced; SyncCoverage reports the
+// earlier of the two. A zero or later coveredAsOf records no bound.
+func (s *Store) SaveSyncStateBoundedInRun(resourceType, scopeKey, runID, cursor string, count int, coveredAsOf time.Time) error {
+	now := time.Now().UTC()
+	var bound any
+	if !coveredAsOf.IsZero() && coveredAsOf.Before(now) {
+		bound = coveredAsOf.UTC().Format(time.RFC3339)
+	}
+	return s.updateSyncCheckpointInRun(resourceType, scopeKey, runID,
+		`last_cursor = ?, last_synced_at = ?, total_count = ?, last_attempt_complete = 1, covered_as_of = ?`,
+		cursor, now.Format(time.RFC3339), count, bound,
 	)
 }
 
@@ -3807,7 +3910,9 @@ func (s *Store) StoredSyncFiltersHash(resourceType, scopeKey string) (hash strin
 // status/state default that hides closed or historical rows, which reads as
 // filtered under any flags until a spec overlay widens it). A dependent is
 // also Filtered when the parent checkpoint it read its parents from was
-// filtered or incomplete. Complete && !Filtered is the only state in which
+// filtered or incomplete, or when it skipped parent partitions it could not
+// prove empty. For a dependent, SyncedAt is bounded by the parent snapshot it
+// enumerated: parents added after that time were never walked. Complete && !Filtered is the only state in which
 // the mirror holds every item for the scope, as of SyncedAt. RunID identifies
 // the sync invocation that wrote the checkpoint, so a caller can require a
 // parent and its dependents to come from the same run.
@@ -3829,11 +3934,12 @@ func (s *Store) SyncCoverage(resourceType, scopeKey string) (SyncCoverage, error
 	var savedScope string
 	var complete int
 	var syncedAt sql.NullTime
+	var coveredAsOf sql.NullTime
 	var runID, hash sql.NullString
 	err := s.db.QueryRow(
-		`SELECT scope_key, last_attempt_complete, last_synced_at, sync_run_id, filters_hash FROM sync_state WHERE resource_type = ?`,
+		`SELECT scope_key, last_attempt_complete, last_synced_at, sync_run_id, filters_hash, covered_as_of FROM sync_state WHERE resource_type = ?`,
 		resourceType,
-	).Scan(&savedScope, &complete, &syncedAt, &runID, &hash)
+	).Scan(&savedScope, &complete, &syncedAt, &runID, &hash, &coveredAsOf)
 	if err == sql.ErrNoRows {
 		return SyncCoverage{ScopeKey: scopeKey}, nil
 	}
@@ -3849,6 +3955,9 @@ func (s *Store) SyncCoverage(resourceType, scopeKey string) (SyncCoverage, error
 	cov.Filtered = hash.String != ""
 	cov.RunID = runID.String
 	cov.SyncedAt = syncedAt.Time
+	if coveredAsOf.Valid && !coveredAsOf.Time.IsZero() && (cov.SyncedAt.IsZero() || coveredAsOf.Time.Before(cov.SyncedAt)) {
+		cov.SyncedAt = coveredAsOf.Time
+	}
 	return cov, nil
 }
 
@@ -3874,7 +3983,7 @@ func (s *Store) SaveSyncCursor(resourceType, cursor string) error {
 		`INSERT INTO sync_state (resource_type, last_cursor, last_synced_at, total_count, last_attempt_complete)
 		 VALUES (?, ?, ?, 0, 0)
 		 ON CONFLICT(resource_type) DO UPDATE SET last_cursor = excluded.last_cursor,
-		 last_attempt_complete = 0, sync_run_id = NULL, filters_hash = NULL`,
+		 last_attempt_complete = 0, sync_run_id = NULL, filters_hash = NULL, covered_as_of = NULL`,
 		resourceType, cursor, time.Time{}.UTC().Format(time.RFC3339),
 	)
 	return err
@@ -3936,7 +4045,7 @@ func (s *Store) readSyncScope(resourceType, scopeKey string, bind bool) (string,
 		return "", time.Time{}, 0, nil
 	}
 	_, err = s.db.Exec(
-		`UPDATE sync_state SET scope_key = ?, last_cursor = '', last_synced_at = NULL, total_count = 0, last_attempt_complete = 0, sync_run_id = NULL, filters_hash = NULL WHERE resource_type = ?`,
+		`UPDATE sync_state SET scope_key = ?, last_cursor = '', last_synced_at = NULL, total_count = 0, last_attempt_complete = 0, sync_run_id = NULL, filters_hash = NULL, covered_as_of = NULL WHERE resource_type = ?`,
 		scopeKey, resourceType,
 	)
 	return "", time.Time{}, 0, err
@@ -3965,7 +4074,7 @@ func (s *Store) ClearSyncScopeIfCurrent(resourceType, scopeKey string) error {
 		return nil
 	}
 	_, err = s.db.Exec(
-		`UPDATE sync_state SET last_cursor = '', last_synced_at = ?, total_count = 0, last_attempt_complete = 0, sync_run_id = NULL, filters_hash = NULL WHERE resource_type = ?`,
+		`UPDATE sync_state SET last_cursor = '', last_synced_at = ?, total_count = 0, last_attempt_complete = 0, sync_run_id = NULL, filters_hash = NULL, covered_as_of = NULL WHERE resource_type = ?`,
 		time.Time{}.UTC().Format(time.RFC3339), resourceType,
 	)
 	return err
@@ -3982,7 +4091,7 @@ func (s *Store) ResetSyncHeadIfCurrent(resourceType, scopeKey string) error {
 	s.lockForWrite()
 	defer s.unlockAfterWrite()
 	_, err := s.db.Exec(
-		`UPDATE sync_state SET last_cursor = '', last_synced_at = ?, total_count = 0, last_attempt_complete = 0
+		`UPDATE sync_state SET last_cursor = '', last_synced_at = ?, total_count = 0, last_attempt_complete = 0, covered_as_of = NULL
 		 WHERE resource_type = ? AND scope_key = ?`,
 		time.Time{}.UTC().Format(time.RFC3339), resourceType, scopeKey,
 	)

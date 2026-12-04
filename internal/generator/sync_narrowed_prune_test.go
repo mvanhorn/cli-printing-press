@@ -102,7 +102,7 @@ func TestNarrowedSyncPruneAndCheckpoints(t *testing.T) {
 	require.NoError(t, err)
 	for _, needle := range []string{
 		"BindSyncScope",
-		"ReadSyncScope",
+		"ReadSyncBase",
 		"SaveSyncProgressInRun",
 		"syncPruneSkipReason",
 		"syncPruneSkipTenantScope",

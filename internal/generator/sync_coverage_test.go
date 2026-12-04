@@ -18,7 +18,10 @@ import (
 // is proven by this run, a narrowing spec default counts as a filter, a
 // dependent covers no more than its parent checkpoint, a walk that lost its
 // checkpoint to another run does not stamp it, and a --latest-only head
-// refresh keeps the filter record.
+// refresh keeps the filter record. A dependent's coverage time is bounded by
+// the parent snapshot it enumerated, a walk claims its checkpoint only while
+// the record it planned from is unchanged, and skipped parent partitions keep
+// a dependent's record filtered.
 func TestSyncCoverageRecord(t *testing.T) {
 	t.Parallel()
 
@@ -46,11 +49,12 @@ func TestSyncCoverageRecord(t *testing.T) {
 		"projects": {
 			Endpoints: map[string]spec.Endpoint{
 				"list": {
-					Method:     "GET",
-					Path:       "/projects",
-					Response:   spec.ResponseDef{Type: "array", Item: "Project"},
-					Pagination: &spec.Pagination{CursorParam: "after", LimitParam: "limit"},
-					IDField:    "id",
+					Method:          "GET",
+					Path:            "/projects",
+					Response:        spec.ResponseDef{Type: "array", Item: "Project"},
+					Pagination:      &spec.Pagination{CursorParam: "after", LimitParam: "limit"},
+					IDField:         "id",
+					MembershipField: "is_member",
 				},
 				"get": {
 					Method:   "GET",
@@ -102,7 +106,7 @@ func TestSyncCoverageRecord(t *testing.T) {
 	}
 	apiSpec.Types = map[string]spec.TypeDef{
 		"Client":  {Fields: []spec.TypeField{{Name: "id", Type: "string"}, {Name: "name", Type: "string"}}},
-		"Project": {Fields: []spec.TypeField{{Name: "id", Type: "string"}, {Name: "name", Type: "string"}}},
+		"Project": {Fields: []spec.TypeField{{Name: "id", Type: "string"}, {Name: "name", Type: "string"}, {Name: "is_member", Type: "boolean"}}},
 		"Module":  {Fields: []spec.TypeField{{Name: "id", Type: "string"}, {Name: "name", Type: "string"}}},
 		"Order":   {Fields: []spec.TypeField{{Name: "id", Type: "string"}, {Name: "name", Type: "string"}}},
 		"Note":    {Fields: []spec.TypeField{{Name: "id", Type: "string"}, {Name: "name", Type: "string"}}},
@@ -115,10 +119,10 @@ func TestSyncCoverageRecord(t *testing.T) {
 	require.NoError(t, err)
 	syncSrc, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "sync.go"))
 	require.NoError(t, err)
-	for _, needle := range []string{"sync_run_id TEXT", "filters_hash TEXT", "func (s *Store) SyncCoverage(", "func (s *Store) StartSyncAttemptInScope(", "var ErrSyncCheckpointSuperseded", "func (s *Store) SaveSyncStateAtInRun(", "func (s *Store) ResetSyncHeadIfCurrent("} {
+	for _, needle := range []string{"sync_run_id TEXT", "filters_hash TEXT", "func (s *Store) SyncCoverage(", "func (s *Store) StartSyncAttemptInScope(", "var ErrSyncCheckpointSuperseded", "func (s *Store) SaveSyncStateAtInRun(", "func (s *Store) ResetSyncHeadIfCurrent(", "func (s *Store) StartSyncAttemptFromBase(", "func (s *Store) SaveSyncStateBoundedInRun(", "covered_as_of DATETIME"} {
 		require.Contains(t, string(storeSrc), needle)
 	}
-	for _, needle := range []string{"beginSyncRun()", "func syncFiltersHash(", "func syncStampEmptyParentChild(", "db.StartSyncAttemptInScope(resource, scopeKey,", "db.StartSyncAttemptInScope(dep.Name, scopeKey,", "func syncDependentRecordedFiltersHash(", "db.ResetSyncHeadIfCurrent(resource, scopeKey)"} {
+	for _, needle := range []string{"beginSyncRun()", "func syncFiltersHash(", "func syncStampEmptyParentChild(", "db.StartSyncAttemptInScope(resource, scopeKey,", "db.StartSyncAttemptInScope(dep.Name, scopeKey,", "func syncDependentRecordedFiltersHash(", "db.ResetSyncHeadIfCurrent(resource, scopeKey)", "func syncClaimAttempt(", `parentSkips = append(parentSkips, "membership")`} {
 		require.Contains(t, string(syncSrc), needle)
 	}
 
@@ -152,6 +156,9 @@ type covClient struct {
 	dry      bool
 	calls    []covCall
 	body     func(path string, params map[string]string) json.RawMessage
+	// onDryRunCheck runs at the walk's dry-run check, which sits between
+	// its checkpoint read and its claim.
+	onDryRunCheck func()
 }
 
 func (c *covClient) Get(_ context.Context, path string, params map[string]string) (json.RawMessage, error) {
@@ -170,7 +177,14 @@ func (c *covClient) Get(_ context.Context, path string, params map[string]string
 }
 
 func (c *covClient) RateLimit() float64 { return 0 }
-func (c *covClient) IsDryRun() bool      { return c.dry }
+func (c *covClient) IsDryRun() bool {
+	if c.onDryRunCheck != nil {
+		hook := c.onDryRunCheck
+		c.onDryRunCheck = nil
+		hook()
+	}
+	return c.dry
+}
 func (c *covClient) CurrentTemplateVars() map[string]string {
 	if len(c.template) == 0 {
 		return nil
@@ -225,7 +239,7 @@ func covDep(t *testing.T, c *covClient, db *store.Store, params *syncUserParams)
 func covDepRun(t *testing.T, c *covClient, db *store.Store, params *syncUserParams, latestOnly bool) {
 	t.Helper()
 	var buf bytes.Buffer
-	res := syncDependentResource(context.Background(), c, db, covModules(t), "", true, 0, latestOnly, false, "", params, &buf, 1)
+	res := syncDependentResource(context.Background(), c, db, covModules(t), "", true, 0, latestOnly, false, "", params, &buf, 1, nil)
 	if res.Err != nil || res.Warn != nil {
 		t.Fatalf("sync modules err=%v warn=%v events=%s", res.Err, res.Warn, buf.String())
 	}
@@ -748,7 +762,7 @@ func TestSupersededCheckpointIsNotStamped(t *testing.T) {
 		}}
 		covFlat(t, dc, depDB, "projects", "", true, nil)
 		buf.Reset()
-		res = syncDependentResource(context.Background(), dc, depDB, covModules(t), "", true, 0, false, false, "", nil, &buf, 1)
+		res = syncDependentResource(context.Background(), dc, depDB, covModules(t), "", true, 0, false, false, "", nil, &buf, 1, nil)
 		check(t, "dependent "+name, depDB, "modules", res, buf.String())
 	}
 
@@ -823,12 +837,162 @@ func TestHeadRefreshKeepsRecord(t *testing.T) {
 		t.Fatalf("head refresh after a filtered walk = %+v, want known filtered", cov)
 	}
 }
+
+func TestDependentCoverageBoundedByParent(t *testing.T) {
+	beginSyncRun()
+	db := covDB(t)
+	c := &covClient{body: func(path string, _ map[string]string) json.RawMessage {
+		if strings.Contains(path, "/modules") {
+			return covItems("m1")
+		}
+		return covItems("p1")
+	}}
+	covFlat(t, c, db, "projects", "", true, nil)
+	parentAt := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	if _, err := db.DB().Exec("UPDATE sync_state SET last_synced_at = ? WHERE resource_type = 'projects'", parentAt.Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	beginSyncRun()
+	walkStarted := time.Now().UTC().Add(-time.Minute)
+	covDep(t, c, db, nil)
+	child := covOf(t, db, "modules", "")
+	if !child.Known || !child.Complete || child.Filtered {
+		t.Fatalf("child = %+v, want known complete unfiltered", child)
+	}
+	if !child.SyncedAt.Equal(parentAt) {
+		t.Fatalf("child coverage time = %s, want the parent snapshot %s", child.SyncedAt, parentAt)
+	}
+	// Freshness reads last_synced_at, which stays the walk time, so
+	// auto-refresh does not see the child as stale and loop on it.
+	if _, last, _, err := db.GetSyncState("modules"); err != nil || last.Before(walkStarted) {
+		t.Fatalf("child last_synced_at = %s (err %v), want the walk time", last, err)
+	}
+	// A head refresh keeps the earlier bound.
+	covDepRun(t, c, db, nil, true)
+	if child := covOf(t, db, "modules", ""); child.SyncedAt.After(parentAt) {
+		t.Fatalf("head refresh moved the coverage time to %s", child.SyncedAt)
+	}
+	// The next walk of a fresher parent moves the bound with it.
+	covFlat(t, c, db, "projects", "", true, nil)
+	covDep(t, c, db, nil)
+	if child := covOf(t, db, "modules", ""); !child.SyncedAt.After(parentAt) {
+		t.Fatalf("coverage time after a fresh parent = %s", child.SyncedAt)
+	}
+}
+
+func TestClaimRequiresUnchangedBase(t *testing.T) {
+	setup := func(t *testing.T) (*store.Store, store.SyncBase) {
+		t.Helper()
+		beginSyncRun()
+		db := covDB(t)
+		covFlat(t, &covClient{body: func(string, map[string]string) json.RawMessage { return covItems("a") }}, db, "clients", "", true, &syncUserParams{flatGlobal: map[string]string{"statuses": "Online"}})
+		if _, err := db.DB().Exec("UPDATE sync_state SET last_cursor = 'offset-40', last_attempt_complete = 0 WHERE resource_type = 'clients'"); err != nil {
+			t.Fatal(err)
+		}
+		base, err := db.ReadSyncBase("clients", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if base.Cursor != "offset-40" || !base.FiltersKnown || base.FiltersHash == "" {
+			t.Fatalf("base = %+v, want the filtered resume point", base)
+		}
+		return db, base
+	}
+	// Another walk clears the row and starts an unfiltered attempt between
+	// this walk's read and its claim.
+	takeOver := func(t *testing.T, db *store.Store) {
+		t.Helper()
+		if err := db.ClearSyncScopeIfCurrent("clients", ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.StartSyncAttemptInScope("clients", "", "", 0, "run-b", "", true); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	db, base := setup(t)
+	takeOver(t, db)
+	if claimed, err := db.StartSyncAttemptFromBase("clients", "", base, "offset-40", 1, "run-a", base.FiltersHash, true); err != nil || claimed {
+		t.Fatalf("claim over a changed base = %t, %v; want false", claimed, err)
+	}
+	if run, hash := covColumns(t, db, "clients"); run.String != "run-b" || !hash.Valid || hash.String != "" {
+		t.Fatalf("failed claim wrote the row: run=%+v hash=%+v", run, hash)
+	}
+
+	// A walk that only carried the base record forward records unknown.
+	db, base = setup(t)
+	takeOver(t, db)
+	got, known, err := syncClaimAttempt(db, "clients", "", base, "offset-40", 1, "run-a", base.FiltersHash, true, true)
+	if err != nil || known || got != "" {
+		t.Fatalf("carried claim over a changed base = %q %t %v, want unknown", got, known, err)
+	}
+	if run, hash := covColumns(t, db, "clients"); run.String != "run-a" || hash.Valid {
+		t.Fatalf("row after the carried claim: run=%+v hash=%+v, want run-a and NULL", run, hash)
+	}
+	if cov := covOf(t, db, "clients", ""); cov.Known {
+		t.Fatalf("coverage after the race = %+v, want unknown", cov)
+	}
+
+	// A record that does not depend on the base is claimed unchanged.
+	db, base = setup(t)
+	takeOver(t, db)
+	if got, known, err := syncClaimAttempt(db, "clients", "", base, "", 0, "run-a", "sha256:own", true, false); err != nil || !known || got != "sha256:own" {
+		t.Fatalf("own-filter claim = %q %t %v", got, known, err)
+	}
+
+	// The flat walk itself: it plans to resume the filtered cursor, another
+	// walk takes the row over before the claim, and the walk must not inherit
+	// that walk's unfiltered record.
+	db, _ = setup(t)
+	c := &covClient{body: func(string, map[string]string) json.RawMessage { return covItems("a") }}
+	c.onDryRunCheck = func() { takeOver(t, db) }
+	covFlat(t, c, db, "clients", "", false, nil)
+	if len(c.calls) == 0 || c.calls[0].params["after"] != "offset-40" {
+		t.Fatalf("walk did not resume the planned cursor: %+v", c.calls)
+	}
+	if cov := covOf(t, db, "clients", ""); cov.Known {
+		t.Fatalf("walk that lost its base race = %+v, want unknown", cov)
+	}
+
+	// An unchanged base is claimed with the carried record.
+	db, base = setup(t)
+	if got, known, err := syncClaimAttempt(db, "clients", "", base, "offset-40", 1, "run-a", base.FiltersHash, true, true); err != nil || !known || got != base.FiltersHash {
+		t.Fatalf("claim over an unchanged base = %q %t %v", got, known, err)
+	}
+}
+
+func TestSkippedParentsAreFiltered(t *testing.T) {
+	c := &covClient{body: func(path string, _ map[string]string) json.RawMessage {
+		if strings.Contains(path, "/modules") {
+			return covItems("m-" + path)
+		}
+		return covItems("p1", "p2")
+	}}
+	run := func(t *testing.T, skip map[string]string) store.SyncCoverage {
+		t.Helper()
+		beginSyncRun()
+		db := covDB(t)
+		covFlat(t, c, db, "projects", "", true, nil)
+		var buf bytes.Buffer
+		res := syncDependentResource(context.Background(), c, db, covModules(t), "", true, 0, false, false, "", nil, &buf, 1, skip)
+		if res.Err != nil {
+			t.Fatalf("err=%v events=%s", res.Err, buf.String())
+		}
+		return covOf(t, db, "modules", "")
+	}
+	if cov := run(t, map[string]string{"p2": "not a member"}); !cov.Known || !cov.Filtered {
+		t.Fatalf("child with a membership-skipped parent = %+v, want filtered", cov)
+	}
+	if cov := run(t, map[string]string{"p9": "not a member"}); !cov.Known || !cov.Complete || cov.Filtered {
+		t.Fatalf("skip list naming no stored parent = %+v, want complete unfiltered", cov)
+	}
+}
 `
 	require.NoError(t, os.WriteFile(filepath.Join(outputDir, "internal", "cli", "sync_coverage_test.go"), []byte(inlineTest), 0o644))
 	requireGeneratedCompiles(t, outputDir)
-	out, err := runGoCommandOutput(t, outputDir, "test", "-count=1", "-v", "-run", "Test(CoverageRecordsRunAndFilters|FilteredThenIncrementalStaysFiltered|IncrementalKeepsUnknownRecord|RecordedFiltersHashRule|WritersResetRecord|LegacyStoreReadsUnknown|ParentAndChildShareRun|EmptyParentStampsProvenChild|NarrowingDefaultIsAFilter|DependentRecordsParentCoverage|SupersededCheckpointIsNotStamped|HeadRefreshKeepsRecord)$", "./internal/cli")
+	out, err := runGoCommandOutput(t, outputDir, "test", "-count=1", "-v", "-run", "Test(CoverageRecordsRunAndFilters|FilteredThenIncrementalStaysFiltered|IncrementalKeepsUnknownRecord|RecordedFiltersHashRule|WritersResetRecord|LegacyStoreReadsUnknown|ParentAndChildShareRun|EmptyParentStampsProvenChild|NarrowingDefaultIsAFilter|DependentRecordsParentCoverage|SupersededCheckpointIsNotStamped|HeadRefreshKeepsRecord|DependentCoverageBoundedByParent|ClaimRequiresUnchangedBase|SkippedParentsAreFiltered)$", "./internal/cli")
 	require.NoError(t, err, out)
-	for _, name := range []string{"CoverageRecordsRunAndFilters", "FilteredThenIncrementalStaysFiltered", "IncrementalKeepsUnknownRecord", "RecordedFiltersHashRule", "WritersResetRecord", "LegacyStoreReadsUnknown", "ParentAndChildShareRun", "EmptyParentStampsProvenChild", "NarrowingDefaultIsAFilter", "DependentRecordsParentCoverage", "SupersededCheckpointIsNotStamped", "HeadRefreshKeepsRecord"} {
+	for _, name := range []string{"CoverageRecordsRunAndFilters", "FilteredThenIncrementalStaysFiltered", "IncrementalKeepsUnknownRecord", "RecordedFiltersHashRule", "WritersResetRecord", "LegacyStoreReadsUnknown", "ParentAndChildShareRun", "EmptyParentStampsProvenChild", "NarrowingDefaultIsAFilter", "DependentRecordsParentCoverage", "SupersededCheckpointIsNotStamped", "HeadRefreshKeepsRecord", "DependentCoverageBoundedByParent", "ClaimRequiresUnchangedBase", "SkippedParentsAreFiltered"} {
 		require.Contains(t, out, "--- PASS: Test"+name, out)
 	}
 }
