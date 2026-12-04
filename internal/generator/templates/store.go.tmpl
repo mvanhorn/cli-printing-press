@@ -3869,13 +3869,19 @@ type SyncBase struct {
 	Count        int
 	FiltersHash  string
 	FiltersKnown bool
+	// Complete is true when the stored attempt finished. Only a finished
+	// attempt proves the filter record it carries.
+	Complete bool
+	// RunID is the run that wrote the stored record, or "" when unknown.
+	RunID string
 	// CoveredAsOf is the coverage bound an earlier dependent walk recorded
 	// (see SaveSyncStateBoundedInRun), or zero when it recorded none.
 	CoveredAsOf time.Time
 
-	cursor sql.NullString
-	runID  sql.NullString
-	hash   sql.NullString
+	cursor   sql.NullString
+	runID    sql.NullString
+	hash     sql.NullString
+	complete int
 }
 
 // ReadSyncBase reads the checkpoint for scopeKey in one statement. Like
@@ -3886,9 +3892,9 @@ func (s *Store) ReadSyncBase(resourceType, scopeKey string) (SyncBase, error) {
 	var savedTime, coveredAsOf sql.NullTime
 	var base SyncBase
 	err := s.db.QueryRow(
-		`SELECT last_cursor, last_synced_at, total_count, scope_key, sync_run_id, filters_hash, covered_as_of FROM sync_state WHERE resource_type = ?`,
+		`SELECT last_cursor, last_synced_at, total_count, scope_key, sync_run_id, filters_hash, covered_as_of, last_attempt_complete FROM sync_state WHERE resource_type = ?`,
 		resourceType,
-	).Scan(&base.cursor, &savedTime, &base.Count, &savedScope, &base.runID, &base.hash, &coveredAsOf)
+	).Scan(&base.cursor, &savedTime, &base.Count, &savedScope, &base.runID, &base.hash, &coveredAsOf, &base.complete)
 	if err == sql.ErrNoRows || (err == nil && savedScope.String != scopeKey) {
 		return SyncBase{cursor: sql.NullString{Valid: true}}, nil
 	}
@@ -3899,13 +3905,15 @@ func (s *Store) ReadSyncBase(resourceType, scopeKey string) (SyncBase, error) {
 	base.SyncedAt = savedTime.Time
 	base.FiltersHash = base.hash.String
 	base.FiltersKnown = base.hash.Valid
+	base.Complete = base.complete == 1
+	base.RunID = base.runID.String
 	base.CoveredAsOf = coveredAsOf.Time
 	return base, nil
 }
 
 // StartSyncAttemptFromBase is StartSyncAttemptInScope as a compare-and-swap:
-// it claims the row only while its cursor, run id and filter record still
-// match base. It returns false, writing nothing, when another walk changed
+// it claims the row only while its cursor, run id, filter record and
+// completion flag still match base. It returns false, writing nothing, when another walk changed
 // the row after base was read; the caller then decides what it can still
 // record and claims the row with StartSyncAttemptInScope.
 func (s *Store) StartSyncAttemptFromBase(resourceType, scopeKey string, base SyncBase, cursor string, count int, runID, filtersHash string, filtersKnown bool) (bool, error) {
@@ -3928,8 +3936,8 @@ func (s *Store) StartSyncAttemptFromBase(resourceType, scopeKey string, base Syn
 	defer s.unlockAfterWrite()
 	res, err := s.db.Exec(
 		`UPDATE sync_state SET last_cursor = ?, total_count = ?, last_attempt_complete = 0, sync_run_id = ?, filters_hash = ?, covered_as_of = NULL
-		 WHERE resource_type = ? AND scope_key = ? AND IFNULL(last_cursor, '') = ? AND sync_run_id IS ? AND filters_hash IS ?`,
-		cursor, count, run, hash, resourceType, scopeKey, base.cursor.String, baseRun, baseHash,
+		 WHERE resource_type = ? AND scope_key = ? AND IFNULL(last_cursor, '') = ? AND sync_run_id IS ? AND filters_hash IS ? AND last_attempt_complete = ?`,
+		cursor, count, run, hash, resourceType, scopeKey, base.cursor.String, baseRun, baseHash, base.complete,
 	)
 	if err != nil {
 		return false, err
@@ -4308,15 +4316,42 @@ func (s *Store) ClearSyncScopeIfCurrent(resourceType, scopeKey string) error {
 // the walk that follows carries that record forward instead of losing it.
 // The run id stays until the walk's StartSyncAttemptInScope replaces it. A
 // different scope and a missing row are left alone.
-func (s *Store) ResetSyncHeadIfCurrent(resourceType, scopeKey string) error {
+//
+// provenRunID is the run id of the record when the reset found it complete
+// with a known run and filter record, and "" otherwise. The reset marks the
+// row incomplete, so the walk that follows cannot read that proof from the
+// row itself; the caller passes it on (see noteSyncHeadReset).
+func (s *Store) ResetSyncHeadIfCurrent(resourceType, scopeKey string) (provenRunID string, err error) {
 	s.lockForWrite()
 	defer s.unlockAfterWrite()
-	_, err := s.db.Exec(
+	var savedScope string
+	var complete int
+	var runID, hash sql.NullString
+	err = s.db.QueryRow(
+		`SELECT scope_key, last_attempt_complete, sync_run_id, filters_hash FROM sync_state WHERE resource_type = ?`,
+		resourceType,
+	).Scan(&savedScope, &complete, &runID, &hash)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if savedScope != scopeKey {
+		return "", nil
+	}
+	if complete == 1 && runID.Valid && runID.String != "" && hash.Valid {
+		provenRunID = runID.String
+	}
+	_, err = s.db.Exec(
 		`UPDATE sync_state SET last_cursor = '', last_synced_at = ?, total_count = 0, last_attempt_complete = 0, covered_as_of = NULL
 		 WHERE resource_type = ? AND scope_key = ?`,
 		time.Time{}.UTC().Format(time.RFC3339), resourceType, scopeKey,
 	)
-	return err
+	if err != nil {
+		return "", err
+	}
+	return provenRunID, nil
 }
 
 // MarkSyncAttemptIncompleteIfCurrent clears the completion flag when scopeKey

@@ -21,7 +21,8 @@ import (
 // refresh keeps the filter record. A dependent's coverage time is bounded by
 // the parent snapshot it enumerated, a walk claims its checkpoint only while
 // the record it planned from is unchanged, and skipped parent partitions keep
-// a dependent's record filtered.
+// a dependent's record filtered, and only a finished attempt proves a record
+// a later walk carries forward.
 func TestSyncCoverageRecord(t *testing.T) {
 	t.Parallel()
 
@@ -156,6 +157,7 @@ type covClient struct {
 	dry      bool
 	calls    []covCall
 	body     func(path string, params map[string]string) json.RawMessage
+	fail     bool
 	// onDryRunCheck runs at the walk's dry-run check, which sits between
 	// its checkpoint read and its claim.
 	onDryRunCheck func()
@@ -167,6 +169,9 @@ func (c *covClient) Get(_ context.Context, path string, params map[string]string
 		copied[k] = v
 	}
 	c.calls = append(c.calls, covCall{path: path, params: copied})
+	if c.fail {
+		return nil, errors.New("upstream unavailable")
+	}
 	if c.dry {
 		return json.RawMessage("{\"dry_run\":true}"), nil
 	}
@@ -684,6 +689,19 @@ func TestDependentRecordsParentCoverage(t *testing.T) {
 			t.Fatalf("head refresh after a full walk = %+v, want the stored unfiltered record", child)
 		}
 	})
+	t.Run("latest-only over an unfinished attempt records unknown", func(t *testing.T) {
+		beginSyncRun()
+		db, c := covDB(t), newClient()
+		covFlat(t, c, db, "projects", "", true, nil)
+		covDep(t, c, db, nil)
+		if err := db.MarkSyncAttemptIncompleteIfCurrent("modules", ""); err != nil {
+			t.Fatal(err)
+		}
+		covDepRun(t, c, db, nil, true)
+		if child := covOf(t, db, "modules", ""); child.Known {
+			t.Fatalf("head refresh over an unfinished child = %+v, want unknown", child)
+		}
+	})
 	t.Run("latest-only keeps a filtered record", func(t *testing.T) {
 		beginSyncRun()
 		db, c := covDB(t), newClient()
@@ -782,14 +800,19 @@ func TestSupersededCheckpointIsNotStamped(t *testing.T) {
 }
 
 func TestHeadRefreshKeepsRecord(t *testing.T) {
+	var failing bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failing {
+			http.Error(w, "{\"error\":\"bad request\"}", http.StatusBadRequest)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, "[{\"id\":\"one\",\"name\":\"one\"}]")
 	}))
 	defer server.Close()
 	t.Setenv("COVERAGE_BASE_URL", server.URL)
 
-	runSync := func(t *testing.T, dbPath string, args ...string) {
+	trySync := func(t *testing.T, dbPath string, args ...string) error {
 		t.Helper()
 		cmd := newSyncCmd(&rootFlags{configPath: filepath.Join(t.TempDir(), "config.toml"), timeout: 5 * time.Second})
 		var stdout bytes.Buffer
@@ -805,8 +828,12 @@ func TestHeadRefreshKeepsRecord(t *testing.T) {
 		os.Stderr, humanFriendly = devNull, false
 		err = cmd.Execute()
 		os.Stderr, humanFriendly = oldStderr, oldHuman
-		if err != nil {
-			t.Fatalf("sync %v: %v (%s)", args, err, stdout.String())
+		return err
+	}
+	runSync := func(t *testing.T, dbPath string, args ...string) {
+		t.Helper()
+		if err := trySync(t, dbPath, args...); err != nil {
+			t.Fatalf("sync %v: %v", args, err)
 		}
 	}
 	coverage := func(t *testing.T, dbPath string) store.SyncCoverage {
@@ -835,6 +862,20 @@ func TestHeadRefreshKeepsRecord(t *testing.T) {
 	runSync(t, dbPath, "--latest-only")
 	if cov := coverage(t, dbPath); !cov.Known || !cov.Filtered {
 		t.Fatalf("head refresh after a filtered walk = %+v, want known filtered", cov)
+	}
+
+	// A --full walk that fails before storing a page leaves an unfinished
+	// record; the head refresh that follows must not inherit it.
+	dbPath = filepath.Join(t.TempDir(), "unfinished.db")
+	failing = true
+	_ = trySync(t, dbPath, "--full")
+	failing = false
+	if cov := coverage(t, dbPath); cov.Complete {
+		t.Fatalf("setup: failed --full = %+v", cov)
+	}
+	runSync(t, dbPath, "--latest-only")
+	if cov := coverage(t, dbPath); cov.Known {
+		t.Fatalf("head refresh after an unfinished walk = %+v, want unknown", cov)
 	}
 }
 
@@ -987,12 +1028,59 @@ func TestSkippedParentsAreFiltered(t *testing.T) {
 		t.Fatalf("skip list naming no stored parent = %+v, want complete unfiltered", cov)
 	}
 }
+
+func TestUnfinishedBaseIsNotCarried(t *testing.T) {
+	ctx := context.Background()
+	var buf bytes.Buffer
+
+	// An initial unfiltered attempt fails before storing a page. Its start
+	// wrote a known "" record on an unfinished row.
+	beginSyncRun()
+	db := covDB(t)
+	res := syncResource(ctx, &covClient{fail: true}, db, "clients", "", true, 0, false, false, "", nil, &buf)
+	if res.Err == nil {
+		t.Fatalf("failing walk succeeded: %s", buf.String())
+	}
+	if _, hash := covColumns(t, db, "clients"); !hash.Valid || hash.String != "" {
+		t.Fatalf("setup: failed attempt left hash %+v, want a known \"\"", hash)
+	}
+
+	// A head walk, as auto-refresh runs it, must not inherit that record.
+	beginSyncRun()
+	head := &covClient{body: func(string, map[string]string) json.RawMessage { return covItems("a") }}
+	res = syncResource(ctx, head, db, "clients", "", false, 1, true, false, "", nil, &buf)
+	if res.Err != nil {
+		t.Fatalf("head walk: %v", res.Err)
+	}
+	if cov := covOf(t, db, "clients", ""); cov.Known {
+		t.Fatalf("head walk over an unfinished attempt = %+v, want unknown", cov)
+	}
+
+	// Resuming an unfinished attempt's own cursor continues that attempt and
+	// may carry its record into a walk that reaches the end.
+	beginSyncRun()
+	db = covDB(t)
+	c := &covClient{body: func(string, map[string]string) json.RawMessage { return covItems("a") }}
+	covFlat(t, c, db, "clients", "", true, nil)
+	if err := db.StartSyncAttemptInScope("clients", "", "offset-40", 1, "run-x", "", true); err != nil {
+		t.Fatal(err)
+	}
+	beginSyncRun()
+	c.calls = nil
+	covFlat(t, c, db, "clients", "", false, nil)
+	if len(c.calls) == 0 || c.calls[0].params["after"] != "offset-40" {
+		t.Fatalf("walk did not resume the unfinished cursor: %+v", c.calls)
+	}
+	if cov := covOf(t, db, "clients", ""); !cov.Known || !cov.Complete || cov.Filtered {
+		t.Fatalf("resumed walk = %+v, want known complete unfiltered", cov)
+	}
+}
 `
 	require.NoError(t, os.WriteFile(filepath.Join(outputDir, "internal", "cli", "sync_coverage_test.go"), []byte(inlineTest), 0o644))
 	requireGeneratedCompiles(t, outputDir)
-	out, err := runGoCommandOutput(t, outputDir, "test", "-count=1", "-v", "-run", "Test(CoverageRecordsRunAndFilters|FilteredThenIncrementalStaysFiltered|IncrementalKeepsUnknownRecord|RecordedFiltersHashRule|WritersResetRecord|LegacyStoreReadsUnknown|ParentAndChildShareRun|EmptyParentStampsProvenChild|NarrowingDefaultIsAFilter|DependentRecordsParentCoverage|SupersededCheckpointIsNotStamped|HeadRefreshKeepsRecord|DependentCoverageBoundedByParent|ClaimRequiresUnchangedBase|SkippedParentsAreFiltered)$", "./internal/cli")
+	out, err := runGoCommandOutput(t, outputDir, "test", "-count=1", "-v", "-run", "Test(CoverageRecordsRunAndFilters|FilteredThenIncrementalStaysFiltered|IncrementalKeepsUnknownRecord|RecordedFiltersHashRule|WritersResetRecord|LegacyStoreReadsUnknown|ParentAndChildShareRun|EmptyParentStampsProvenChild|NarrowingDefaultIsAFilter|DependentRecordsParentCoverage|SupersededCheckpointIsNotStamped|HeadRefreshKeepsRecord|DependentCoverageBoundedByParent|ClaimRequiresUnchangedBase|SkippedParentsAreFiltered|UnfinishedBaseIsNotCarried)$", "./internal/cli")
 	require.NoError(t, err, out)
-	for _, name := range []string{"CoverageRecordsRunAndFilters", "FilteredThenIncrementalStaysFiltered", "IncrementalKeepsUnknownRecord", "RecordedFiltersHashRule", "WritersResetRecord", "LegacyStoreReadsUnknown", "ParentAndChildShareRun", "EmptyParentStampsProvenChild", "NarrowingDefaultIsAFilter", "DependentRecordsParentCoverage", "SupersededCheckpointIsNotStamped", "HeadRefreshKeepsRecord", "DependentCoverageBoundedByParent", "ClaimRequiresUnchangedBase", "SkippedParentsAreFiltered"} {
+	for _, name := range []string{"CoverageRecordsRunAndFilters", "FilteredThenIncrementalStaysFiltered", "IncrementalKeepsUnknownRecord", "RecordedFiltersHashRule", "WritersResetRecord", "LegacyStoreReadsUnknown", "ParentAndChildShareRun", "EmptyParentStampsProvenChild", "NarrowingDefaultIsAFilter", "DependentRecordsParentCoverage", "SupersededCheckpointIsNotStamped", "HeadRefreshKeepsRecord", "DependentCoverageBoundedByParent", "ClaimRequiresUnchangedBase", "SkippedParentsAreFiltered", "UnfinishedBaseIsNotCarried"} {
 		require.Contains(t, out, "--- PASS: Test"+name, out)
 	}
 }
