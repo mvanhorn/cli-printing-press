@@ -542,7 +542,7 @@ func new{{cmdIdent .FuncPrefix .EndpointName}}Cmd(flags *rootFlags) *cobra.Comma
 {{- else}}
 				var jsonBody map[string]any
 {{- end}}
-				if err := json.Unmarshal(stdinData, &jsonBody); err != nil {
+				if err := decodeStdinJSON(stdinData, &jsonBody); err != nil {
 					return fmt.Errorf("parsing stdin JSON: %w", err)
 				}
 {{- if .Endpoint.BodyIsArray}}
@@ -604,7 +604,7 @@ func new{{cmdIdent .FuncPrefix .EndpointName}}Cmd(flags *rootFlags) *cobra.Comma
 {{- else}}
 				var jsonBody map[string]any
 {{- end}}
-				if err := json.Unmarshal(stdinData, &jsonBody); err != nil {
+				if err := decodeStdinJSON(stdinData, &jsonBody); err != nil {
 					return fmt.Errorf("parsing stdin JSON: %w", err)
 				}
 {{- if .Endpoint.BodyIsArray}}
@@ -703,7 +703,7 @@ func new{{cmdIdent .FuncPrefix .EndpointName}}Cmd(flags *rootFlags) *cobra.Comma
 {{- else}}
 				var jsonBody map[string]any
 {{- end}}
-				if err := json.Unmarshal(stdinData, &jsonBody); err != nil {
+				if err := decodeStdinJSON(stdinData, &jsonBody); err != nil {
 					return fmt.Errorf("parsing stdin JSON: %w", err)
 				}
 {{- if .Endpoint.BodyIsArray}}
@@ -796,7 +796,7 @@ func new{{cmdIdent .FuncPrefix .EndpointName}}Cmd(flags *rootFlags) *cobra.Comma
 {{- else}}
 				var jsonBody map[string]any
 {{- end}}
-				if err := json.Unmarshal(stdinData, &jsonBody); err != nil {
+				if err := decodeStdinJSON(stdinData, &jsonBody); err != nil {
 					return fmt.Errorf("parsing stdin JSON: %w", err)
 				}
 {{- if .Endpoint.BodyIsArray}}
@@ -1253,7 +1253,7 @@ func new{{cmdIdent .FuncPrefix .EndpointName}}Cmd(flags *rootFlags) *cobra.Comma
 {{- end}}
 {{- if or $isRaw (and (or (eq .Endpoint.Method "POST") (eq .Endpoint.Method "PUT") (eq .Endpoint.Method "PATCH")) (not $isMultipart) (not $isForm)) (and (eq .Endpoint.Method "DELETE") $hasJSONBody)}}
 {{- if $isRaw}}
-	cmd.Flags().BoolVar(&stdinBody, "stdin", false, "Read the raw request body from stdin{{if endpointHasMergeableBodyFlags .Endpoint}}. Body flags cannot be combined with --stdin{{end}}")
+	cmd.Flags().BoolVar(&stdinBody, "stdin", false, "Read the raw request body from stdin{{if endpointHasMergeableBodyFlags .Endpoint}}. Body flags cannot be combined with --stdin or --file -{{end}}")
 {{- else if .Endpoint.BodyIsArray}}
 	cmd.Flags().BoolVar(&stdinBody, "stdin", false, "Read request body as a JSON array from stdin. Body flags cannot be combined with --stdin")
 {{- else}}

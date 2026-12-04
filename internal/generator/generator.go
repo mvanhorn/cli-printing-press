@@ -464,6 +464,7 @@ func New(s *spec.APISpec, outputDir string) *Generator {
 		"specNeedsStdinBodyChild":             specNeedsStdinBodyChild,
 		"specMergesStdinJSONFlag":             specMergesStdinJSONFlag,
 		"specRefusesStdinBodyFlags":           specRefusesStdinBodyFlags,
+		"specDecodesStdinJSON":                specDecodesStdinJSON,
 		"assignJSONBodyMap":                   assignJSONBodyMap,
 		"declareJSONBodyMap":                  declareJSONBodyMap,
 		"bodyVarDecls":                        bodyVarDecls,

@@ -127,6 +127,10 @@ func specRefusesStdinBodyFlags(apiSpec *spec.APISpec) bool {
 	return anyEndpointMatches(apiSpec, endpointRefusesStdinBodyFlags)
 }
 
+func specDecodesStdinJSON(apiSpec *spec.APISpec) bool {
+	return anyEndpointMatches(apiSpec, endpointEmitsJSONStdin)
+}
+
 // applyStdinBodyFlags runs after jsonBody is parsed. Object bodies gain
 // Changed flags in place. Array bodies refuse them: there is no object
 // to merge into. The assignment stays `body = jsonBody`.
@@ -189,7 +193,7 @@ func writeStdinJSONFallbackMerge(b *strings.Builder, indent string) {
 	fmt.Fprintf(b, "%s\t\treturn usageErr(fmt.Errorf(\"--stdin JSON is null and cannot merge body flags\"))\n", indent)
 	fmt.Fprintf(b, "%s\t}\n", indent)
 	fmt.Fprintf(b, "%s\tvar parsedStdinFlag any\n", indent)
-	fmt.Fprintf(b, "%s\tif err := json.Unmarshal([]byte(flagBodyJSON), &parsedStdinFlag); err != nil {\n", indent)
+	fmt.Fprintf(b, "%s\tif err := decodeStdinJSON([]byte(flagBodyJSON), &parsedStdinFlag); err != nil {\n", indent)
 	fmt.Fprintf(b, "%s\t\treturn fmt.Errorf(\"parsing --body-json: %%w\", err)\n", indent)
 	fmt.Fprintf(b, "%s\t}\n", indent)
 	fmt.Fprintf(b, "%s\tstdinFlagObject, ok := parsedStdinFlag.(map[string]any)\n", indent)
@@ -207,7 +211,7 @@ func rawStdinBodyFlagGuard(endpoint spec.Endpoint, indent string) string {
 		return ""
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%sif stdinBody {\n", indent)
+	fmt.Fprintf(&b, "%sif stdinBody || rawBodyFile == \"-\" {\n", indent)
 	writeStdinFlagRefusal(&b, endpoint, indent+"\t", "raw request body")
 	fmt.Fprintf(&b, "%s}\n", indent)
 	return b.String()

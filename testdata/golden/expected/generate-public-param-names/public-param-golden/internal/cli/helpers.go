@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -50,15 +51,87 @@ func formatCLIParamValue(v any) string {
 		return fmt.Sprintf("%v", v)
 	}
 }
+func decodeStdinJSON(data []byte, dest any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(dest); err != nil {
+		return err
+	}
+	if dec.More() {
+		return fmt.Errorf("invalid character after top-level value")
+	}
+	return nil
+}
 
-// json.Marshal makes a Go int equal a JSON number and ignores object key order.
+// UseNumber keeps integer text exact. Marshal matches objects, strings, and
+// floats that round-trip; the rational compare matches 1 with 1.0 and a Go
+// int with a JSON integer past the float64 mantissa.
 func stdinBodyValuesEqual(a, b any) bool {
 	ab, aErr := json.Marshal(a)
 	bb, bErr := json.Marshal(b)
-	if aErr != nil || bErr != nil {
-		return false
+	if aErr == nil && bErr == nil && bytes.Equal(ab, bb) {
+		return true
 	}
-	return bytes.Equal(ab, bb)
+	ar, aok := stdinBodyRat(a)
+	br, bok := stdinBodyRat(b)
+	return aok && bok && ar.Cmp(br) == 0
+}
+
+func stdinBodyRat(v any) (*big.Rat, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		return stdinBodyRatFromText(n.String())
+	case float64:
+		r := new(big.Rat)
+		if r.SetFloat64(n) == nil {
+			return nil, false
+		}
+		return r, true
+	case float32:
+		r := new(big.Rat)
+		if r.SetFloat64(float64(n)) == nil {
+			return nil, false
+		}
+		return r, true
+	case int:
+		return new(big.Rat).SetInt64(int64(n)), true
+	case int8:
+		return new(big.Rat).SetInt64(int64(n)), true
+	case int16:
+		return new(big.Rat).SetInt64(int64(n)), true
+	case int32:
+		return new(big.Rat).SetInt64(int64(n)), true
+	case int64:
+		return new(big.Rat).SetInt64(n), true
+	case uint:
+		return new(big.Rat).SetUint64(uint64(n)), true
+	case uint8:
+		return new(big.Rat).SetUint64(uint64(n)), true
+	case uint16:
+		return new(big.Rat).SetUint64(uint64(n)), true
+	case uint32:
+		return new(big.Rat).SetUint64(uint64(n)), true
+	case uint64:
+		return new(big.Rat).SetUint64(n), true
+	default:
+		return nil, false
+	}
+}
+
+func stdinBodyRatFromText(s string) (*big.Rat, bool) {
+	if r, ok := new(big.Rat).SetString(s); ok {
+		return r, true
+	}
+	prec := uint(len(s)*4 + 64)
+	f, _, err := big.ParseFloat(s, 10, prec, big.ToNearestEven)
+	if err != nil {
+		return nil, false
+	}
+	r, acc := f.Rat(nil)
+	if acc != big.Exact {
+		return nil, false
+	}
+	return r, true
 }
 
 func stdinBodySet(parent map[string]any, key, keyPath, flag string, value any) error {

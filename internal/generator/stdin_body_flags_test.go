@@ -218,6 +218,9 @@ func stdinHome(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
 	t.Setenv("XDG_STATE_HOME", filepath.Join(home, ".local", "state"))
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	t.Setenv("PRINTING_PRESS_VERIFY", "")
+	t.Setenv("PRINTING_PRESS_VERIFY_LIVE_HTTP", "")
+	t.Setenv("PRINTING_PRESS_DOGFOOD", "")
 }
 
 func stdinReplace(t *testing.T, data string) func() {
@@ -567,6 +570,42 @@ func TestStdinRawRefusesBodyFlags(t *testing.T) {
 	if promoted.calls != 0 || !strings.Contains(promoted.err.Error(), "--note") {
 		t.Fatalf("promoted err=%v calls=%d", promoted.err, promoted.calls)
 	}
+
+	fileDash := runStdin(t, "raw-bytes", "blobs", "upload", "--file", "-", "--note", "why")
+	requireUsage(t, fileDash.err)
+	if fileDash.calls != 0 || !strings.Contains(fileDash.err.Error(), "--note") || !strings.Contains(fileDash.err.Error(), "raw request body") {
+		t.Fatalf("file dash err=%v calls=%d", fileDash.err, fileDash.calls)
+	}
+
+	promotedFile := runStdin(t, "manifest", "manifests", "--file", "-", "--note", "why")
+	requireUsage(t, promotedFile.err)
+	if promotedFile.calls != 0 || !strings.Contains(promotedFile.err.Error(), "--note") {
+		t.Fatalf("promoted file dash err=%v calls=%d", promotedFile.err, promotedFile.calls)
+	}
+}
+
+func TestStdinLargeIntegerMatchesFlag(t *testing.T) {
+	const digits = "9007199254740993"
+	got := runStdin(t, ` + "`" + `{"count":9007199254740993}` + "`" + `,
+		"records", "update", "rec-1", "--stdin", "--count", digits)
+	if got.err != nil {
+		t.Fatalf("execute: %v", got.err)
+	}
+	if !strings.Contains(string(got.body), digits) {
+		t.Fatalf("body = %s", got.body)
+	}
+
+	one := runStdin(t, ` + "`" + `{"count":1.0}` + "`" + `, "records", "update", "rec-1", "--stdin", "--count", "1")
+	if one.err != nil {
+		t.Fatalf("1.0: %v", one.err)
+	}
+
+	conflict := runStdin(t, ` + "`" + `{"count":9007199254740993}` + "`" + `,
+		"records", "update", "rec-1", "--stdin", "--count", "1")
+	requireUsage(t, conflict.err)
+	if conflict.calls != 0 {
+		t.Fatalf("conflict calls = %d", conflict.calls)
+	}
 }
 
 func TestStdinHelpDescribesMergeAndRefusal(t *testing.T) {
@@ -603,6 +642,13 @@ func TestStdinHelpDescribesMergeAndRefusal(t *testing.T) {
 func TestStdinBodyHelpers(t *testing.T) {
 	if !stdinBodyValuesEqual(3, float64(3)) || stdinBodyValuesEqual("3", float64(3)) {
 		t.Fatal("numeric equality")
+	}
+	large := int64(9007199254740993)
+	if !stdinBodyValuesEqual(json.Number("9007199254740993"), large) || !stdinBodyValuesEqual(json.Number("1.0"), 1) || !stdinBodyValuesEqual(json.Number("1e2"), 100) || !stdinBodyValuesEqual(json.Number("0.1"), 0.1) {
+		t.Fatal("exact JSON numbers")
+	}
+	if stdinBodyValuesEqual(json.Number("9007199254740993"), 1) {
+		t.Fatal("different integers compared equal")
 	}
 	parent := map[string]any{"comment": "why"}
 	if err := stdinBodySet(parent, "comment", "comment", "comment", "why"); err != nil {
@@ -652,7 +698,7 @@ func TestStdinBodyHelpers(t *testing.T) {
 }
 `
 	require.NoError(t, os.WriteFile(filepath.Join(outputDir, "internal", "cli", "stdin_body_flags_test.go"), []byte(behaviorTest), 0o644))
-	runGoCommand(t, outputDir, "test", "./internal/cli", "-run", "TestStdin", "-count=1")
+	runGoCommandWithEnv(t, outputDir, clearedHarnessEnv(), "test", "./internal/cli", "-run", "TestStdin", "-count=1")
 	requireGeneratedCompiles(t, outputDir)
 }
 
