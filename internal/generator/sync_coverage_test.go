@@ -14,8 +14,11 @@ import (
 // contract: each checkpoint records the sync run that wrote it and the
 // filters that narrowed it, an incremental walk cannot clear a filtered
 // record, every writer that does not keep the record resets it to unknown,
-// and an empty parent stamps its dependent complete only when that emptiness
-// is proven by this run.
+// an empty parent stamps its dependent complete only when that emptiness
+// is proven by this run, a narrowing spec default counts as a filter, a
+// dependent covers no more than its parent checkpoint, a walk that lost its
+// checkpoint to another run does not stamp it, and a --latest-only head
+// refresh keeps the filter record.
 func TestSyncCoverageRecord(t *testing.T) {
 	t.Parallel()
 
@@ -57,6 +60,34 @@ func TestSyncCoverageRecord(t *testing.T) {
 				},
 			},
 		},
+		"orders": {
+			Endpoints: map[string]spec.Endpoint{
+				"list": {
+					Method:     "GET",
+					Path:       "/orders",
+					Response:   spec.ResponseDef{Type: "array", Item: "Order"},
+					Pagination: &spec.Pagination{CursorParam: "after", LimitParam: "limit"},
+					IDField:    "id",
+					Params: []spec.Param{
+						{Name: "status", In: "query", Type: "string", Default: "open", Enum: []string{"open", "closed"}},
+					},
+				},
+			},
+		},
+		"notes": {
+			Endpoints: map[string]spec.Endpoint{
+				"list": {
+					Method:     "GET",
+					Path:       "/notes",
+					Response:   spec.ResponseDef{Type: "array", Item: "Note"},
+					Pagination: &spec.Pagination{CursorParam: "after", LimitParam: "limit"},
+					IDField:    "id",
+					Params: []spec.Param{
+						{Name: "order_by", In: "query", Type: "string", Default: "created"},
+					},
+				},
+			},
+		},
 		"modules": {
 			Endpoints: map[string]spec.Endpoint{
 				"list": {
@@ -73,6 +104,8 @@ func TestSyncCoverageRecord(t *testing.T) {
 		"Client":  {Fields: []spec.TypeField{{Name: "id", Type: "string"}, {Name: "name", Type: "string"}}},
 		"Project": {Fields: []spec.TypeField{{Name: "id", Type: "string"}, {Name: "name", Type: "string"}}},
 		"Module":  {Fields: []spec.TypeField{{Name: "id", Type: "string"}, {Name: "name", Type: "string"}}},
+		"Order":   {Fields: []spec.TypeField{{Name: "id", Type: "string"}, {Name: "name", Type: "string"}}},
+		"Note":    {Fields: []spec.TypeField{{Name: "id", Type: "string"}, {Name: "name", Type: "string"}}},
 	}
 
 	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
@@ -82,10 +115,10 @@ func TestSyncCoverageRecord(t *testing.T) {
 	require.NoError(t, err)
 	syncSrc, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "sync.go"))
 	require.NoError(t, err)
-	for _, needle := range []string{"sync_run_id TEXT", "filters_hash TEXT", "func (s *Store) SyncCoverage(", "func (s *Store) StartSyncAttemptInScope("} {
+	for _, needle := range []string{"sync_run_id TEXT", "filters_hash TEXT", "func (s *Store) SyncCoverage(", "func (s *Store) StartSyncAttemptInScope(", "var ErrSyncCheckpointSuperseded", "func (s *Store) SaveSyncStateAtInRun(", "func (s *Store) ResetSyncHeadIfCurrent("} {
 		require.Contains(t, string(storeSrc), needle)
 	}
-	for _, needle := range []string{"beginSyncRun()", "func syncFiltersHash(", "func syncStampEmptyParentChild(", "db.StartSyncAttemptInScope(resource, scopeKey,", "db.StartSyncAttemptInScope(dep.Name, scopeKey,"} {
+	for _, needle := range []string{"beginSyncRun()", "func syncFiltersHash(", "func syncStampEmptyParentChild(", "db.StartSyncAttemptInScope(resource, scopeKey,", "db.StartSyncAttemptInScope(dep.Name, scopeKey,", "func syncDependentRecordedFiltersHash(", "db.ResetSyncHeadIfCurrent(resource, scopeKey)"} {
 		require.Contains(t, string(syncSrc), needle)
 	}
 
@@ -96,6 +129,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -181,8 +219,13 @@ func covModules(t *testing.T) dependentResourceDef {
 
 func covDep(t *testing.T, c *covClient, db *store.Store, params *syncUserParams) {
 	t.Helper()
+	covDepRun(t, c, db, params, false)
+}
+
+func covDepRun(t *testing.T, c *covClient, db *store.Store, params *syncUserParams, latestOnly bool) {
+	t.Helper()
 	var buf bytes.Buffer
-	res := syncDependentResource(context.Background(), c, db, covModules(t), "", true, 0, false, false, "", params, &buf, 1)
+	res := syncDependentResource(context.Background(), c, db, covModules(t), "", true, 0, latestOnly, false, "", params, &buf, 1)
 	if res.Err != nil || res.Warn != nil {
 		t.Fatalf("sync modules err=%v warn=%v events=%s", res.Err, res.Warn, buf.String())
 	}
@@ -351,6 +394,10 @@ func TestWritersResetRecord(t *testing.T) {
 		"SaveSyncState":     func(db *store.Store) error { return db.SaveSyncState("clients", "", 1) },
 		"SaveSyncProgress":  func(db *store.Store) error { return db.SaveSyncProgress("clients", "cur", 1) },
 		"SaveSyncCursor":    func(db *store.Store) error { return db.SaveSyncCursor("clients", "cur") },
+		"SaveSyncStateAtInScope": func(db *store.Store) error {
+			return db.SaveSyncStateAtInScope("clients", "", "", 1, time.Now().UTC())
+		},
+		"SaveSyncProgressInScope": func(db *store.Store) error { return db.SaveSyncProgressInScope("clients", "", "cur", 1) },
 	} {
 		beginSyncRun()
 		db := covDB(t)
@@ -497,12 +544,291 @@ func TestEmptyParentStampsProvenChild(t *testing.T) {
 		}
 	}
 }
+
+func TestNarrowingDefaultIsAFilter(t *testing.T) {
+	beginSyncRun()
+	db := covDB(t)
+	c := &covClient{body: func(string, map[string]string) json.RawMessage { return covItems("o1") }}
+	covFlat(t, c, db, "orders", "", true, nil)
+	if len(c.calls) == 0 || c.calls[0].params["status"] != "open" {
+		t.Fatalf("orders walk did not send the status=open default: %+v", c.calls)
+	}
+	if cov := covOf(t, db, "orders", ""); !cov.Known || !cov.Complete || !cov.Filtered {
+		t.Fatalf("walk narrowed by a history-hiding default = %+v, want known complete filtered", cov)
+	}
+	def := syncFiltersHash("orders", false, "", "", nil)
+	over := syncFiltersHash("orders", false, "", "", &syncUserParams{perResource: map[string]map[string]string{"orders": {"status": "closed"}}})
+	if def == "" || over == "" || def == over {
+		t.Fatalf("default hash %q, override hash %q: an override replaces the default entry", def, over)
+	}
+
+	// A default nothing classifies as narrowing (here a sort key) is not a filter.
+	db = covDB(t)
+	c = &covClient{body: func(string, map[string]string) json.RawMessage { return covItems("n1") }}
+	covFlat(t, c, db, "notes", "", true, nil)
+	if len(c.calls) == 0 || c.calls[0].params["order_by"] != "created" {
+		t.Fatalf("notes walk did not send its default: %+v", c.calls)
+	}
+	if cov := covOf(t, db, "notes", ""); !cov.Known || !cov.Complete || cov.Filtered {
+		t.Fatalf("walk with an unclassified default = %+v, want known complete unfiltered", cov)
+	}
+}
+
+func TestDependentRecordsParentCoverage(t *testing.T) {
+	newClient := func() *covClient {
+		return &covClient{body: func(path string, _ map[string]string) json.RawMessage {
+			if strings.Contains(path, "/modules") {
+				return covItems("m1")
+			}
+			return covItems("p1")
+		}}
+	}
+
+	t.Run("complete unfiltered parent from an earlier run", func(t *testing.T) {
+		beginSyncRun()
+		db, c := covDB(t), newClient()
+		covFlat(t, c, db, "projects", "", true, nil)
+		run := beginSyncRun()
+		covDep(t, c, db, nil)
+		if child := covOf(t, db, "modules", ""); !child.Known || !child.Complete || child.Filtered || child.RunID != run {
+			t.Fatalf("child = %+v, want known complete unfiltered run %s", child, run)
+		}
+	})
+	t.Run("filtered parent", func(t *testing.T) {
+		beginSyncRun()
+		db, c := covDB(t), newClient()
+		covFlat(t, c, db, "projects", "", true, &syncUserParams{flatGlobal: map[string]string{"statuses": "Online"}})
+		covDep(t, c, db, nil)
+		child := covOf(t, db, "modules", "")
+		if !child.Known || !child.Complete || !child.Filtered {
+			t.Fatalf("child of a filtered parent = %+v, want filtered", child)
+		}
+		_, parentHash := covColumns(t, db, "projects")
+		if _, hash := covColumns(t, db, "modules"); hash.String == parentHash.String {
+			t.Fatalf("child copied the parent hash %q instead of deriving one", hash.String)
+		}
+	})
+	t.Run("incomplete parent", func(t *testing.T) {
+		beginSyncRun()
+		db, c := covDB(t), newClient()
+		covFlat(t, c, db, "projects", "", true, nil)
+		if err := db.MarkSyncAttemptIncompleteIfCurrent("projects", ""); err != nil {
+			t.Fatal(err)
+		}
+		covDep(t, c, db, nil)
+		if child := covOf(t, db, "modules", ""); !child.Known || !child.Filtered {
+			t.Fatalf("child of an incomplete parent = %+v, want filtered", child)
+		}
+	})
+	t.Run("unknown parent", func(t *testing.T) {
+		beginSyncRun()
+		db, c := covDB(t), newClient()
+		covFlat(t, c, db, "projects", "", true, nil)
+		if err := db.SaveSyncStateAt("projects", "", 1, time.Now().UTC()); err != nil {
+			t.Fatal(err)
+		}
+		covDep(t, c, db, nil)
+		if child := covOf(t, db, "modules", ""); child.Known || child.Complete {
+			t.Fatalf("child of an unknown parent = %+v, want unknown", child)
+		}
+	})
+	t.Run("child filters win", func(t *testing.T) {
+		beginSyncRun()
+		db, c := covDB(t), newClient()
+		covFlat(t, c, db, "projects", "", true, nil)
+		params := &syncUserParams{perResource: map[string]map[string]string{"modules": {"status": "Online"}}}
+		covDep(t, c, db, params)
+		if _, hash := covColumns(t, db, "modules"); hash.String != syncFiltersHash("modules", true, "", "", params) {
+			t.Fatalf("child hash %q, want its own filters", hash.String)
+		}
+	})
+	t.Run("latest-only keeps an unknown record", func(t *testing.T) {
+		beginSyncRun()
+		db, c := covDB(t), newClient()
+		covFlat(t, c, db, "projects", "", true, nil)
+		covDep(t, c, db, nil)
+		if err := db.SaveSyncStateAt("modules", "", 1, time.Now().UTC()); err != nil {
+			t.Fatal(err)
+		}
+		covDepRun(t, c, db, nil, true)
+		if child := covOf(t, db, "modules", ""); child.Known {
+			t.Fatalf("head refresh upgraded an unknown record: %+v", child)
+		}
+	})
+	t.Run("latest-only carries the stored record", func(t *testing.T) {
+		beginSyncRun()
+		db, c := covDB(t), newClient()
+		covFlat(t, c, db, "projects", "", true, nil)
+		covDep(t, c, db, nil)
+		// A head refresh leaves a multi-page parent incomplete; that alone
+		// must not mark the child filtered.
+		if err := db.MarkSyncAttemptIncompleteIfCurrent("projects", ""); err != nil {
+			t.Fatal(err)
+		}
+		covDepRun(t, c, db, nil, true)
+		if child := covOf(t, db, "modules", ""); !child.Known || child.Filtered {
+			t.Fatalf("head refresh after a full walk = %+v, want the stored unfiltered record", child)
+		}
+	})
+	t.Run("latest-only keeps a filtered record", func(t *testing.T) {
+		beginSyncRun()
+		db, c := covDB(t), newClient()
+		covFlat(t, c, db, "projects", "", true, nil)
+		covDep(t, c, db, &syncUserParams{perResource: map[string]map[string]string{"modules": {"status": "Online"}}})
+		covDepRun(t, c, db, nil, true)
+		if child := covOf(t, db, "modules", ""); !child.Known || !child.Filtered {
+			t.Fatalf("head refresh after a filtered walk = %+v, want filtered", child)
+		}
+	})
+}
+
+func TestSupersededCheckpointIsNotStamped(t *testing.T) {
+	takeovers := map[string]func(db *store.Store, resource string) error{
+		"another run": func(db *store.Store, resource string) error {
+			return db.StartSyncAttemptInScope(resource, "", "", 0, "other-run", "sha256:other", true)
+		},
+		"a writer that does not track runs": func(db *store.Store, resource string) error {
+			return db.ClearSyncScopeIfCurrent(resource, "")
+		},
+	}
+	check := func(t *testing.T, name string, db *store.Store, resource string, res syncResult, events string) {
+		t.Helper()
+		if res.Err != nil || res.Warn == nil || !strings.Contains(res.Warn.Error(), "another sync run") {
+			t.Fatalf("%s: err=%v warn=%v, want a takeover warning", name, res.Err, res.Warn)
+		}
+		if !strings.Contains(events, "checkpoint_superseded") {
+			t.Fatalf("%s: events = %s", name, events)
+		}
+		var complete int
+		if err := db.DB().QueryRow("SELECT last_attempt_complete FROM sync_state WHERE resource_type = ?", resource).Scan(&complete); err != nil {
+			t.Fatal(err)
+		}
+		if complete != 0 {
+			t.Fatalf("%s: the walk stamped a checkpoint it no longer owns", name)
+		}
+		run, hash := covColumns(t, db, resource)
+		if strings.HasSuffix(name, "another run") && (run.String != "other-run" || hash.String != "sha256:other") {
+			t.Fatalf("%s: the newer record was overwritten: run=%+v hash=%+v", name, run, hash)
+		}
+	}
+	for name, take := range takeovers {
+		beginSyncRun()
+		db := covDB(t)
+		taken := false
+		c := &covClient{body: func(string, map[string]string) json.RawMessage {
+			if !taken {
+				taken = true
+				if err := take(db, "clients"); err != nil {
+					t.Errorf("takeover: %v", err)
+				}
+			}
+			return covItems("a", "b")
+		}}
+		var buf bytes.Buffer
+		res := syncResource(context.Background(), c, db, "clients", "", true, 0, false, false, "", nil, &buf)
+		check(t, "flat "+name, db, "clients", res, buf.String())
+		if n, err := db.Count("clients"); err != nil || n != 2 {
+			t.Fatalf("flat %s: stored %d rows (err %v), want the fetched rows kept", name, n, err)
+		}
+
+		beginSyncRun()
+		depDB := covDB(t)
+		depTaken := false
+		dc := &covClient{body: func(path string, _ map[string]string) json.RawMessage {
+			if !strings.Contains(path, "/modules") {
+				return covItems("p1")
+			}
+			if !depTaken {
+				depTaken = true
+				if err := take(depDB, "modules"); err != nil {
+					t.Errorf("takeover: %v", err)
+				}
+			}
+			return covItems("m1")
+		}}
+		covFlat(t, dc, depDB, "projects", "", true, nil)
+		buf.Reset()
+		res = syncDependentResource(context.Background(), dc, depDB, covModules(t), "", true, 0, false, false, "", nil, &buf, 1)
+		check(t, "dependent "+name, depDB, "modules", res, buf.String())
+	}
+
+	beginSyncRun()
+	db := covDB(t)
+	covFlat(t, &covClient{body: func(string, map[string]string) json.RawMessage { return covItems("a") }}, db, "clients", "", true, nil)
+	run, _ := covColumns(t, db, "clients")
+	if err := db.SaveSyncStateAtInRun("clients", "", "not-the-run", "", 1, time.Now().UTC()); !errors.Is(err, store.ErrSyncCheckpointSuperseded) {
+		t.Fatalf("write from another run = %v, want ErrSyncCheckpointSuperseded", err)
+	}
+	if err := db.SaveSyncProgressInRun("clients", "template:server=b", run.String, "", 1); err == nil || errors.Is(err, store.ErrSyncCheckpointSuperseded) {
+		t.Fatalf("write for a rebound scope = %v, want the scope-changed error", err)
+	}
+	if err := db.SaveSyncProgressInRun("clients", "", run.String, "cur", 1); err != nil {
+		t.Fatalf("owner write = %v", err)
+	}
+}
+
+func TestHeadRefreshKeepsRecord(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, "[{\"id\":\"one\",\"name\":\"one\"}]")
+	}))
+	defer server.Close()
+	t.Setenv("COVERAGE_BASE_URL", server.URL)
+
+	runSync := func(t *testing.T, dbPath string, args ...string) {
+		t.Helper()
+		cmd := newSyncCmd(&rootFlags{configPath: filepath.Join(t.TempDir(), "config.toml"), timeout: 5 * time.Second})
+		var stdout bytes.Buffer
+		cmd.SetOut(&stdout)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs(append([]string{"--db", dbPath, "--resources", "clients"}, args...))
+		devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer devNull.Close()
+		oldStderr, oldHuman := os.Stderr, humanFriendly
+		os.Stderr, humanFriendly = devNull, false
+		err = cmd.Execute()
+		os.Stderr, humanFriendly = oldStderr, oldHuman
+		if err != nil {
+			t.Fatalf("sync %v: %v (%s)", args, err, stdout.String())
+		}
+	}
+	coverage := func(t *testing.T, dbPath string) store.SyncCoverage {
+		t.Helper()
+		db, err := store.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var scope string
+		if err := db.DB().QueryRow("SELECT scope_key FROM sync_state WHERE resource_type = 'clients'").Scan(&scope); err != nil {
+			t.Fatal(err)
+		}
+		return covOf(t, db, "clients", scope)
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "unfiltered.db")
+	runSync(t, dbPath, "--full")
+	runSync(t, dbPath, "--latest-only")
+	if cov := coverage(t, dbPath); !cov.Known || cov.Filtered {
+		t.Fatalf("head refresh after an unfiltered full walk = %+v, want known unfiltered", cov)
+	}
+
+	dbPath = filepath.Join(t.TempDir(), "filtered.db")
+	runSync(t, dbPath, "--full", "--param", "statuses=Online")
+	runSync(t, dbPath, "--latest-only")
+	if cov := coverage(t, dbPath); !cov.Known || !cov.Filtered {
+		t.Fatalf("head refresh after a filtered walk = %+v, want known filtered", cov)
+	}
+}
 `
 	require.NoError(t, os.WriteFile(filepath.Join(outputDir, "internal", "cli", "sync_coverage_test.go"), []byte(inlineTest), 0o644))
 	requireGeneratedCompiles(t, outputDir)
-	out, err := runGoCommandOutput(t, outputDir, "test", "-count=1", "-v", "-run", "Test(CoverageRecordsRunAndFilters|FilteredThenIncrementalStaysFiltered|IncrementalKeepsUnknownRecord|RecordedFiltersHashRule|WritersResetRecord|LegacyStoreReadsUnknown|ParentAndChildShareRun|EmptyParentStampsProvenChild)$", "./internal/cli")
+	out, err := runGoCommandOutput(t, outputDir, "test", "-count=1", "-v", "-run", "Test(CoverageRecordsRunAndFilters|FilteredThenIncrementalStaysFiltered|IncrementalKeepsUnknownRecord|RecordedFiltersHashRule|WritersResetRecord|LegacyStoreReadsUnknown|ParentAndChildShareRun|EmptyParentStampsProvenChild|NarrowingDefaultIsAFilter|DependentRecordsParentCoverage|SupersededCheckpointIsNotStamped|HeadRefreshKeepsRecord)$", "./internal/cli")
 	require.NoError(t, err, out)
-	for _, name := range []string{"CoverageRecordsRunAndFilters", "FilteredThenIncrementalStaysFiltered", "IncrementalKeepsUnknownRecord", "RecordedFiltersHashRule", "WritersResetRecord", "LegacyStoreReadsUnknown", "ParentAndChildShareRun", "EmptyParentStampsProvenChild"} {
+	for _, name := range []string{"CoverageRecordsRunAndFilters", "FilteredThenIncrementalStaysFiltered", "IncrementalKeepsUnknownRecord", "RecordedFiltersHashRule", "WritersResetRecord", "LegacyStoreReadsUnknown", "ParentAndChildShareRun", "EmptyParentStampsProvenChild", "NarrowingDefaultIsAFilter", "DependentRecordsParentCoverage", "SupersededCheckpointIsNotStamped", "HeadRefreshKeepsRecord"} {
 		require.Contains(t, out, "--- PASS: Test"+name, out)
 	}
 }

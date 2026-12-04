@@ -240,12 +240,14 @@ Resource scoping:
 					// the goal of --latest-only is "refresh the top" not
 					// "resume from wherever I left off". Clear the watermark too,
 					// so the head request does not inherit an old incremental window.
+					// Unlike --full, keep the filter record: a head refresh adds
+					// to the mirror, so its walk carries that record forward.
 					// Skip under --dry-run:
 					// a preview must not mutate sync-state (issue #2935).
 					if !c.DryRun {
 						for _, resource := range resources {
 							scopeKey := syncCheckpointScope(resource, false, userParams, syncClientTemplateVars(c), syncActivePathContext())
-							if err := db.ClearSyncScopeIfCurrent(resource, scopeKey); err != nil {
+							if err := db.ResetSyncHeadIfCurrent(resource, scopeKey); err != nil {
 								return fmt.Errorf("clearing sync state for %s: %w", resource, err)
 							}
 						}
@@ -596,6 +598,8 @@ func syncResource(ctx context.Context, c interface {
 	// prove more coverage than that walk recorded.
 	watermarkSince := sinceTS == "" && effectiveSince != ""
 	fromScratch := existingCursor == "" && !watermarkSince && !latestOnly
+	// Every checkpoint write after the attempt starts is owned by this run.
+	runID := currentSyncRunID()
 	ownFilters := syncFiltersHash(resource, false, sinceTS, "", userParams)
 	storedFilters, storedFiltersKnown := "", false
 	recordedFilters, recordedFiltersKnown := "", false
@@ -625,7 +629,7 @@ func syncResource(ctx context.Context, c interface {
 			return syncResult{Resource: resource, Err: stateErr, Duration: time.Since(started)}
 		}
 		recordedFilters, recordedFiltersKnown = syncRecordedFiltersHash(ownFilters, fromScratch, storedFilters, storedFiltersKnown)
-		if err := db.StartSyncAttemptInScope(resource, scopeKey, persistedCursor, existingCount, currentSyncRunID(), recordedFilters, recordedFiltersKnown); err != nil {
+		if err := db.StartSyncAttemptInScope(resource, scopeKey, persistedCursor, existingCount, runID, recordedFilters, recordedFiltersKnown); err != nil {
 			return syncResult{Resource: resource, Err: fmt.Errorf("saving sync progress for %s: starting attempt: %w", resource, err), Duration: time.Since(started)}
 		}
 	}
@@ -1036,7 +1040,10 @@ func syncResource(ctx context.Context, c interface {
 		}
 
 		// Save cursor after each page for resumability
-		if err := db.SaveSyncProgressInScope(resource, scopeKey, nextCursor, totalCount); err != nil {
+		if err := db.SaveSyncProgressInRun(resource, scopeKey, runID, nextCursor, totalCount); err != nil {
+			if errors.Is(err, store.ErrSyncCheckpointSuperseded) {
+				return syncCheckpointSupersededResult(resource, totalCount, started, syncEvents)
+			}
 			return syncResult{Resource: resource, Count: totalCount, Err: fmt.Errorf("saving sync progress for %s: %w", resource, err), Duration: time.Since(started)}
 		}
 
@@ -1134,7 +1141,7 @@ func syncResource(ctx context.Context, c interface {
 	// Integrity verdicts must precede completion persistence. Otherwise a
 	// run can advance its watermark and only then report that no rows landed.
 	if consumedTotal > 0 && totalCount == 0 {
-		if err := db.SaveSyncProgressInScope(resource, scopeKey, finalCursor, cachedCount); err != nil {
+		if err := db.SaveSyncProgressInRun(resource, scopeKey, runID, finalCursor, cachedCount); err != nil && !errors.Is(err, store.ErrSyncCheckpointSuperseded) {
 			return syncResult{Resource: resource, Count: 0, Err: fmt.Errorf("saving incomplete sync progress for %s: %w", resource, err), Duration: time.Since(started)}
 		}
 		if extractFailureTotal < consumedTotal {
@@ -1172,15 +1179,18 @@ func syncResource(ctx context.Context, c interface {
 		// A page cap stamps the watermark without walking every page, so
 		// this walk adds to the earlier record instead of replacing it.
 		if h, known := syncRecordedFiltersHash(ownFilters, false, storedFilters, storedFiltersKnown); h != recordedFilters || known != recordedFiltersKnown {
-			stateErr = db.SetSyncFiltersHashInScope(resource, scopeKey, h, known)
+			stateErr = db.SetSyncFiltersHashInRun(resource, scopeKey, runID, h, known)
 		}
 	}
 	if stateErr == nil {
 		if watermark.IsZero() {
-			stateErr = db.SaveSyncProgressInScope(resource, scopeKey, finalCursor, cachedCount)
+			stateErr = db.SaveSyncProgressInRun(resource, scopeKey, runID, finalCursor, cachedCount)
 		} else {
-			stateErr = db.SaveSyncStateAtInScope(resource, scopeKey, finalCursor, cachedCount, watermark)
+			stateErr = db.SaveSyncStateAtInRun(resource, scopeKey, runID, finalCursor, cachedCount, watermark)
 		}
+	}
+	if errors.Is(stateErr, store.ErrSyncCheckpointSuperseded) {
+		return syncCheckpointSupersededResult(resource, cachedCount, started, syncEvents)
 	}
 	if stateErr != nil {
 		return syncResult{Resource: resource, Count: cachedCount, Err: fmt.Errorf("saving sync state for %s: %w", resource, stateErr), Duration: time.Since(started)}
@@ -3623,19 +3633,17 @@ func syncDependentResource(ctx context.Context, c interface {
 	// Bind only once a parent will be requested. An empty or failed parent
 	// lookup must not reset another tenant's cursor.
 	scopeKey := syncCheckpointScope(dep.Name, true, userParams, syncClientTemplateVars(c), syncActivePathContext())
+	runID := currentSyncRunID()
 	if preview, ok := c.(interface{ IsDryRun() bool }); !ok || !preview.IsDryRun() {
 		cursor, _, count, err := db.BindSyncScope(dep.Name, scopeKey)
 		if err != nil {
 			return syncResult{Resource: dep.Name, Err: err, Duration: time.Since(started)}
 		}
-		// Dependent walks re-request every parent and never resume from a
-		// watermark, so only --latest-only keeps the earlier filter record.
-		storedFilters, storedFiltersKnown, err := db.StoredSyncFiltersHash(dep.Name, scopeKey)
+		filters, filtersKnown, err := syncDependentRecordedFiltersHash(c, db, dep, scopeKey, sinceTS, "", latestOnly, userParams)
 		if err != nil {
 			return syncResult{Resource: dep.Name, Err: err, Duration: time.Since(started)}
 		}
-		filters, filtersKnown := syncRecordedFiltersHash(syncFiltersHash(dep.Name, true, sinceTS, "", userParams), !latestOnly, storedFilters, storedFiltersKnown)
-		if err := db.StartSyncAttemptInScope(dep.Name, scopeKey, cursor, count, currentSyncRunID(), filters, filtersKnown); err != nil {
+		if err := db.StartSyncAttemptInScope(dep.Name, scopeKey, cursor, count, runID, filters, filtersKnown); err != nil {
 			return syncResult{Resource: dep.Name, Err: fmt.Errorf("saving sync progress for %s: starting attempt: %w", dep.Name, err), Duration: time.Since(started)}
 		}
 	}
@@ -3817,7 +3825,7 @@ func syncDependentResource(ctx context.Context, c interface {
 		// writes still have to fail the run when --strict is off.
 		integrityFailure := integrityFailedParents > 0
 		if preview, ok := c.(interface{ IsDryRun() bool }); !ok || !preview.IsDryRun() {
-			if err := db.SaveSyncProgressInScope(dep.Name, scopeKey, "", totalCount); err != nil {
+			if err := db.SaveSyncProgressInRun(dep.Name, scopeKey, runID, "", totalCount); err != nil && !errors.Is(err, store.ErrSyncCheckpointSuperseded) {
 				return syncResult{Resource: dep.Name, Count: totalCount, Err: fmt.Errorf("saving incomplete sync progress for %s: %w", dep.Name, err), IntegrityFailure: integrityFailure, Duration: time.Since(started)}
 			}
 		}
@@ -3841,7 +3849,7 @@ func syncDependentResource(ctx context.Context, c interface {
 		}
 	}
 	if failedParents > 0 {
-		if err := db.SaveSyncProgressInScope(dep.Name, scopeKey, "", totalCount); err != nil {
+		if err := db.SaveSyncProgressInRun(dep.Name, scopeKey, runID, "", totalCount); err != nil && !errors.Is(err, store.ErrSyncCheckpointSuperseded) {
 			return syncResult{Resource: dep.Name, Count: totalCount, Err: fmt.Errorf("saving incomplete sync progress for %s: %w", dep.Name, err), Duration: time.Since(started)}
 		}
 		failure := fmt.Errorf("%s failed to store data for %d of %d parents: %w", dep.Name, failedParents, len(parentRows), firstFailure)
@@ -3854,7 +3862,7 @@ func syncDependentResource(ctx context.Context, c interface {
 		return syncResult{Resource: dep.Name, Count: totalCount, Warn: failure, Duration: time.Since(started)}
 	}
 	if depConsumedTotal > 0 && totalCount == 0 {
-		if err := db.SaveSyncProgressInScope(dep.Name, scopeKey, "", 0); err != nil {
+		if err := db.SaveSyncProgressInRun(dep.Name, scopeKey, runID, "", 0); err != nil && !errors.Is(err, store.ErrSyncCheckpointSuperseded) {
 			return syncResult{Resource: dep.Name, Err: fmt.Errorf("saving incomplete sync progress for %s: %w", dep.Name, err), Duration: time.Since(started)}
 		}
 		if depExtractFailureTotal < depConsumedTotal {
@@ -3889,9 +3897,12 @@ func syncDependentResource(ctx context.Context, c interface {
 	}
 	var stateErr error
 	if attemptComplete {
-		stateErr = db.SaveSyncStateInScope(dep.Name, scopeKey, "", totalCount)
+		stateErr = db.SaveSyncStateInRun(dep.Name, scopeKey, runID, "", totalCount)
 	} else {
-		stateErr = db.SaveSyncProgressInScope(dep.Name, scopeKey, "", totalCount)
+		stateErr = db.SaveSyncProgressInRun(dep.Name, scopeKey, runID, "", totalCount)
+	}
+	if errors.Is(stateErr, store.ErrSyncCheckpointSuperseded) {
+		return syncCheckpointSupersededResult(dep.Name, totalCount, started, syncEvents)
 	}
 	if stateErr != nil {
 		return syncResult{Resource: dep.Name, Count: totalCount, Err: fmt.Errorf("saving sync state for %s: %w", dep.Name, stateErr), Duration: time.Since(started)}
@@ -4091,13 +4102,36 @@ func currentSyncRunID() string {
 	return syncRunState.id
 }
 
+// syncCheckpointSupersededResult reports a walk whose checkpoint another
+// sync run took over after the walk started. The rows it fetched are stored;
+// only its checkpoint write was skipped, so the newer run's record stands.
+// That is a warning, not a failure.
+func syncCheckpointSupersededResult(resource string, count int, started time.Time, syncEvents io.Writer) syncResult {
+	if !humanFriendly {
+		fmt.Fprintf(syncEvents, `{"event":"sync_warning","resource":"%s","reason":"checkpoint_superseded","total":%d}`+"\n", resource, count)
+	}
+	return syncResult{
+		Resource: resource,
+		Count:    count,
+		Warn:     fmt.Errorf("%s: another sync run took over the checkpoint; %d rows stored, checkpoint left to that run", resource, count),
+		Duration: time.Since(started),
+	}
+}
+
 // syncFiltersHash fingerprints the filters that narrow one walk, from the same
 // inputs syncPruneSkipReason reads: --param (flat walks only), --global-param,
 // --resource-param for this resource, an explicit --since, --dates, and a
 // required date window. Global-scope selectors are left out because they
 // already key the checkpoint (syncCheckpointScope). The incremental since a
 // walk derives from its own watermark is not a filter and is not passed here.
-// An unfiltered walk returns "".
+//
+// Spec defaults the walk sends count only when the generator classified them
+// as narrowing: a status/state default such as open that hides closed or
+// historical rows and has no all-history replacement. Other defaults (page
+// size, sort, field selection, and any default whose effect is unknown) are
+// left out, so a resource is not reported as filtered forever by a default
+// nothing can classify. A default the operator overrides is not sent and is
+// covered by the override's own entry. An unfiltered walk returns "".
 func syncFiltersHash(resource string, dependent bool, explicitSince, dates string, userParams *syncUserParams) string {
 	var lines []string
 	add := func(kind string, src map[string]string) {
@@ -4147,23 +4181,12 @@ func syncRecordedFiltersHash(own string, fromScratch bool, stored string, stored
 	return stored, storedKnown
 }
 
-// syncStampEmptyParentChild records a dependent as completely synced with zero
-// rows when its parent table is empty and that emptiness is proven: the
-// parent's checkpoint was written by this sync run, in the scope this run
-// keys the parent with, is complete and unfiltered, and the dependent walk
-// would itself be unfiltered. The caller has already ruled out a failed
-// parent query. "Same scope" means the parent row's stored scope_key equals
-// syncCheckpointScope for the parent with this run's flags, built as a
-// dependent key when the parent is itself a dependent, so a tenant selector
-// that reached the parent through flat --param is compared on the parent's
-// own terms. Any other case returns false and the caller keeps today's skip.
-func syncStampEmptyParentChild(c any, db *store.Store, dep dependentResourceDef, sinceTS, dates string, userParams *syncUserParams) (bool, error) {
-	if preview, ok := c.(interface{ IsDryRun() bool }); ok && preview.IsDryRun() {
-		return false, nil
-	}
-	if syncFiltersHash(dep.Name, true, sinceTS, dates, userParams) != "" {
-		return false, nil
-	}
+// syncParentCoverage reads the parent's checkpoint in the scope this run
+// keys the parent with: syncCheckpointScope for the parent with this run's
+// flags, built as a dependent key when the parent is itself a dependent, so a
+// tenant selector that reached the parent through flat --param is compared on
+// the parent's own terms. hash is the parent's stored filter record.
+func syncParentCoverage(c any, db *store.Store, dep dependentResourceDef, userParams *syncUserParams) (store.SyncCoverage, string, error) {
 	parentIsDependent := false
 	for _, d := range dependentResourceDefs() {
 		if d.Name == dep.ParentTable {
@@ -4171,23 +4194,101 @@ func syncStampEmptyParentChild(c any, db *store.Store, dep dependentResourceDef,
 			break
 		}
 	}
-	templateVars, pathContext := syncClientTemplateVars(c), syncActivePathContext()
+	scopeKey := syncCheckpointScope(dep.ParentTable, parentIsDependent, userParams, syncClientTemplateVars(c), syncActivePathContext())
+	cov, err := db.SyncCoverage(dep.ParentTable, scopeKey)
+	if err != nil || !cov.Known {
+		return cov, "", err
+	}
+	hash, _, err := db.StoredSyncFiltersHash(dep.ParentTable, scopeKey)
+	return cov, hash, err
+}
+
+// syncDependentRecordedFiltersHash is the filter record a dependent walk
+// stores. A dependent requests only the parents the mirror holds, so it can
+// cover no more than the parent checkpoint does:
+//
+//   - its own filters, when it has any, are recorded as for a flat walk;
+//   - otherwise a known, complete, unfiltered parent records "" (unfiltered);
+//   - a known parent that is filtered or incomplete records a filtered hash
+//     derived from the parent's record;
+//   - an unknown parent records NULL (unknown).
+//
+// The parent need not come from this sync run. The parent checkpoint is what
+// the walk actually read its parents from, so a complete, unfiltered parent
+// from an earlier run makes the child as complete as of the parent's SyncedAt,
+// which is staleness, not filtering; requiring the same run would turn every
+// `sync --resources <child>` into an unknown record. The empty-parent stamp
+// still requires the same run, because it writes a complete record without
+// making any request.
+//
+// --latest-only refreshes only the head of each parent, so it carries the
+// stored record forward unchanged, as the flat walk does. It never records ""
+// itself: an unknown or filtered record stays, and only a "" an earlier full
+// walk stored is kept. Reading the parent here instead would mark every
+// dependent filtered after a routine head refresh, because that refresh
+// leaves a multi-page parent incomplete.
+func syncDependentRecordedFiltersHash(c any, db *store.Store, dep dependentResourceDef, scopeKey, sinceTS, dates string, latestOnly bool, userParams *syncUserParams) (string, bool, error) {
+	own := syncFiltersHash(dep.Name, true, sinceTS, dates, userParams)
+	if latestOnly {
+		stored, storedKnown, err := db.StoredSyncFiltersHash(dep.Name, scopeKey)
+		if err != nil {
+			return "", false, err
+		}
+		hash, known := syncRecordedFiltersHash(own, false, stored, storedKnown)
+		return hash, known, nil
+	}
+	if own != "" {
+		return own, true, nil
+	}
+	parent, parentHash, err := syncParentCoverage(c, db, dep, userParams)
+	if err != nil {
+		return "", false, err
+	}
+	fromParent, fromParentKnown := "", parent.Known
+	if parent.Known && (!parent.Complete || parent.Filtered) {
+		marker := parentHash
+		if !parent.Complete {
+			marker = "incomplete"
+		}
+		sum := sha256.Sum256([]byte("parent:" + dep.ParentTable + "=" + marker))
+		fromParent = "sha256:" + hex.EncodeToString(sum[:16])
+	}
+	return fromParent, fromParentKnown, nil
+}
+
+// syncStampEmptyParentChild records a dependent as completely synced with zero
+// rows when its parent table is empty and that emptiness is proven: the
+// parent's checkpoint was written by this sync run, in the scope this run
+// keys the parent with (see syncParentCoverage), is complete and unfiltered,
+// and the dependent walk would itself be unfiltered. The caller has already
+// ruled out a failed parent query. Any other case returns false and the
+// caller keeps today's skip.
+func syncStampEmptyParentChild(c any, db *store.Store, dep dependentResourceDef, sinceTS, dates string, userParams *syncUserParams) (bool, error) {
+	if preview, ok := c.(interface{ IsDryRun() bool }); ok && preview.IsDryRun() {
+		return false, nil
+	}
+	if syncFiltersHash(dep.Name, true, sinceTS, dates, userParams) != "" {
+		return false, nil
+	}
 	runID := currentSyncRunID()
-	parent, err := db.SyncCoverage(dep.ParentTable, syncCheckpointScope(dep.ParentTable, parentIsDependent, userParams, templateVars, pathContext))
+	parent, _, err := syncParentCoverage(c, db, dep, userParams)
 	if err != nil {
 		return false, err
 	}
 	if !parent.Known || !parent.Complete || parent.Filtered || parent.RunID != runID {
 		return false, nil
 	}
-	scopeKey := syncCheckpointScope(dep.Name, true, userParams, templateVars, pathContext)
+	scopeKey := syncCheckpointScope(dep.Name, true, userParams, syncClientTemplateVars(c), syncActivePathContext())
 	if _, _, _, err := db.BindSyncScope(dep.Name, scopeKey); err != nil {
 		return false, err
 	}
 	if err := db.StartSyncAttemptInScope(dep.Name, scopeKey, "", 0, runID, "", true); err != nil {
 		return false, err
 	}
-	if err := db.SaveSyncStateInScope(dep.Name, scopeKey, "", 0); err != nil {
+	if err := db.SaveSyncStateInRun(dep.Name, scopeKey, runID, "", 0); err != nil {
+		if errors.Is(err, store.ErrSyncCheckpointSuperseded) {
+			return false, nil
+		}
 		return false, err
 	}
 	return true, nil

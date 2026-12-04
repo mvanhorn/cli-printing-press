@@ -51,11 +51,13 @@ func TestSyncTemplates_DoNotDiscardSaveSyncStateErrors(t *testing.T) {
 			if tmpl == "sync.go.tmpl" {
 				require.Equal(t, 0, strings.Count(content, "if err := db.SaveSyncStateInScope(resource"),
 					"REST sync should keep cursor progress separate from watermark writes")
-				require.Equal(t, 2, strings.Count(content, "if err := db.SaveSyncProgressInScope(resource"),
+				require.Equal(t, 0, strings.Count(content, "if err := db.SaveSyncProgressInScope(resource"),
+					"%s checkpoint writes after the attempt starts must be owned by the run", tmpl)
+				require.Equal(t, 2, strings.Count(content, "if err := db.SaveSyncProgressInRun(resource"),
 					"%s must check per-page and incomplete-final progress checkpoints", tmpl)
 				require.Equal(t, 1, strings.Count(content, "if err := db.StartSyncAttemptInScope(resource"),
 					"%s must check the attempt checkpoint, which also records the run and filter set", tmpl)
-				require.Contains(t, content, "SaveSyncStateAtInScope(resource, scopeKey, finalCursor, cachedCount, watermark)")
+				require.Contains(t, content, "SaveSyncStateAtInRun(resource, scopeKey, runID, finalCursor, cachedCount, watermark)")
 			} else {
 				require.Equal(t, 1, strings.Count(content, "if err := db.SaveSyncStateInScope(resource"),
 					"%s must certify completion only at the natural final checkpoint", tmpl)
@@ -115,10 +117,11 @@ func TestGeneratedSync_PropagatesEveryResourceCheckpoint(t *testing.T) {
 
 	require.NotContains(t, content, "warning: failed to save sync state")
 	require.Equal(t, 0, strings.Count(content, "if err := db.SaveSyncStateInScope(resource"))
-	require.Equal(t, 2, strings.Count(content, "if err := db.SaveSyncProgressInScope(resource"))
+	require.Equal(t, 0, strings.Count(content, "if err := db.SaveSyncProgressInScope(resource"))
+	require.Equal(t, 2, strings.Count(content, "if err := db.SaveSyncProgressInRun(resource"))
 	// The walk-start write also records the run and filter set; it propagates its error the same way.
 	require.Equal(t, 1, strings.Count(content, "if err := db.StartSyncAttemptInScope(resource"))
-	require.Contains(t, content, "SaveSyncStateAtInScope(resource, scopeKey, finalCursor, cachedCount, watermark)")
+	require.Contains(t, content, "SaveSyncStateAtInRun(resource, scopeKey, runID, finalCursor, cachedCount, watermark)")
 	require.Equal(t, 0, strings.Count(content, "db.SaveSyncProgress("))
 	require.Equal(t, 0, strings.Count(content, "db.SaveSyncState("))
 	require.Equal(t, 0, strings.Count(content, "db.SaveSyncStateAt("))

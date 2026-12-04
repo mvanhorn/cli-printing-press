@@ -103,7 +103,7 @@ func TestNarrowedSyncPruneAndCheckpoints(t *testing.T) {
 	for _, needle := range []string{
 		"BindSyncScope",
 		"ReadSyncScope",
-		"SaveSyncProgressInScope",
+		"SaveSyncProgressInRun",
 		"syncPruneSkipReason",
 		"syncPruneSkipTenantScope",
 		"required_date_window",

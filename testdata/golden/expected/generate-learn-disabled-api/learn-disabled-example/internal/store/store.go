@@ -14,6 +14,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"math"
@@ -3286,10 +3287,14 @@ func (s *Store) SaveSyncStateInScope(resourceType, scopeKey, cursor string, coun
 }
 
 // SaveSyncStateAtInScope stores the watermark for a walk that already bound
-// scopeKey. A row another walk has since rebound is left unchanged.
+// scopeKey. A row another walk has since rebound is left unchanged. This
+// writer does not track sync runs, so it resets the run and filter record to
+// unknown; walks that started with StartSyncAttemptInScope use the InRun
+// writers instead.
 func (s *Store) SaveSyncStateAtInScope(resourceType, scopeKey, cursor string, count int, at time.Time) error {
 	return s.updateSyncCheckpointInScope(resourceType,
-		`UPDATE sync_state SET last_cursor = ?, last_synced_at = ?, total_count = ?, last_attempt_complete = 1
+		`UPDATE sync_state SET last_cursor = ?, last_synced_at = ?, total_count = ?, last_attempt_complete = 1,
+		 sync_run_id = NULL, filters_hash = NULL
 		 WHERE resource_type = ? AND scope_key = ?`,
 		cursor, at.UTC().Format(time.RFC3339), count, resourceType, scopeKey,
 	)
@@ -3297,10 +3302,12 @@ func (s *Store) SaveSyncStateAtInScope(resourceType, scopeKey, cursor string, co
 
 // SaveSyncProgressInScope stores pagination progress for a walk that already
 // bound scopeKey and leaves the last completed watermark in place. A row
-// another walk has since rebound is left unchanged.
+// another walk has since rebound is left unchanged. Like
+// SaveSyncStateAtInScope it resets the run and filter record to unknown.
 func (s *Store) SaveSyncProgressInScope(resourceType, scopeKey, cursor string, count int) error {
 	return s.updateSyncCheckpointInScope(resourceType,
-		`UPDATE sync_state SET last_cursor = ?, total_count = ?, last_attempt_complete = 0
+		`UPDATE sync_state SET last_cursor = ?, total_count = ?, last_attempt_complete = 0,
+		 sync_run_id = NULL, filters_hash = NULL
 		 WHERE resource_type = ? AND scope_key = ?`,
 		cursor, count, resourceType, scopeKey,
 	)
@@ -3328,7 +3335,9 @@ func (s *Store) updateSyncCheckpointInScope(resourceType, query string, args ...
 // covers, in the same write. Later checkpoint writes in that walk only move
 // the cursor and the completion flag, so a crash cannot leave a complete
 // stamp beside another run's identity. filtersKnown=false stores NULL
-// (unknown), which SyncCoverage never reports as covered.
+// (unknown), which SyncCoverage never reports as covered. This write takes
+// ownership of the row; every later write in the walk goes through the InRun
+// writers, which change nothing once another run has taken the row over.
 func (s *Store) StartSyncAttemptInScope(resourceType, scopeKey, cursor string, count int, runID, filtersHash string, filtersKnown bool) error {
 	var hash any
 	if filtersKnown {
@@ -3345,18 +3354,81 @@ func (s *Store) StartSyncAttemptInScope(resourceType, scopeKey, cursor string, c
 	)
 }
 
-// SetSyncFiltersHashInScope replaces the filter record of a walk that already
-// bound scopeKey, for a walk that learns only at its end that it did not
+// ErrSyncCheckpointSuperseded reports that another sync run took over a
+// checkpoint after this walk started: it rebound the row with its own run id,
+// or a writer that does not track runs reset it. The walk's data rows are
+// already stored; only its checkpoint write is skipped, so the newer owner's
+// record is never stamped with this walk's progress or completion.
+var ErrSyncCheckpointSuperseded = errors.New("sync checkpoint was taken over by another sync run")
+
+// SaveSyncStateInRun records a completed checkpoint for the walk that
+// started runID's attempt with StartSyncAttemptInScope.
+func (s *Store) SaveSyncStateInRun(resourceType, scopeKey, runID, cursor string, count int) error {
+	return s.SaveSyncStateAtInRun(resourceType, scopeKey, runID, cursor, count, time.Now().UTC())
+}
+
+// SaveSyncStateAtInRun stores the watermark and the completion flag for the
+// walk that owns the checkpoint. It writes nothing and returns
+// ErrSyncCheckpointSuperseded when another run has taken the row over.
+func (s *Store) SaveSyncStateAtInRun(resourceType, scopeKey, runID, cursor string, count int, at time.Time) error {
+	return s.updateSyncCheckpointInRun(resourceType, scopeKey, runID,
+		`last_cursor = ?, last_synced_at = ?, total_count = ?, last_attempt_complete = 1`,
+		cursor, at.UTC().Format(time.RFC3339), count,
+	)
+}
+
+// SaveSyncProgressInRun stores pagination progress for the walk that owns
+// the checkpoint and leaves the last completed watermark in place.
+func (s *Store) SaveSyncProgressInRun(resourceType, scopeKey, runID, cursor string, count int) error {
+	return s.updateSyncCheckpointInRun(resourceType, scopeKey, runID,
+		`last_cursor = ?, total_count = ?, last_attempt_complete = 0`,
+		cursor, count,
+	)
+}
+
+// SetSyncFiltersHashInRun replaces the filter record of the walk that owns
+// the checkpoint, for a walk that learns only at its end that it did not
 // cover everything (a page cap). known=false stores NULL (unknown).
-func (s *Store) SetSyncFiltersHashInScope(resourceType, scopeKey, filtersHash string, known bool) error {
+func (s *Store) SetSyncFiltersHashInRun(resourceType, scopeKey, runID, filtersHash string, known bool) error {
 	var hash any
 	if known {
 		hash = filtersHash
 	}
-	return s.updateSyncCheckpointInScope(resourceType,
-		`UPDATE sync_state SET filters_hash = ? WHERE resource_type = ? AND scope_key = ?`,
-		hash, resourceType, scopeKey,
-	)
+	return s.updateSyncCheckpointInRun(resourceType, scopeKey, runID, `filters_hash = ?`, hash)
+}
+
+// updateSyncCheckpointInRun applies set only while the row still carries
+// scopeKey and runID. When nothing matches it tells a rebound scope (an
+// error, as for the InScope writers) from a lost run, which returns
+// ErrSyncCheckpointSuperseded.
+func (s *Store) updateSyncCheckpointInRun(resourceType, scopeKey, runID, set string, args ...any) error {
+	if runID == "" {
+		return fmt.Errorf("saving sync checkpoint for %s: no sync run id", resourceType)
+	}
+	s.lockForWrite()
+	defer s.unlockAfterWrite()
+	args = append(args, resourceType, scopeKey, runID)
+	res, err := s.db.Exec(`UPDATE sync_state SET `+set+`
+		 WHERE resource_type = ? AND scope_key = ? AND sync_run_id = ?`, args...)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	var savedScope string
+	err = s.db.QueryRow(`SELECT scope_key FROM sync_state WHERE resource_type = ?`, resourceType).Scan(&savedScope)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	if err == nil && savedScope == scopeKey {
+		return fmt.Errorf("%s: %w", resourceType, ErrSyncCheckpointSuperseded)
+	}
+	return fmt.Errorf("sync scope for %s changed before the checkpoint was saved", resourceType)
 }
 
 // StoredSyncFiltersHash returns the filter record of the checkpoint stored
@@ -3389,8 +3461,12 @@ func (s *Store) StoredSyncFiltersHash(resourceType, scopeKey string) (hash strin
 // existed (or by a writer that does not keep them). Complete is true only
 // when Known is true and the latest attempt finished. Filtered is true when
 // that attempt, or the base walk an incremental attempt built on, was
-// narrowed by --param, --global-param, --resource-param, --since, --dates or
-// a required date window. Complete && !Filtered is the only state in which
+// narrowed by --param, --global-param, --resource-param, --since, --dates, a
+// required date window, or a spec default classified as narrowing (a
+// status/state default that hides closed or historical rows, which reads as
+// filtered under any flags until a spec overlay widens it). A dependent is
+// also Filtered when the parent checkpoint it read its parents from was
+// filtered or incomplete. Complete && !Filtered is the only state in which
 // the mirror holds every item for the scope, as of SyncedAt. RunID identifies
 // the sync invocation that wrote the checkpoint, so a caller can require a
 // parent and its dependents to come from the same run.
@@ -3550,6 +3626,24 @@ func (s *Store) ClearSyncScopeIfCurrent(resourceType, scopeKey string) error {
 	_, err = s.db.Exec(
 		`UPDATE sync_state SET last_cursor = '', last_synced_at = ?, total_count = 0, last_attempt_complete = 0, sync_run_id = NULL, filters_hash = NULL WHERE resource_type = ?`,
 		time.Time{}.UTC().Format(time.RFC3339), resourceType,
+	)
+	return err
+}
+
+// ResetSyncHeadIfCurrent prepares a --latest-only head refresh when scopeKey
+// is already the stored scope: it drops the resume cursor and the watermark
+// and marks the attempt incomplete, like ClearSyncScopeIfCurrent, but keeps
+// the filter record. A head refresh adds to what the mirror already holds, so
+// the walk that follows carries that record forward instead of losing it.
+// The run id stays until the walk's StartSyncAttemptInScope replaces it. A
+// different scope and a missing row are left alone.
+func (s *Store) ResetSyncHeadIfCurrent(resourceType, scopeKey string) error {
+	s.lockForWrite()
+	defer s.unlockAfterWrite()
+	_, err := s.db.Exec(
+		`UPDATE sync_state SET last_cursor = '', last_synced_at = ?, total_count = 0, last_attempt_complete = 0
+		 WHERE resource_type = ? AND scope_key = ?`,
+		time.Time{}.UTC().Format(time.RFC3339), resourceType, scopeKey,
 	)
 	return err
 }

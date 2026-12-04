@@ -233,12 +233,14 @@ Resource scoping:
 					// the goal of --latest-only is "refresh the top" not
 					// "resume from wherever I left off". Clear the watermark too,
 					// so the head request does not inherit an old incremental window.
+					// Unlike --full, keep the filter record: a head refresh adds
+					// to the mirror, so its walk carries that record forward.
 					// Skip under --dry-run:
 					// a preview must not mutate sync-state (issue #2935).
 					if !c.DryRun {
 						for _, resource := range resources {
 							scopeKey := syncCheckpointScope(resource, false, userParams, syncClientTemplateVars(c), syncActivePathContext())
-							if err := db.ClearSyncScopeIfCurrent(resource, scopeKey); err != nil {
+							if err := db.ResetSyncHeadIfCurrent(resource, scopeKey); err != nil {
 								return fmt.Errorf("clearing sync state for %s: %w", resource, err)
 							}
 						}
@@ -554,6 +556,8 @@ func syncResource(ctx context.Context, c interface {
 	// prove more coverage than that walk recorded.
 	watermarkSince := sinceTS == "" && effectiveSince != ""
 	fromScratch := existingCursor == "" && !watermarkSince && !latestOnly
+	// Every checkpoint write after the attempt starts is owned by this run.
+	runID := currentSyncRunID()
 	ownFilters := syncFiltersHash(resource, false, sinceTS, "", userParams)
 	storedFilters, storedFiltersKnown := "", false
 	recordedFilters, recordedFiltersKnown := "", false
@@ -583,7 +587,7 @@ func syncResource(ctx context.Context, c interface {
 			return syncResult{Resource: resource, Err: stateErr, Duration: time.Since(started)}
 		}
 		recordedFilters, recordedFiltersKnown = syncRecordedFiltersHash(ownFilters, fromScratch, storedFilters, storedFiltersKnown)
-		if err := db.StartSyncAttemptInScope(resource, scopeKey, persistedCursor, existingCount, currentSyncRunID(), recordedFilters, recordedFiltersKnown); err != nil {
+		if err := db.StartSyncAttemptInScope(resource, scopeKey, persistedCursor, existingCount, runID, recordedFilters, recordedFiltersKnown); err != nil {
 			return syncResult{Resource: resource, Err: fmt.Errorf("saving sync progress for %s: starting attempt: %w", resource, err), Duration: time.Since(started)}
 		}
 	}
@@ -975,7 +979,10 @@ func syncResource(ctx context.Context, c interface {
 		}
 
 		// Save cursor after each page for resumability
-		if err := db.SaveSyncProgressInScope(resource, scopeKey, nextCursor, totalCount); err != nil {
+		if err := db.SaveSyncProgressInRun(resource, scopeKey, runID, nextCursor, totalCount); err != nil {
+			if errors.Is(err, store.ErrSyncCheckpointSuperseded) {
+				return syncCheckpointSupersededResult(resource, totalCount, started, syncEvents)
+			}
 			return syncResult{Resource: resource, Count: totalCount, Err: fmt.Errorf("saving sync progress for %s: %w", resource, err), Duration: time.Since(started)}
 		}
 
@@ -1073,7 +1080,7 @@ func syncResource(ctx context.Context, c interface {
 	// Integrity verdicts must precede completion persistence. Otherwise a
 	// run can advance its watermark and only then report that no rows landed.
 	if consumedTotal > 0 && totalCount == 0 {
-		if err := db.SaveSyncProgressInScope(resource, scopeKey, finalCursor, cachedCount); err != nil {
+		if err := db.SaveSyncProgressInRun(resource, scopeKey, runID, finalCursor, cachedCount); err != nil && !errors.Is(err, store.ErrSyncCheckpointSuperseded) {
 			return syncResult{Resource: resource, Count: 0, Err: fmt.Errorf("saving incomplete sync progress for %s: %w", resource, err), Duration: time.Since(started)}
 		}
 		if extractFailureTotal < consumedTotal {
@@ -1111,15 +1118,18 @@ func syncResource(ctx context.Context, c interface {
 		// A page cap stamps the watermark without walking every page, so
 		// this walk adds to the earlier record instead of replacing it.
 		if h, known := syncRecordedFiltersHash(ownFilters, false, storedFilters, storedFiltersKnown); h != recordedFilters || known != recordedFiltersKnown {
-			stateErr = db.SetSyncFiltersHashInScope(resource, scopeKey, h, known)
+			stateErr = db.SetSyncFiltersHashInRun(resource, scopeKey, runID, h, known)
 		}
 	}
 	if stateErr == nil {
 		if watermark.IsZero() {
-			stateErr = db.SaveSyncProgressInScope(resource, scopeKey, finalCursor, cachedCount)
+			stateErr = db.SaveSyncProgressInRun(resource, scopeKey, runID, finalCursor, cachedCount)
 		} else {
-			stateErr = db.SaveSyncStateAtInScope(resource, scopeKey, finalCursor, cachedCount, watermark)
+			stateErr = db.SaveSyncStateAtInRun(resource, scopeKey, runID, finalCursor, cachedCount, watermark)
 		}
+	}
+	if errors.Is(stateErr, store.ErrSyncCheckpointSuperseded) {
+		return syncCheckpointSupersededResult(resource, cachedCount, started, syncEvents)
 	}
 	if stateErr != nil {
 		return syncResult{Resource: resource, Count: cachedCount, Err: fmt.Errorf("saving sync state for %s: %w", resource, stateErr), Duration: time.Since(started)}
@@ -2639,13 +2649,36 @@ func currentSyncRunID() string {
 	return syncRunState.id
 }
 
+// syncCheckpointSupersededResult reports a walk whose checkpoint another
+// sync run took over after the walk started. The rows it fetched are stored;
+// only its checkpoint write was skipped, so the newer run's record stands.
+// That is a warning, not a failure.
+func syncCheckpointSupersededResult(resource string, count int, started time.Time, syncEvents io.Writer) syncResult {
+	if !humanFriendly {
+		fmt.Fprintf(syncEvents, `{"event":"sync_warning","resource":"%s","reason":"checkpoint_superseded","total":%d}`+"\n", resource, count)
+	}
+	return syncResult{
+		Resource: resource,
+		Count:    count,
+		Warn:     fmt.Errorf("%s: another sync run took over the checkpoint; %d rows stored, checkpoint left to that run", resource, count),
+		Duration: time.Since(started),
+	}
+}
+
 // syncFiltersHash fingerprints the filters that narrow one walk, from the same
 // inputs syncPruneSkipReason reads: --param (flat walks only), --global-param,
 // --resource-param for this resource, an explicit --since, --dates, and a
 // required date window. Global-scope selectors are left out because they
 // already key the checkpoint (syncCheckpointScope). The incremental since a
 // walk derives from its own watermark is not a filter and is not passed here.
-// An unfiltered walk returns "".
+//
+// Spec defaults the walk sends count only when the generator classified them
+// as narrowing: a status/state default such as open that hides closed or
+// historical rows and has no all-history replacement. Other defaults (page
+// size, sort, field selection, and any default whose effect is unknown) are
+// left out, so a resource is not reported as filtered forever by a default
+// nothing can classify. A default the operator overrides is not sent and is
+// covered by the override's own entry. An unfiltered walk returns "".
 func syncFiltersHash(resource string, dependent bool, explicitSince, dates string, userParams *syncUserParams) string {
 	var lines []string
 	add := func(kind string, src map[string]string) {
