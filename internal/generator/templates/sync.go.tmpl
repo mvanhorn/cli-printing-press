@@ -4672,7 +4672,7 @@ func syncDependentResource(ctx context.Context, c interface {
 		return syncResult{Resource: dep.Name, Err: err, Duration: time.Since(started)}
 	}
 	if len(parentRows) == 0 {
-		stamped, stampErr := syncStampEmptyParentChild(c, db, dep, sinceTS, {{if .Pagination.DateRangeParam}}dates{{else}}""{{end}}, userParams)
+		stamped, stampErr := syncStampEmptyParentChild(c, db, dep, pathParams, sinceTS, {{if .Pagination.DateRangeParam}}dates{{else}}""{{end}}, userParams)
 		if stampErr != nil {
 			err := fmt.Errorf("saving sync state for %s: %w", dep.Name, stampErr)
 			if !humanFriendly {
@@ -5453,7 +5453,7 @@ func syncDependentRecordedFiltersHash(c any, db *store.Store, dep dependentResou
 // and the dependent walk would itself be unfiltered. The caller has already
 // ruled out a failed parent query. Any other case returns false and the
 // caller keeps today's skip.
-func syncStampEmptyParentChild(c any, db *store.Store, dep dependentResourceDef, sinceTS, dates string, userParams *syncUserParams) (bool, error) {
+func syncStampEmptyParentChild(c any, db *store.Store, dep dependentResourceDef, pathParams []dependentPathParamDef, sinceTS, dates string, userParams *syncUserParams) (bool, error) {
 	if preview, ok := c.(interface{ IsDryRun() bool }); ok && preview.IsDryRun() {
 		return false, nil
 	}
@@ -5468,13 +5468,15 @@ func syncStampEmptyParentChild(c any, db *store.Store, dep dependentResourceDef,
 	if !parent.Known || !parent.Complete || parent.Filtered || parent.RunID != runID {
 		return false, nil
 	}
-	// No traversal rows does not mean no parents: rows whose key field is
-	// empty, or whose key tuple is incomplete, are not enumerated. Only an
-	// empty parent table proves it. The check covers every stored parent
-	// row, so a tenant-scoped walk with other tenants' parents stored falls
-	// through to the skip instead of stamping.
-	if stored, err := db.HasStoredRows(dep.ParentTable); err != nil || stored {
-		return false, err
+	// An enumeration over key fields other than id drops rows whose field is
+	// empty or whose key tuple is incomplete, so finding no rows there does
+	// not mean no parents: only an empty parent table proves it. Those
+	// enumerations are unscoped, as is this check. An id-only enumeration
+	// drops no rows within its tenant scope.
+	if len(dependentParentFields(pathParams)) > 1 {
+		if stored, err := db.HasStoredRows(dep.ParentTable); err != nil || stored {
+			return false, err
+		}
 	}
 	scopeKey := syncCheckpointScope(dep.Name, true, userParams, syncClientTemplateVars(c), syncActivePathContext())
 	if _, _, _, err := db.BindSyncScope(dep.Name, scopeKey); err != nil {

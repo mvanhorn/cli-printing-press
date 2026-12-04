@@ -161,6 +161,39 @@ func TestShare_ImportedSyncCoverageIsUnknown(t *testing.T) {
 	}
 }
 
+// TestShare_ImportClearsReplacedTableCoverage proves that an import that
+// keeps sync_state local clears the coverage of the tables it replaced and
+// leaves the rest alone.
+func TestShare_ImportClearsReplacedTableCoverage(t *testing.T) {
+	skipIfNoGit(t)
+	if isSnapshotTable("sync_state") || isSnapshotTable("resources") || len(SnapshotTables) == 0 {
+		t.Skip("allowlist carries sync_state or the generic resources table")
+	}
+	ctx := context.Background()
+	opts := Options{RepoPath: filepath.Join(t.TempDir(), "share-repo")}
+	if _, err := Export(ctx, openStore(t), opts); err != nil {
+		t.Fatalf("export: %v", err)
+	}
+	dst := openStore(t)
+	replaced := SnapshotTables[0]
+	for _, resource := range []string{replaced, "coverage_untouched"} {
+		if _, err := dst.DB().ExecContext(ctx, `INSERT INTO sync_state
+			(resource_type, last_cursor, last_synced_at, total_count, last_attempt_complete, scope_key, sync_run_id, filters_hash, covered_as_of, filters_proven)
+			VALUES (?, '', '2026-01-02T03:04:05Z', 3, 1, '', 'run-x', '', '2026-01-02T03:04:05Z', 1)`, resource); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Import(ctx, dst, opts); err != nil {
+		t.Fatalf("import: %v", err)
+	}
+	if cov, err := dst.SyncCoverage(replaced, ""); err != nil || cov.Known {
+		t.Fatalf("coverage of replaced table %s = %+v (err %v), want unknown", replaced, cov, err)
+	}
+	if cov, err := dst.SyncCoverage("coverage_untouched", ""); err != nil || !cov.Known || !cov.Complete {
+		t.Fatalf("coverage of a table the import did not touch = %+v (err %v), want it kept", cov, err)
+	}
+}
+
 func TestShare_ChooseSnapshotSeedTable(t *testing.T) {
 	cases := []struct {
 		name    string

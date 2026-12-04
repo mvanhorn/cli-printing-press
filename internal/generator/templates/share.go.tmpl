@@ -359,13 +359,8 @@ func Import(ctx context.Context, s *store.Store, opts Options) (Manifest, error)
 			return Manifest{}, err
 		}
 	}
-	// A snapshot's coverage records describe the exporting mirror, not this
-	// one: the allowlist can carry sync_state without the data tables it
-	// describes, and the importing store keeps whatever it already held in
-	// tables outside the allowlist. Imported checkpoints therefore read as
-	// unknown until a local walk records its own coverage.
-	if _, err := tx.ExecContext(ctx, `UPDATE sync_state SET sync_run_id = NULL, filters_hash = NULL, covered_as_of = NULL, filters_proven = NULL`); err != nil {
-		return Manifest{}, fmt.Errorf("clear imported sync coverage: %w", err)
+	if err := clearImportedSyncCoverage(ctx, tx); err != nil {
+		return Manifest{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return Manifest{}, err
@@ -382,6 +377,30 @@ func Import(ctx context.Context, s *store.Store, opts Options) (Manifest, error)
 	}
 	restored = true
 	return manifest, nil
+}
+
+// clearImportedSyncCoverage makes coverage the import could have
+// invalidated read as unknown, until a local walk records it again. Imported
+// sync_state rows describe the exporting mirror: the allowlist can carry
+// sync_state without the data it describes, and their run ids name the
+// exporter's runs, so all of them are cleared. When sync_state stays local,
+// only the rows of tables the import replaced are cleared (all of them when
+// the generic resources table was replaced); the import does not touch the
+// rest, so their coverage stands.
+func clearImportedSyncCoverage(ctx context.Context, tx *sql.Tx) error {
+	const clear = `UPDATE sync_state SET sync_run_id = NULL, filters_hash = NULL, covered_as_of = NULL, filters_proven = NULL`
+	if isSnapshotTable("sync_state") || isSnapshotTable("resources") {
+		if _, err := tx.ExecContext(ctx, clear); err != nil {
+			return fmt.Errorf("clear imported sync coverage: %w", err)
+		}
+		return nil
+	}
+	for _, table := range SnapshotTables {
+		if _, err := tx.ExecContext(ctx, clear+` WHERE resource_type = ?`, table); err != nil {
+			return fmt.Errorf("clear sync coverage for %s: %w", table, err)
+		}
+	}
+	return nil
 }
 
 // ImportIfChanged is the warm-import path. When the local
