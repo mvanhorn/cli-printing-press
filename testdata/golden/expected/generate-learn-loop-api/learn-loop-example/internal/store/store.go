@@ -528,6 +528,7 @@ func (s *Store) backfillColumns(ctx context.Context, conn *sql.Conn) error {
 		{table: "sync_state", column: "sync_run_id", decl: "TEXT"},
 		{table: "sync_state", column: "filters_hash", decl: "TEXT"},
 		{table: "sync_state", column: "covered_as_of", decl: "DATETIME"},
+		{table: "sync_state", column: "filters_proven", decl: "INTEGER"},
 		// Pre-v14 playbook rows have no surface. Default cli so existing
 		// notes stay on the trusted recall fields.
 		{table: "learning_playbooks", column: "ingress_surface", decl: "TEXT NOT NULL DEFAULT 'cli'"},
@@ -605,7 +606,8 @@ func (s *Store) migrate(ctx context.Context) error {
 			scope_key TEXT NOT NULL DEFAULT '',
 			sync_run_id TEXT,
 			filters_hash TEXT,
-			covered_as_of DATETIME
+			covered_as_of DATETIME,
+			filters_proven INTEGER
 		)`,
 		resourcesFTSCreateSQL,
 		// CLI Printing Press: learn migrations
@@ -3528,7 +3530,7 @@ func (s *Store) SaveSyncStateAt(resourceType, cursor string, count int, at time.
 		 VALUES (?, ?, ?, ?, 1)
 		 ON CONFLICT(resource_type) DO UPDATE SET last_cursor = excluded.last_cursor,
 		 last_synced_at = excluded.last_synced_at, total_count = excluded.total_count,
-		 last_attempt_complete = 1, sync_run_id = NULL, filters_hash = NULL, covered_as_of = NULL`,
+		 last_attempt_complete = 1, sync_run_id = NULL, filters_hash = NULL, covered_as_of = NULL, filters_proven = NULL`,
 		resourceType, cursor, at.UTC().Format(time.RFC3339), count,
 	)
 	return err
@@ -3544,7 +3546,7 @@ func (s *Store) SaveSyncProgress(resourceType, cursor string, count int) error {
 		 VALUES (?, ?, NULL, ?, 0)
 		 ON CONFLICT(resource_type) DO UPDATE SET last_cursor = excluded.last_cursor,
 		 total_count = excluded.total_count, last_attempt_complete = 0,
-		 sync_run_id = NULL, filters_hash = NULL, covered_as_of = NULL`,
+		 sync_run_id = NULL, filters_hash = NULL, covered_as_of = NULL, filters_proven = NULL`,
 		resourceType, cursor, count,
 	)
 	return err
@@ -3564,7 +3566,7 @@ func (s *Store) SaveSyncStateInScope(resourceType, scopeKey, cursor string, coun
 func (s *Store) SaveSyncStateAtInScope(resourceType, scopeKey, cursor string, count int, at time.Time) error {
 	return s.updateSyncCheckpointInScope(resourceType,
 		`UPDATE sync_state SET last_cursor = ?, last_synced_at = ?, total_count = ?, last_attempt_complete = 1,
-		 sync_run_id = NULL, filters_hash = NULL, covered_as_of = NULL
+		 sync_run_id = NULL, filters_hash = NULL, covered_as_of = NULL, filters_proven = NULL
 		 WHERE resource_type = ? AND scope_key = ?`,
 		cursor, at.UTC().Format(time.RFC3339), count, resourceType, scopeKey,
 	)
@@ -3577,7 +3579,7 @@ func (s *Store) SaveSyncStateAtInScope(resourceType, scopeKey, cursor string, co
 func (s *Store) SaveSyncProgressInScope(resourceType, scopeKey, cursor string, count int) error {
 	return s.updateSyncCheckpointInScope(resourceType,
 		`UPDATE sync_state SET last_cursor = ?, total_count = ?, last_attempt_complete = 0,
-		 sync_run_id = NULL, filters_hash = NULL, covered_as_of = NULL
+		 sync_run_id = NULL, filters_hash = NULL, covered_as_of = NULL, filters_proven = NULL
 		 WHERE resource_type = ? AND scope_key = ?`,
 		cursor, count, resourceType, scopeKey,
 	)
@@ -3618,7 +3620,7 @@ func (s *Store) StartSyncAttemptInScope(resourceType, scopeKey, cursor string, c
 		run = runID
 	}
 	return s.updateSyncCheckpointInScope(resourceType,
-		`UPDATE sync_state SET last_cursor = ?, total_count = ?, last_attempt_complete = 0, sync_run_id = ?, filters_hash = ?, covered_as_of = NULL
+		`UPDATE sync_state SET last_cursor = ?, total_count = ?, last_attempt_complete = 0, sync_run_id = ?, filters_hash = ?, covered_as_of = NULL, filters_proven = NULL
 		 WHERE resource_type = ? AND scope_key = ?`,
 		cursor, count, run, hash, resourceType, scopeKey,
 	)
@@ -3635,9 +3637,13 @@ type SyncBase struct {
 	Count        int
 	FiltersHash  string
 	FiltersKnown bool
-	// Complete is true when the stored attempt finished. Only a finished
-	// attempt proves the filter record it carries.
+	// Complete is true when the latest stored attempt finished.
 	Complete bool
+	// FiltersProven is true when the filter record was proven by a walk that
+	// reached the end, either the latest attempt or an earlier one whose
+	// record later walks carried forward. A head refresh that stops early
+	// leaves Complete false but keeps this proof.
+	FiltersProven bool
 	// RunID is the run that wrote the stored record, or "" when unknown.
 	RunID string
 	// CoveredAsOf is the coverage bound an earlier dependent walk recorded
@@ -3648,6 +3654,7 @@ type SyncBase struct {
 	runID    sql.NullString
 	hash     sql.NullString
 	complete int
+	proven   sql.NullInt64
 }
 
 // ReadSyncBase reads the checkpoint for scopeKey in one statement. Like
@@ -3658,9 +3665,9 @@ func (s *Store) ReadSyncBase(resourceType, scopeKey string) (SyncBase, error) {
 	var savedTime, coveredAsOf sql.NullTime
 	var base SyncBase
 	err := s.db.QueryRow(
-		`SELECT last_cursor, last_synced_at, total_count, scope_key, sync_run_id, filters_hash, covered_as_of, last_attempt_complete FROM sync_state WHERE resource_type = ?`,
+		`SELECT last_cursor, last_synced_at, total_count, scope_key, sync_run_id, filters_hash, covered_as_of, last_attempt_complete, filters_proven FROM sync_state WHERE resource_type = ?`,
 		resourceType,
-	).Scan(&base.cursor, &savedTime, &base.Count, &savedScope, &base.runID, &base.hash, &coveredAsOf, &base.complete)
+	).Scan(&base.cursor, &savedTime, &base.Count, &savedScope, &base.runID, &base.hash, &coveredAsOf, &base.complete, &base.proven)
 	if err == sql.ErrNoRows || (err == nil && savedScope.String != scopeKey) {
 		return SyncBase{cursor: sql.NullString{Valid: true}}, nil
 	}
@@ -3672,6 +3679,7 @@ func (s *Store) ReadSyncBase(resourceType, scopeKey string) (SyncBase, error) {
 	base.FiltersHash = base.hash.String
 	base.FiltersKnown = base.hash.Valid
 	base.Complete = base.complete == 1
+	base.FiltersProven = base.proven.Valid && base.proven.Int64 == 1
 	base.RunID = base.runID.String
 	base.CoveredAsOf = coveredAsOf.Time
 	return base, nil
@@ -3682,7 +3690,10 @@ func (s *Store) ReadSyncBase(resourceType, scopeKey string) (SyncBase, error) {
 // completion flag still match base. It returns false, writing nothing, when another walk changed
 // the row after base was read; the caller then decides what it can still
 // record and claims the row with StartSyncAttemptInScope.
-func (s *Store) StartSyncAttemptFromBase(resourceType, scopeKey string, base SyncBase, cursor string, count int, runID, filtersHash string, filtersKnown bool) (bool, error) {
+//
+// proven carries base's proof forward: pass true only when the walk repeats
+// a record base proved.
+func (s *Store) StartSyncAttemptFromBase(resourceType, scopeKey string, base SyncBase, cursor string, count int, runID, filtersHash string, filtersKnown, proven bool) (bool, error) {
 	var hash any
 	if filtersKnown {
 		hash = filtersHash
@@ -3690,6 +3701,13 @@ func (s *Store) StartSyncAttemptFromBase(resourceType, scopeKey string, base Syn
 	var run any
 	if runID != "" {
 		run = runID
+	}
+	var provenValue, baseProven any
+	if proven && filtersKnown {
+		provenValue = 1
+	}
+	if base.proven.Valid {
+		baseProven = base.proven.Int64
 	}
 	var baseRun, baseHash any
 	if base.runID.Valid {
@@ -3701,9 +3719,9 @@ func (s *Store) StartSyncAttemptFromBase(resourceType, scopeKey string, base Syn
 	s.lockForWrite()
 	defer s.unlockAfterWrite()
 	res, err := s.db.Exec(
-		`UPDATE sync_state SET last_cursor = ?, total_count = ?, last_attempt_complete = 0, sync_run_id = ?, filters_hash = ?, covered_as_of = NULL
-		 WHERE resource_type = ? AND scope_key = ? AND IFNULL(last_cursor, '') = ? AND sync_run_id IS ? AND filters_hash IS ? AND last_attempt_complete = ?`,
-		cursor, count, run, hash, resourceType, scopeKey, base.cursor.String, baseRun, baseHash, base.complete,
+		`UPDATE sync_state SET last_cursor = ?, total_count = ?, last_attempt_complete = 0, sync_run_id = ?, filters_hash = ?, covered_as_of = NULL, filters_proven = ?
+		 WHERE resource_type = ? AND scope_key = ? AND IFNULL(last_cursor, '') = ? AND sync_run_id IS ? AND filters_hash IS ? AND last_attempt_complete = ? AND filters_proven IS ?`,
+		cursor, count, run, hash, provenValue, resourceType, scopeKey, base.cursor.String, baseRun, baseHash, base.complete, baseProven,
 	)
 	if err != nil {
 		return false, err
@@ -3733,7 +3751,8 @@ func (s *Store) SaveSyncStateInRun(resourceType, scopeKey, runID, cursor string,
 // ErrSyncCheckpointSuperseded when another run has taken the row over.
 func (s *Store) SaveSyncStateAtInRun(resourceType, scopeKey, runID, cursor string, count int, at time.Time) error {
 	return s.updateSyncCheckpointInRun(resourceType, scopeKey, runID,
-		`last_cursor = ?, last_synced_at = ?, total_count = ?, last_attempt_complete = 1`,
+		`last_cursor = ?, last_synced_at = ?, total_count = ?, last_attempt_complete = 1,
+		 filters_proven = CASE WHEN filters_hash IS NULL THEN NULL ELSE 1 END`,
 		cursor, at.UTC().Format(time.RFC3339), count,
 	)
 }
@@ -3751,7 +3770,8 @@ func (s *Store) SaveSyncStateBoundedInRun(resourceType, scopeKey, runID, cursor 
 		bound = coveredAsOf.UTC().Format(time.RFC3339)
 	}
 	return s.updateSyncCheckpointInRun(resourceType, scopeKey, runID,
-		`last_cursor = ?, last_synced_at = ?, total_count = ?, last_attempt_complete = 1, covered_as_of = ?`,
+		`last_cursor = ?, last_synced_at = ?, total_count = ?, last_attempt_complete = 1, covered_as_of = ?,
+		 filters_proven = CASE WHEN filters_hash IS NULL THEN NULL ELSE 1 END`,
 		cursor, now.Format(time.RFC3339), count, bound,
 	)
 }
@@ -3773,7 +3793,9 @@ func (s *Store) SetSyncFiltersHashInRun(resourceType, scopeKey, runID, filtersHa
 	if known {
 		hash = filtersHash
 	}
-	return s.updateSyncCheckpointInRun(resourceType, scopeKey, runID, `filters_hash = ?`, hash)
+	// An unknown record proves nothing, so its proof goes with it.
+	return s.updateSyncCheckpointInRun(resourceType, scopeKey, runID,
+		`filters_hash = ?, filters_proven = CASE WHEN ? IS NULL THEN NULL ELSE filters_proven END`, hash, hash)
 }
 
 // updateSyncCheckpointInRun applies set only while the row still carries
@@ -3918,7 +3940,7 @@ func (s *Store) SaveSyncCursor(resourceType, cursor string) error {
 		`INSERT INTO sync_state (resource_type, last_cursor, last_synced_at, total_count, last_attempt_complete)
 		 VALUES (?, ?, ?, 0, 0)
 		 ON CONFLICT(resource_type) DO UPDATE SET last_cursor = excluded.last_cursor,
-		 last_attempt_complete = 0, sync_run_id = NULL, filters_hash = NULL, covered_as_of = NULL`,
+		 last_attempt_complete = 0, sync_run_id = NULL, filters_hash = NULL, covered_as_of = NULL, filters_proven = NULL`,
 		resourceType, cursor, time.Time{}.UTC().Format(time.RFC3339),
 	)
 	return err
@@ -3980,7 +4002,7 @@ func (s *Store) readSyncScope(resourceType, scopeKey string, bind bool) (string,
 		return "", time.Time{}, 0, nil
 	}
 	_, err = s.db.Exec(
-		`UPDATE sync_state SET scope_key = ?, last_cursor = '', last_synced_at = NULL, total_count = 0, last_attempt_complete = 0, sync_run_id = NULL, filters_hash = NULL, covered_as_of = NULL WHERE resource_type = ?`,
+		`UPDATE sync_state SET scope_key = ?, last_cursor = '', last_synced_at = NULL, total_count = 0, last_attempt_complete = 0, sync_run_id = NULL, filters_hash = NULL, covered_as_of = NULL, filters_proven = NULL WHERE resource_type = ?`,
 		scopeKey, resourceType,
 	)
 	return "", time.Time{}, 0, err
@@ -4009,7 +4031,7 @@ func (s *Store) ClearSyncScopeIfCurrent(resourceType, scopeKey string) error {
 		return nil
 	}
 	_, err = s.db.Exec(
-		`UPDATE sync_state SET last_cursor = '', last_synced_at = ?, total_count = 0, last_attempt_complete = 0, sync_run_id = NULL, filters_hash = NULL, covered_as_of = NULL WHERE resource_type = ?`,
+		`UPDATE sync_state SET last_cursor = '', last_synced_at = ?, total_count = 0, last_attempt_complete = 0, sync_run_id = NULL, filters_hash = NULL, covered_as_of = NULL, filters_proven = NULL WHERE resource_type = ?`,
 		time.Time{}.UTC().Format(time.RFC3339), resourceType,
 	)
 	return err
@@ -4020,44 +4042,20 @@ func (s *Store) ClearSyncScopeIfCurrent(resourceType, scopeKey string) error {
 // and marks the attempt incomplete, like ClearSyncScopeIfCurrent, but keeps
 // the filter record. A head refresh adds to what the mirror already holds, so
 // the walk that follows carries that record forward instead of losing it.
-// The run id stays until the walk's StartSyncAttemptInScope replaces it. A
-// different scope and a missing row are left alone.
-//
-// provenRunID is the run id of the record when the reset found it complete
-// with a known run and filter record, and "" otherwise. The reset marks the
-// row incomplete, so the walk that follows cannot read that proof from the
-// row itself; the caller passes it on (see noteSyncHeadReset).
-func (s *Store) ResetSyncHeadIfCurrent(resourceType, scopeKey string) (provenRunID string, err error) {
+// The run id stays until the walk's StartSyncAttemptInScope replaces it, and
+// filters_proven stays, so the walk can still tell that an earlier walk
+// finished. It is one conditional statement, so no other process can change
+// the row between a check and the reset. A different scope and a missing row
+// are left alone.
+func (s *Store) ResetSyncHeadIfCurrent(resourceType, scopeKey string) error {
 	s.lockForWrite()
 	defer s.unlockAfterWrite()
-	var savedScope string
-	var complete int
-	var runID, hash sql.NullString
-	err = s.db.QueryRow(
-		`SELECT scope_key, last_attempt_complete, sync_run_id, filters_hash FROM sync_state WHERE resource_type = ?`,
-		resourceType,
-	).Scan(&savedScope, &complete, &runID, &hash)
-	if err == sql.ErrNoRows {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	if savedScope != scopeKey {
-		return "", nil
-	}
-	if complete == 1 && runID.Valid && runID.String != "" && hash.Valid {
-		provenRunID = runID.String
-	}
-	_, err = s.db.Exec(
+	_, err := s.db.Exec(
 		`UPDATE sync_state SET last_cursor = '', last_synced_at = ?, total_count = 0, last_attempt_complete = 0, covered_as_of = NULL
 		 WHERE resource_type = ? AND scope_key = ?`,
 		time.Time{}.UTC().Format(time.RFC3339), resourceType, scopeKey,
 	)
-	if err != nil {
-		return "", err
-	}
-	return provenRunID, nil
+	return err
 }
 
 // MarkSyncAttemptIncompleteIfCurrent clears the completion flag when scopeKey
@@ -4366,6 +4364,25 @@ func (s *Store) Count(resourceType string) (int, error) {
 		resourceType,
 	).Scan(&count)
 	return count, err
+}
+
+// HasStoredRows reports whether any row of resourceType is stored, in its
+// typed table (when it has one) or in the generic resources table. Unlike the
+// parent enumerations, it counts rows whose key fields are empty.
+func (s *Store) HasStoredRows(resourceType string) (bool, error) {
+	var table string
+	err := s.db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name=?`, resourceType).Scan(&table)
+	if err != nil && err != sql.ErrNoRows {
+		return false, err
+	}
+	var found bool
+	if table != "" {
+		if err := s.db.QueryRow(fmt.Sprintf(`SELECT EXISTS(SELECT 1 FROM "%s")`, strings.ReplaceAll(table, `"`, `""`))).Scan(&found); err != nil || found {
+			return found, err
+		}
+	}
+	err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM resources WHERE resource_type = ?)`, resourceType).Scan(&found)
+	return found, err
 }
 
 // resourceTypeRenameBatchSize bounds how many cached payloads are held

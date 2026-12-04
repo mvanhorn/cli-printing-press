@@ -359,6 +359,14 @@ func Import(ctx context.Context, s *store.Store, opts Options) (Manifest, error)
 			return Manifest{}, err
 		}
 	}
+	// A snapshot's coverage records describe the exporting mirror, not this
+	// one: the allowlist can carry sync_state without the data tables it
+	// describes, and the importing store keeps whatever it already held in
+	// tables outside the allowlist. Imported checkpoints therefore read as
+	// unknown until a local walk records its own coverage.
+	if _, err := tx.ExecContext(ctx, `UPDATE sync_state SET sync_run_id = NULL, filters_hash = NULL, covered_as_of = NULL, filters_proven = NULL`); err != nil {
+		return Manifest{}, fmt.Errorf("clear imported sync coverage: %w", err)
+	}
 	if err := tx.Commit(); err != nil {
 		return Manifest{}, err
 	}

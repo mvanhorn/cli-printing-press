@@ -116,6 +116,51 @@ func TestShare_ExportThenImportRoundtrip(t *testing.T) {
 	}
 }
 
+// TestShare_ImportedSyncCoverageIsUnknown proves that a snapshot carrying
+// sync_state does not carry coverage claims: those describe the exporting
+// mirror, and a partial allowlist need not carry the data they describe.
+func TestShare_ImportedSyncCoverageIsUnknown(t *testing.T) {
+	skipIfNoGit(t)
+	if !isSnapshotTable("sync_state") {
+		t.Skip("sync_state is not in the snapshot allowlist")
+	}
+	ctx := context.Background()
+	src := openStore(t)
+	if _, err := src.DB().ExecContext(ctx, `INSERT INTO sync_state
+		(resource_type, last_cursor, last_synced_at, total_count, last_attempt_complete, scope_key, sync_run_id, filters_hash, covered_as_of, filters_proven)
+		VALUES ('coverage_seed', '', '2026-01-02T03:04:05Z', 3, 1, '', 'run-x', '', '2026-01-02T03:04:05Z', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{RepoPath: filepath.Join(t.TempDir(), "share-repo")}
+	if _, err := Export(ctx, src, opts); err != nil {
+		t.Fatalf("export: %v", err)
+	}
+	dst := openStore(t)
+	if _, err := Import(ctx, dst, opts); err != nil {
+		t.Fatalf("import: %v", err)
+	}
+	var complete int
+	var run, hash, covered sql.NullString
+	var proven sql.NullInt64
+	err := dst.DB().QueryRowContext(ctx, `SELECT last_attempt_complete, sync_run_id, filters_hash, covered_as_of, filters_proven FROM sync_state WHERE resource_type = 'coverage_seed'`).Scan(&complete, &run, &hash, &covered, &proven)
+	if err != nil {
+		t.Fatalf("imported checkpoint: %v", err)
+	}
+	if complete != 1 {
+		t.Fatalf("imported checkpoint lost its progress: complete=%d", complete)
+	}
+	if run.Valid || hash.Valid || covered.Valid || proven.Valid {
+		t.Fatalf("imported coverage = run %+v hash %+v covered %+v proven %+v, want all NULL", run, hash, covered, proven)
+	}
+	cov, err := dst.SyncCoverage("coverage_seed", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cov.Known {
+		t.Fatalf("imported coverage reads %+v, want unknown", cov)
+	}
+}
+
 func TestShare_ChooseSnapshotSeedTable(t *testing.T) {
 	cases := []struct {
 		name    string

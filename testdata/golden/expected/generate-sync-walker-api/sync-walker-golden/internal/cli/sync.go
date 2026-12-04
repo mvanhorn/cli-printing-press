@@ -246,11 +246,9 @@ Resource scoping:
 					if !c.DryRun {
 						for _, resource := range resources {
 							scopeKey := syncCheckpointScope(resource, false, userParams, syncClientTemplateVars(c), syncActivePathContext())
-							provenRun, err := db.ResetSyncHeadIfCurrent(resource, scopeKey)
-							if err != nil {
+							if err := db.ResetSyncHeadIfCurrent(resource, scopeKey); err != nil {
 								return fmt.Errorf("clearing sync state for %s: %w", resource, err)
 							}
-							noteSyncHeadReset(resource, scopeKey, provenRun)
 						}
 					}
 				} else if humanFriendly {
@@ -654,19 +652,20 @@ func syncResource(ctx context.Context, c interface {
 			return syncResult{Resource: resource, Err: stateErr, Duration: time.Since(started)}
 		}
 		existingCount = bindCount
-		// A stored record is proven only by a finished attempt (or by the
-		// head reset this run made of a finished one). Resuming an unfinished
+		// A stored record is proven only by a walk that reached the end: the
+		// latest attempt finished, or an earlier one did and later walks
+		// carried its record (filters_proven). Resuming an unfinished
 		// attempt's own cursor continues that attempt, so it may carry the
-		// record into a walk that reaches the end; any other carry from an
-		// unfinished attempt records unknown.
-		baseProven = base.Complete || syncHeadResetProven(resource, scopeKey, base)
+		// record into a walk that reaches the end; any other carry of an
+		// unproven record records unknown.
+		baseProven = base.Complete || base.FiltersProven
 		storedFilters, storedFiltersKnown = base.FiltersHash, base.FiltersKnown
 		if !baseProven && existingCursor == "" {
 			storedFiltersKnown = false
 		}
 		recordedFilters, recordedFiltersKnown = syncRecordedFiltersHash(ownFilters, fromScratch, storedFilters, storedFiltersKnown)
 		carried := ownFilters == "" && !fromScratch
-		claimedFilters, claimedKnown, err := syncClaimAttempt(db, resource, scopeKey, base, persistedCursor, existingCount, runID, recordedFilters, recordedFiltersKnown, carried)
+		claimedFilters, claimedKnown, err := syncClaimAttempt(db, resource, scopeKey, base, persistedCursor, existingCount, runID, recordedFilters, recordedFiltersKnown, carried, carried && baseProven)
 		if err != nil {
 			return syncResult{Resource: resource, Err: fmt.Errorf("saving sync progress for %s: starting attempt: %w", resource, err), Duration: time.Since(started)}
 		}
@@ -3355,7 +3354,7 @@ func syncDependentResource(ctx context.Context, c interface {
 		if err != nil {
 			return syncResult{Resource: dep.Name, Err: err, Duration: time.Since(started)}
 		}
-		if _, _, err := syncClaimAttempt(db, dep.Name, scopeKey, base, cursor, count, runID, depRecord.hash, depRecord.known, depRecord.carried); err != nil {
+		if _, _, err := syncClaimAttempt(db, dep.Name, scopeKey, base, cursor, count, runID, depRecord.hash, depRecord.known, depRecord.carried, depRecord.carried); err != nil {
 			return syncResult{Resource: dep.Name, Err: fmt.Errorf("saving sync progress for %s: starting attempt: %w", dep.Name, err), Duration: time.Since(started)}
 		}
 	}
@@ -3812,51 +3811,21 @@ func currentSyncRunID() string {
 	return syncRunState.id
 }
 
-// syncHeadResets remembers, for this process, which records a --latest-only
-// head reset found finished. The reset marks the row unfinished so a crash
-// before the walk is not read as a finished sync, which hides that proof
-// from the walk; the walk accepts it only while the row still carries the
-// run id the reset saw.
-var syncHeadResets struct {
-	mu   sync.Mutex
-	runs map[string]string
-}
-
-func noteSyncHeadReset(resource, scopeKey, provenRunID string) {
-	syncHeadResets.mu.Lock()
-	defer syncHeadResets.mu.Unlock()
-	if syncHeadResets.runs == nil {
-		syncHeadResets.runs = map[string]string{}
-	}
-	key := resource + "\x00" + scopeKey
-	if provenRunID == "" {
-		delete(syncHeadResets.runs, key)
-		return
-	}
-	syncHeadResets.runs[key] = provenRunID
-}
-
-func syncHeadResetProven(resource, scopeKey string, base store.SyncBase) bool {
-	syncHeadResets.mu.Lock()
-	defer syncHeadResets.mu.Unlock()
-	run, ok := syncHeadResets.runs[resource+"\x00"+scopeKey]
-	return ok && base.RunID != "" && run == base.RunID
-}
-
 // syncClaimAttempt starts a walk's attempt on the checkpoint it planned from.
 // The claim is a compare-and-swap on base: if another walk changed the
 // cursor, run or filter record since base was read, a record that only
 // carried base forward (carried) no longer describes anything this walk can
 // vouch for, so it is recorded as unknown (NULL) instead, and the row is
-// claimed anyway. Unknown is never reported as covered, the rows the walk
+// claimed anyway. proven carries base's proof (filters_proven) along with a
+// carried record. Unknown is never reported as covered, the rows the walk
 // fetches still land, and the next from-scratch walk records a fresh value.
 // Restarting from scratch would instead discard the walk's plan (its resume
 // cursor and since window) and could repeat a long walk on every race. A
 // record that does not depend on base (the walk's own filters, a from-scratch
 // walk, a parent-derived record) is claimed unchanged. It returns the record
 // actually stored.
-func syncClaimAttempt(db *store.Store, resource, scopeKey string, base store.SyncBase, cursor string, count int, runID, filters string, filtersKnown, carried bool) (string, bool, error) {
-	claimed, err := db.StartSyncAttemptFromBase(resource, scopeKey, base, cursor, count, runID, filters, filtersKnown)
+func syncClaimAttempt(db *store.Store, resource, scopeKey string, base store.SyncBase, cursor string, count int, runID, filters string, filtersKnown, carried, proven bool) (string, bool, error) {
+	claimed, err := db.StartSyncAttemptFromBase(resource, scopeKey, base, cursor, count, runID, filters, filtersKnown, proven)
 	if err != nil || claimed {
 		return filters, filtersKnown, err
 	}
@@ -4005,8 +3974,8 @@ type syncDependentRecord struct {
 //
 // --latest-only refreshes only the head of each parent, so it carries the
 // stored record forward unchanged, as the flat walk does, and never records
-// "" itself. Only a finished stored attempt proves that record; an
-// unfinished one records unknown. Reading the parent's record here instead would mark every
+// "" itself. Only a record a walk proved by reaching the end can be carried;
+// an unproven one records unknown. Reading the parent's record here instead would mark every
 // dependent filtered after a routine head refresh, because that refresh
 // leaves a multi-page parent incomplete. Its coverage time stays bounded by
 // the earlier record's.
@@ -4022,8 +3991,8 @@ func syncDependentRecordedFiltersHash(c any, db *store.Store, dep dependentResou
 	}
 	switch {
 	case latestOnly:
-		// Only a finished attempt proves the record carried forward.
-		rec.hash, rec.known = syncRecordedFiltersHash(own, false, base.FiltersHash, base.FiltersKnown && base.Complete)
+		// Only a walk that reached the end proves the record carried forward.
+		rec.hash, rec.known = syncRecordedFiltersHash(own, false, base.FiltersHash, base.FiltersKnown && (base.Complete || base.FiltersProven))
 		rec.carried = own == ""
 		previous := base.CoveredAsOf
 		if previous.IsZero() {
@@ -4073,6 +4042,14 @@ func syncStampEmptyParentChild(c any, db *store.Store, dep dependentResourceDef,
 	}
 	if !parent.Known || !parent.Complete || parent.Filtered || parent.RunID != runID {
 		return false, nil
+	}
+	// No traversal rows does not mean no parents: rows whose key field is
+	// empty, or whose key tuple is incomplete, are not enumerated. Only an
+	// empty parent table proves it. The check covers every stored parent
+	// row, so a tenant-scoped walk with other tenants' parents stored falls
+	// through to the skip instead of stamping.
+	if stored, err := db.HasStoredRows(dep.ParentTable); err != nil || stored {
+		return false, err
 	}
 	scopeKey := syncCheckpointScope(dep.Name, true, userParams, syncClientTemplateVars(c), syncActivePathContext())
 	if _, _, _, err := db.BindSyncScope(dep.Name, scopeKey); err != nil {
