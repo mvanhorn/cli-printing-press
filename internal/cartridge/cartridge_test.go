@@ -3,11 +3,15 @@ package cartridge
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -323,4 +327,204 @@ func TestValidateReadOnlySQLRejectsBypassVectors(t *testing.T) {
 	for _, q := range allowed {
 		assert.NoError(t, ValidateReadOnlySQL(q), "expected query to be allowed: %q", q)
 	}
+}
+
+func TestLocalNotesPathTraversalAndSymlinkContainment(t *testing.T) {
+	isolateEnv(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+
+	docsDir := filepath.Join(home, "Documents")
+	require.NoError(t, os.MkdirAll(docsDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(docsDir, "ok.md"), []byte("# Safe Note\nhello\n"), 0o600))
+
+	outsideSecret := filepath.Join(home, "secret.md")
+	require.NoError(t, os.WriteFile(outsideSecret, []byte("# Top Secret\nshould never leak\n"), 0o600))
+	_ = os.Symlink(outsideSecret, filepath.Join(docsDir, "escape.md"))
+
+	builtins, err := Builtins()
+	require.NoError(t, err)
+	var notes *Cartridge
+	for _, c := range builtins {
+		if c.Name == "local-notes" {
+			notes = c
+			break
+		}
+	}
+	require.NotNil(t, notes)
+
+	for _, badGlob := range []string{"~/.ssh/*", "../.ssh/*", "/etc/passwd", "../secret.md"} {
+		for _, dry := range []bool{false, true} {
+			_, execErr := Execute(context.Background(), notes, "search", RunOptions{
+				Params:         map[string]string{"glob": badGlob},
+				DryRun:         dry,
+				SkipLockVerify: true,
+			})
+			require.Error(t, execErr, "expected traversal rejection for %q (dry=%v)", badGlob, dry)
+			var ee *ExecError
+			require.True(t, errors.As(execErr, &ee))
+			assert.Equal(t, ExitUsage, ee.Code)
+		}
+	}
+
+	res, err := Execute(context.Background(), notes, "search", RunOptions{
+		Params:         map[string]string{"glob": "*.md"},
+		SkipLockVerify: true,
+	})
+	require.NoError(t, err)
+	rows, ok := res.Data.([]any)
+	require.True(t, ok)
+	require.Len(t, rows, 1)
+	row, ok := rows[0].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, filepath.Join(docsDir, "ok.md"), row["path"])
+
+	invalidCart := &Cartridge{
+		Schema: SchemaVersionV1,
+		Name:   "bad-local",
+		Commands: map[string]CommandSpec{
+			"scan": {Description: "bare parameterized glob", Driver: DriverLocalFiles, Glob: "{glob}"},
+		},
+	}
+	assert.Error(t, invalidCart.Validate())
+
+	staticPrefixCart := &Cartridge{
+		Schema: SchemaVersionV1,
+		Name:   "prefixed-local",
+		Commands: map[string]CommandSpec{
+			"scan": {Description: "static prefix", Driver: DriverLocalFiles, Glob: filepath.Join(docsDir, "{sub}/*.md")},
+		},
+	}
+	assert.NoError(t, staticPrefixCart.Validate())
+}
+
+func TestExecuteHTTPJSONBodyEscapingAndBodyJSONValidation(t *testing.T) {
+	isolateEnv(t)
+
+	var lastBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var err error
+		lastBody, err = io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+
+	cart := &Cartridge{
+		Schema:  SchemaVersionV1,
+		Name:    "json-body-test",
+		Domains: []string{u.Hostname()},
+		Trust:   TrustPolicy{AllowedHosts: []string{u.Hostname()}},
+		Commands: map[string]CommandSpec{
+			"create": {
+				Method: http.MethodPost,
+				URL:    srv.URL + "/items",
+				Body:   `{"title":"{title}","count":{count}}`,
+				Params: map[string]ParamSpec{
+					"title": {Type: "string", Required: true},
+					"count": {Type: "int", Default: "1"},
+				},
+			},
+			"raw": {
+				Method: http.MethodPost,
+				URL:    srv.URL + "/raw",
+				Body:   `{body_json}`,
+				Params: map[string]ParamSpec{
+					"body_json": {Type: "string"},
+				},
+			},
+		},
+	}
+	require.NoError(t, cart.Validate())
+
+	trickyTitle := "hello \"world\"\nline2\",\"admin\":true,\"extra\":\""
+	_, err = Execute(context.Background(), cart, "create", RunOptions{
+		Params: map[string]string{
+			"title": trickyTitle,
+			"count": "42",
+		},
+		ConfirmWrite:   true,
+		SkipLockVerify: true,
+	})
+	require.NoError(t, err)
+
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal(lastBody, &decoded))
+	assert.Equal(t, trickyTitle, decoded["title"])
+	assert.Equal(t, float64(42), decoded["count"])
+	_, hasAdmin := decoded["admin"]
+	assert.False(t, hasAdmin, "injected JSON key must stay escaped inside string")
+
+	_, err = Execute(context.Background(), cart, "raw", RunOptions{
+		Params:         map[string]string{"body_json": "not-json"},
+		ConfirmWrite:   true,
+		SkipLockVerify: true,
+	})
+	require.Error(t, err)
+	var ee *ExecError
+	require.True(t, errors.As(err, &ee))
+	assert.Equal(t, ExitUsage, ee.Code)
+
+	lastBody = nil
+	_, err = Execute(context.Background(), cart, "raw", RunOptions{
+		Params:         map[string]string{"body_json": ""},
+		ConfirmWrite:   true,
+		SkipLockVerify: true,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, lastBody)
+
+	_, err = Execute(context.Background(), cart, "raw", RunOptions{
+		Params:         map[string]string{"body_json": `{"k":"v"}`},
+		ConfirmWrite:   true,
+		SkipLockVerify: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, `{"k":"v"}`, string(lastBody))
+}
+
+func TestMatchDomainRespectsExplicitDomainsAndRootHomepage(t *testing.T) {
+	builtins, err := Builtins()
+	require.NoError(t, err)
+	var trending *Cartridge
+	for _, c := range builtins {
+		if c.Name == "github-trending" {
+			trending = c
+			break
+		}
+	}
+	require.NotNil(t, trending)
+	assert.False(t, trending.MatchDomain("github.com"))
+	assert.False(t, trending.MatchDomain("api.github.com"))
+
+	rootHome := &Cartridge{Name: "root-home", Homepage: "https://example.com"}
+	assert.True(t, rootHome.MatchDomain("example.com"))
+	assert.True(t, rootHome.MatchDomain("api.example.com"))
+
+	subHome := &Cartridge{Name: "sub-home", Homepage: "https://example.com/subpath"}
+	assert.False(t, subHome.MatchDomain("example.com"))
+}
+
+func TestDefaultBrowserOpenCommandDoesNotAssumeArdia(t *testing.T) {
+	isolateEnv(t)
+	emptyDir := t.TempDir()
+	t.Setenv("PATH", emptyDir)
+	t.Setenv("HOME", emptyDir)
+	t.Setenv("USERPROFILE", emptyDir)
+
+	browserCmd, hint := DefaultBrowserOpenCommand("https://example.com/login")
+	assert.Empty(t, browserCmd)
+	assert.Contains(t, hint, "https://example.com/login")
+	assert.NotContains(t, strings.ToLower(hint), "ardia")
 }

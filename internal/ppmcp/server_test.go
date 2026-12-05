@@ -156,3 +156,120 @@ func TestMCPRunVerifiedBinaryGuardsConfirmationBooleansAndOverflow(t *testing.T)
 	floodTxt := floodMap["content"].([]map[string]any)[0]["text"].(string)
 	assert.Contains(t, floodTxt, "exceeded")
 }
+
+func TestToolDefinitionsIncludeSafetyAnnotations(t *testing.T) {
+	defs := make(map[string]map[string]any)
+	for _, d := range toolDefinitions() {
+		name, _ := d["name"].(string)
+		ann, _ := d["annotations"].(map[string]any)
+		defs[name] = ann
+	}
+	for _, ro := range []string{"pp_route", "pp_discover"} {
+		ann := defs[ro]
+		require.NotNil(t, ann, "expected annotations on %s", ro)
+		assert.Equal(t, true, ann["readOnlyHint"])
+		assert.Equal(t, false, ann["destructiveHint"])
+		assert.Equal(t, true, ann["idempotentHint"])
+		assert.Equal(t, true, ann["openWorldHint"])
+	}
+	for _, localRO := range []string{"pp_lake_search", "pp_lake_sql"} {
+		ann := defs[localRO]
+		require.NotNil(t, ann, "expected annotations on %s", localRO)
+		assert.Equal(t, true, ann["readOnlyHint"])
+		assert.Equal(t, false, ann["destructiveHint"])
+		assert.Equal(t, true, ann["idempotentHint"])
+		assert.Equal(t, false, ann["openWorldHint"])
+	}
+	runAnn := defs["pp_run"]
+	require.NotNil(t, runAnn, "expected annotations on pp_run")
+	_, hasReadOnly := runAnn["readOnlyHint"]
+	assert.False(t, hasReadOnly)
+	assert.Equal(t, true, runAnn["destructiveHint"])
+	assert.Equal(t, true, runAnn["openWorldHint"])
+}
+
+func TestMCPRunVerifiedBinarySecurityGates(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX sh test binary")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+
+	cartHome, err := cartridge.HomeDir()
+	require.NoError(t, err)
+	binDir := filepath.Join(cartHome, "bin")
+	require.NoError(t, os.MkdirAll(binDir, 0o700))
+	binPath := filepath.Join(binDir, "demo-pp-cli")
+	script := "#!/bin/sh\nprintf '{\"args\":['\nfirst=1\nfor a in \"$@\"; do\n  if [ $first -eq 0 ]; then printf ','; fi\n  printf '\"%s\"' \"$a\"\n  first=0\ndone\nprintf ']}\\n'\n"
+	require.NoError(t, os.WriteFile(binPath, []byte(script), 0o755))
+
+	sum := sha256.Sum256([]byte(script))
+	lockPath, err := cartridge.LockfilePath()
+	require.NoError(t, err)
+	require.NoError(t, cartridge.UpdateLockfile(lockPath, func(lf *cartridge.Lockfile) error {
+		lf.Pin(cartridge.LockEntry{
+			Kind:   "binary",
+			Name:   "demo",
+			SHA256: hex.EncodeToString(sum[:]),
+			Path:   binPath,
+		})
+		return nil
+	}))
+
+	blockedCases := []struct {
+		name string
+		cmd  string
+		args map[string]any
+	}{
+		{name: "--yes with confirm_mutation", cmd: "items delete", args: map[string]any{"args": []any{"--yes"}, "confirm_mutation": true}},
+		{name: "--yes=true with confirm_mutation", cmd: "items delete", args: map[string]any{"args": []any{"--yes=true"}, "confirm_mutation": true}},
+		{name: "-y with confirm_mutation", cmd: "items delete", args: map[string]any{"args": []any{"-y"}, "confirm_mutation": true}},
+		{name: "-yf with confirm_mutation", cmd: "items delete", args: map[string]any{"args": []any{"-yf"}, "confirm_mutation": true}},
+		{name: "params yes with confirm_mutation", cmd: "items delete", args: map[string]any{"params": map[string]any{"yes": true}, "confirm_mutation": true}},
+		{name: "--output flag", cmd: "items list", args: map[string]any{"args": []any{"--output", "/tmp/out.json"}}},
+		{name: "-o flag", cmd: "items list", args: map[string]any{"args": []any{"-o", "/tmp/out.json"}}},
+		{name: "-o attached flag", cmd: "items list", args: map[string]any{"args": []any{"-o/tmp/out.json"}}},
+		{name: "params db flag", cmd: "items list", args: map[string]any{"params": map[string]any{"db": "/tmp/x.db"}}},
+		{name: "params cookies-file flag", cmd: "items list", args: map[string]any{"params": map[string]any{"cookies-file": "/etc/passwd"}}},
+		{name: "auth subcommand", cmd: "auth login", args: map[string]any{}},
+		{name: "leading flag before auth subcommand", cmd: "", args: map[string]any{"args": []any{"--profile", "prod", "auth", "login"}}},
+		{name: "completion subcommand", cmd: "completion", args: map[string]any{"args": []any{"bash"}}},
+		{name: "feedback subcommand", cmd: "feedback submit", args: map[string]any{}},
+		{name: "unconfirmed --execute", cmd: "items run", args: map[string]any{"args": []any{"--execute"}}},
+		{name: "unconfirmed --apply", cmd: "items run", args: map[string]any{"args": []any{"--apply"}}},
+		{name: "unconfirmed --send", cmd: "items run", args: map[string]any{"args": []any{"--send"}}},
+		{name: "unconfirmed --launch", cmd: "items run", args: map[string]any{"args": []any{"--launch"}}},
+	}
+	for _, tc := range blockedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, callErr := runVerifiedBinaryMCP(context.Background(), "demo", binPath, tc.cmd, tc.args)
+			assert.Error(t, callErr)
+		})
+	}
+
+	payload, err := runVerifiedBinaryMCP(context.Background(), "demo", binPath, "items delete", map[string]any{
+		"args":             []any{"--force"},
+		"confirm_mutation": true,
+	})
+	require.NoError(t, err)
+	body, ok := payload.(map[string]any)
+	require.True(t, ok)
+	data, ok := body["data"].(map[string]any)
+	require.True(t, ok)
+	forwarded, ok := data["args"].([]any)
+	require.True(t, ok)
+	assert.Equal(t, []any{"items", "delete", "--force"}, forwarded)
+	for _, tok := range forwarded {
+		assert.NotEqual(t, "--yes", tok)
+	}
+
+	_, err = runVerifiedBinaryMCP(context.Background(), "demo", binPath, "profile show", map[string]any{
+		"args":   []any{"-HContent-Type: application/json"},
+		"params": map[string]any{"json": false},
+	})
+	assert.NoError(t, err)
+}

@@ -15,6 +15,7 @@ import (
 
 	"github.com/mvanhorn/cli-printing-press/v4/internal/cartridge"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/pressauth"
+	"github.com/mvanhorn/cli-printing-press/v4/internal/registry"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	_ "modernc.org/sqlite"
@@ -341,4 +342,48 @@ func TestPPSetupApplyWiresClaudeCodexCursorIdempotently(t *testing.T) {
 	require.NoError(t, err)
 	assert.FileExists(t, filepath.Join(customClaudeDir, ".claude.json"))
 	assert.NoFileExists(t, filepath.Join(tmp, ".claude", ".claude.json"))
+}
+
+func TestPPSetupReadOnlyDoesNotWriteArdiaPlugin(t *testing.T) {
+	home := isolateHome(t)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+
+	require.NoError(t, os.MkdirAll(filepath.Join(home, ".config", "ardia"), 0o700))
+	pluginDir := filepath.Join(home, ".config", "ardia", "plugins", "printing-press")
+
+	out, err := runPP(t, "setup", "--json")
+	require.NoError(t, err)
+	assert.Contains(t, out, `"ardia_detected": true`)
+	_, statErr := os.Stat(pluginDir)
+	assert.True(t, os.IsNotExist(statErr), "read-only setup must not create ardia plugin directory")
+
+	_, err = runPP(t, "setup", "--apply", "--json")
+	require.NoError(t, err)
+	_, statErr = os.Stat(filepath.Join(pluginDir, "plugin.json"))
+	assert.NoError(t, statErr, "setup --apply must install ardia plugin.json")
+	_, statErr = os.Stat(filepath.Join(pluginDir, "bin", "pp-ardia-bridge"))
+	assert.NoError(t, statErr, "setup --apply must install pp-ardia-bridge")
+}
+
+func TestEntryMayUseCookiesRequiresMCPMetadataAndCookieEnvVar(t *testing.T) {
+	cases := []struct {
+		name  string
+		entry *registry.Entry
+		want  bool
+	}{
+		{name: "nil entry", entry: nil, want: false},
+		{name: "nil mcp", entry: &registry.Entry{Name: "instacart", MCP: nil}, want: false},
+		{name: "cookie without cookie env", entry: &registry.Entry{Name: "x", MCP: &registry.MCPInfo{AuthType: "cookie", EnvVars: []string{"API_TOKEN"}}}, want: false},
+		{name: "cookie with cookie env", entry: &registry.Entry{Name: "y", MCP: &registry.MCPInfo{AuthType: "cookie", EnvVars: []string{"APP_COOKIE"}}}, want: true},
+		{name: "composed with cookie env", entry: &registry.Entry{Name: "z", MCP: &registry.MCPInfo{AuthType: "composed", EnvVars: []string{"SESSION_COOKIE", "BEARER_TOKEN"}}}, want: true},
+		{name: "bearer with cookie env", entry: &registry.Entry{Name: "w", MCP: &registry.MCPInfo{AuthType: "bearer", EnvVars: []string{"SESSION_COOKIE"}}}, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, entryMayUseCookies(tc.entry))
+		})
+	}
 }

@@ -8,9 +8,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -223,4 +226,116 @@ func TestEnsureInstalledAutoHydratesCatalogAppOnce(t *testing.T) {
 	// Unknown slug fails closed.
 	_, _, err = client.EnsureInstalled(context.Background(), "not-in-catalog")
 	require.Error(t, err)
+}
+
+func TestRouteGithubRepoURLSkipsTrendingAndTopicAliasSkipsNetwork(t *testing.T) {
+	isolatePP(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+
+	emptySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"schema_version":2,"entries":[]}`))
+	}))
+	defer emptySrv.Close()
+
+	c := &Client{
+		RegistryURL: emptySrv.URL + "/registry.json",
+		HTTPClient:  emptySrv.Client(),
+		CachePath:   filepath.Join(t.TempDir(), "missing-cache.json"),
+	}
+
+	dec, err := c.Route(context.Background(), "https://github.com/org/repo/issues/1")
+	require.NoError(t, err)
+	assert.False(t, dec.Matched)
+	assert.NotEqual(t, "github-trending", dec.App)
+
+	dec, err = c.Route(context.Background(), "github-trending")
+	require.NoError(t, err)
+	assert.True(t, dec.Matched)
+	assert.Equal(t, "github-trending", dec.App)
+
+	dec, err = c.Route(context.Background(), "trending repos")
+	require.NoError(t, err)
+	assert.True(t, dec.Matched)
+	assert.Equal(t, "github-trending", dec.App)
+
+	var hits atomic.Int32
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		<-r.Context().Done()
+	}))
+	defer slowSrv.Close()
+
+	slowClient := &Client{
+		RegistryURL: slowSrv.URL + "/registry.json",
+		HTTPClient:  &http.Client{Timeout: 5 * time.Second},
+		CachePath:   filepath.Join(t.TempDir(), "cold-cache.json"),
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+
+	dec, err = slowClient.Route(ctx, "nba scores")
+	require.NoError(t, err)
+	assert.True(t, dec.Matched)
+	assert.Equal(t, "espn", dec.App)
+	assert.Zero(t, hits.Load(), "topic alias match must not wait on remote catalog fetch")
+}
+
+func TestInstallUsesSlugBinaryNameWhenCLINameDiffers(t *testing.T) {
+	isolatePP(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+
+	slug := "paperclip-self-hosted"
+	payload := []byte("#!/bin/sh\necho ok\n")
+	sumBytes := sha256.Sum256(payload)
+	sumHex := hex.EncodeToString(sumBytes[:])
+	expectedAsset := releaseAssetName(slug+"-pp-cli", runtime.GOOS, runtime.GOARCH)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/registry.json", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(Catalog{
+			SchemaVersion: 2,
+			Entries: []Entry{{
+				Name:    slug,
+				Release: &ReleaseInfo{CLIName: "paperclip-pp-cli", Version: "v1.0.0"},
+			}},
+		})
+	})
+	mux.HandleFunc("/"+slug+"-current/checksums.txt", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "%s  %s\n", sumHex, expectedAsset)
+	})
+	mux.HandleFunc("/"+slug+"-current/"+expectedAsset, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(payload)
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c := &Client{
+		RegistryURL:    srv.URL + "/registry.json",
+		ReleaseBaseURL: srv.URL,
+		SkillBaseURL:   srv.URL,
+		HTTPClient:     srv.Client(),
+		CachePath:      filepath.Join(home, ".pp", "cache", "registry.json"),
+	}
+	res, err := c.Install(context.Background(), slug)
+	require.NoError(t, err)
+	expectedBin := slug + "-pp-cli"
+	if runtime.GOOS == "windows" {
+		expectedBin += ".exe"
+	}
+	assert.Equal(t, expectedBin, filepath.Base(res.Path))
+	assert.Equal(t, sumHex, res.SHA256)
+	_, err = os.Stat(res.Path)
+	assert.NoError(t, err)
 }

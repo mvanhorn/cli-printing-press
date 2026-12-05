@@ -89,6 +89,7 @@ type CommandSpec struct {
 	// Local driver fields (zero binary decompilation; reads user-owned local data).
 	DBPath   string `yaml:"db_path,omitempty" json:"db_path,omitempty"`
 	SQL      string `yaml:"sql,omitempty" json:"sql,omitempty"`
+	Root     string `yaml:"root,omitempty" json:"root,omitempty"`
 	Glob     string `yaml:"glob,omitempty" json:"glob,omitempty"`
 	Format   string `yaml:"format,omitempty" json:"format,omitempty"`
 	OSEngine string `yaml:"os_engine,omitempty" json:"os_engine,omitempty"`
@@ -193,6 +194,18 @@ func (c *Cartridge) Validate() error {
 			if strings.TrimSpace(cmd.Glob) == "" {
 				return fmt.Errorf("local-files command %q requires glob", cmdName)
 			}
+			if root := strings.TrimSpace(cmd.Root); root != "" {
+				if strings.Contains(root, "{") || strings.ContainsAny(root, "*?[") {
+					return fmt.Errorf("local-files command %q root %q must be a static directory path", cmdName, cmd.Root)
+				}
+				if err := validateRelativeGlobPattern(cmd.Glob); err != nil {
+					return fmt.Errorf("local-files command %q invalid glob: %w", cmdName, err)
+				}
+			} else if strings.Contains(cmd.Glob, "{") {
+				if _, ok := staticGlobRoot(cmd); !ok {
+					return fmt.Errorf("local-files command %q parameterized glob %q requires root or static directory prefix", cmdName, cmd.Glob)
+				}
+			}
 		case DriverOSAutomation:
 			if strings.TrimSpace(cmd.OSScript) == "" {
 				return fmt.Errorf("os-automation command %q requires os_script", cmdName)
@@ -255,7 +268,8 @@ func (c *Cartridge) HostAllowed(hostname string) bool {
 	return false
 }
 
-// MatchDomain reports whether host matches any declared domain or homepage host.
+// MatchDomain reports whether host matches any declared domain or, when no
+// explicit domains are configured, a root-level homepage host.
 func (c *Cartridge) MatchDomain(host string) bool {
 	h := normalizeHost(host)
 	if h == "" {
@@ -267,8 +281,8 @@ func (c *Cartridge) MatchDomain(host string) bool {
 			return true
 		}
 	}
-	if c.Homepage != "" {
-		if u, err := url.Parse(c.Homepage); err == nil {
+	if len(c.Domains) == 0 && c.Homepage != "" {
+		if u, err := url.Parse(c.Homepage); err == nil && (u.Path == "" || u.Path == "/") {
 			hp := normalizeHost(u.Hostname())
 			if hp != "" && (h == hp || strings.HasSuffix(h, "."+hp)) {
 				return true
@@ -276,6 +290,46 @@ func (c *Cartridge) MatchDomain(host string) bool {
 		}
 	}
 	return false
+}
+
+// staticGlobRoot returns the containment directory for a local-files command:
+// an explicit cmd.Root when set, or a non-root static directory prefix before
+// the first placeholder in cmd.Glob.
+func staticGlobRoot(cmd CommandSpec) (string, bool) {
+	if root := strings.TrimSpace(cmd.Root); root != "" {
+		if strings.Contains(root, "{") || strings.ContainsAny(root, "*?[") {
+			return "", false
+		}
+		return root, true
+	}
+	glob := strings.TrimSpace(cmd.Glob)
+	prefix, _, ok := strings.Cut(glob, "{")
+	if !ok {
+		return "", false
+	}
+	lastSep := strings.LastIndexAny(prefix, "/\\")
+	if lastSep < 0 {
+		return "", false
+	}
+	dir := strings.TrimRight(prefix[:lastSep+1], "/\\")
+	if dir == "" || dir == "." || dir == ".." || (len(dir) == 2 && dir[1] == ':') || strings.ContainsAny(dir, "*?[") {
+		return "", false
+	}
+	return dir, true
+}
+
+func validateRelativeGlobPattern(glob string) error {
+	trimmed := strings.TrimSpace(glob)
+	if trimmed == "" {
+		return fmt.Errorf("empty glob")
+	}
+	if strings.HasPrefix(trimmed, "~") || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) || filepath.IsAbs(trimmed) || filepath.VolumeName(trimmed) != "" {
+		return fmt.Errorf("glob %q must be relative to root", glob)
+	}
+	if slices.Contains(strings.FieldsFunc(trimmed, func(r rune) bool { return r == '/' || r == '\\' }), "..") {
+		return fmt.Errorf("glob %q must not contain '..'", glob)
+	}
+	return nil
 }
 
 func normalizeHost(raw string) string {

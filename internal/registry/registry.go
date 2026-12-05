@@ -155,6 +155,42 @@ func (c *Client) Load(ctx context.Context, forceRefresh bool) (*Catalog, error) 
 	return &Catalog{SchemaVersion: 2}, nil
 }
 
+func (c *Client) loadCachedCatalog() *Catalog {
+	if c.CachePath != "" {
+		if cat, err := readCatalogFile(c.CachePath); err == nil {
+			return cat
+		}
+	}
+	if c.LocalRepoPath != "" {
+		if cat, err := readCatalogFile(c.LocalRepoPath); err == nil {
+			return cat
+		}
+	}
+	return nil
+}
+
+func catalogRouteDecision(trimmed, host string, match *Entry, fallback string) *RouteDecision {
+	_, isInstalled := InstalledBinaryPath(match.Name)
+	return &RouteDecision{
+		Matched:         true,
+		Input:           trimmed,
+		Host:            host,
+		App:             match.Name,
+		Mode:            "prebuilt-binary",
+		Installed:       isInstalled,
+		Description:     match.Description,
+		RecommendedCmd:  fmt.Sprintf("pp run %s --help", match.Name),
+		InstallCmd:      fmt.Sprintf("pp use %s", match.Name),
+		BrowserFallback: fallback,
+		EstimatedSavings: &SavingsEstimate{
+			BrowserMS:     4500,
+			PPMS:          180,
+			BrowserTokens: 12000,
+			PPTokens:      180,
+		},
+	}
+}
+
 // Search ranks catalog entries matching query and optional category.
 func (c *Client) Search(cat *Catalog, query, category string, limit int) []Entry {
 	if cat == nil {
@@ -294,35 +330,15 @@ func (c *Client) Route(ctx context.Context, input string) (*RouteDecision, error
 		}
 	}
 
-	// 3. Check 616+ Printing Press Library registry entries.
-	cat, _ := c.Load(ctx, false)
-	if cat != nil {
+	// 3a. Check locally cached/repo registry entries without hitting the network.
+	if cat := c.loadCachedCatalog(); cat != nil {
 		if match := matchCatalogEntry(cat, trimmed, host); match != nil {
-			_, isInstalled := InstalledBinaryPath(match.Name)
-			recCmd := fmt.Sprintf("pp run %s --help", match.Name)
-			return &RouteDecision{
-				Matched:         true,
-				Input:           trimmed,
-				Host:            host,
-				App:             match.Name,
-				Mode:            "prebuilt-binary",
-				Installed:       isInstalled,
-				Description:     match.Description,
-				RecommendedCmd:  recCmd,
-				InstallCmd:      fmt.Sprintf("pp use %s", match.Name),
-				BrowserFallback: fallback,
-				EstimatedSavings: &SavingsEstimate{
-					BrowserMS:     4500,
-					PPMS:          180,
-					BrowserTokens: 12000,
-					PPTokens:      180,
-				},
-			}, nil
+			return catalogRouteDecision(trimmed, host, match, fallback), nil
 		}
 	}
 
-	// 4. Only after no explicit app name or domain matched anywhere, check
-	// topic aliases on installed and built-in cartridges.
+	// 3b. Check topic aliases on installed and built-in cartridges before
+	// blocking on a cold network fetch.
 	if host == "" {
 		for _, cart := range installed {
 			if matchCartridgeAlias(cart, trimmed) {
@@ -333,6 +349,14 @@ func (c *Client) Route(ctx context.Context, input string) (*RouteDecision, error
 			if matchCartridgeAlias(cart, trimmed) {
 				return buildCartridgeDecision(trimmed, host, cart, true, fallback), nil
 			}
+		}
+	}
+
+	// 4. Cold-cache network lookup against the full Printing Press Library.
+	cat, _ := c.Load(ctx, false)
+	if cat != nil {
+		if match := matchCatalogEntry(cat, trimmed, host); match != nil {
+			return catalogRouteDecision(trimmed, host, match, fallback), nil
 		}
 	}
 
@@ -583,15 +607,12 @@ func (c *Client) Install(ctx context.Context, slug string) (*InstallResult, erro
 		return nil, fmt.Errorf("app %q not found in catalog (try `pp search %s` or `pp record <url>`)", clean, clean)
 	}
 
+	// Releases in printing-press-library publish binaries named `<slug>-pp-cli`,
+	// even when entry.Release.CLIName omits a suffix from the slug.
 	cliName := clean + "-pp-cli"
 	version := "current"
-	if entry.Release != nil {
-		if entry.Release.CLIName != "" {
-			cliName = entry.Release.CLIName
-		}
-		if entry.Release.Version != "" {
-			version = entry.Release.Version
-		}
+	if entry.Release != nil && entry.Release.Version != "" {
+		version = entry.Release.Version
 	}
 
 	assetName := releaseAssetName(cliName, runtime.GOOS, runtime.GOARCH)

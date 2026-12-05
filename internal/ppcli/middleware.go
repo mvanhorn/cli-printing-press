@@ -190,15 +190,16 @@ func newAuthCmd() *cobra.Command {
 					cookieMap = m
 					source = "firefox-family"
 				} else {
+					browserCmd, browserHint := cartridge.DefaultBrowserOpenCommand("https://" + domain)
 					return &cartridge.ExecError{
 						Code:    cartridge.ExitAuth,
 						Class:   cartridge.ClassAuthError,
 						Message: fmt.Sprintf("no active session cookies found for %s in agentcookie, Ardia, or Firefox", domain),
-						Hint:    fmt.Sprintf("sign in via Ardia and retry `pp auth sync %s`, or run Cartridges inside Chrome with `pp run %s <cmd> --via browse`", app, app),
+						Hint:    fmt.Sprintf("%s and retry `pp auth sync %s`, or run Cartridges inside Chrome with `pp run %s <cmd> --via browse`", browserHint, app, app),
 						Handoff: &cartridge.HandoffHint{
 							Action:     "sign_in",
 							URL:        "https://" + domain,
-							BrowserCmd: fmt.Sprintf("ARDIA_BACKGROUND=1 ardia browse open https://%s", domain),
+							BrowserCmd: browserCmd,
 							Reason:     "no local session found for " + domain,
 							ResumeCmd:  fmt.Sprintf("pp auth sync %s", app),
 						},
@@ -315,28 +316,26 @@ func hydrateAndExecLibraryBinary(cmd *cobra.Command, app string, childArgs []str
 		if entry, err := reg.LookupEntry(cmd.Context(), app); err == nil && entry.Homepage != "" && entryMayUseCookies(entry) {
 			if u, uerr := url.Parse(entry.Homepage); uerr == nil && u.Hostname() != "" {
 				dom := strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.")
-				needsCookieEnv := entry.MCP != nil && strings.EqualFold(entry.MCP.AuthType, "cookie")
+				cookieEnvVars := entryCookieEnvVars(entry)
 				existingState, existingErr := loadPressAuthState(dom)
 				freshCached := existingErr == nil && sessionbridge.IsPressAuthFresh(existingState, time.Now().UTC())
 				var cookieHeader string
 				switch {
 				case freshCached:
-					if needsCookieEnv {
-						cookieHeader = sessionbridge.JoinCookies(existingState.Cookies)
-					}
+					cookieHeader = sessionbridge.JoinCookies(existingState.Cookies)
 				case strings.TrimSpace(os.Getenv("PP_NO_ARDIA_COOKIES")) != "1":
 					if hdr, cookieMap, aerr := sessionbridge.ResolveArdiaDomainCookies(cmd.Context(), dom); aerr == nil && len(cookieMap) > 0 {
 						_ = savePressAuthState(mergePressAuthCookies(existingState, dom, cookieMap))
 						cookieHeader = hdr
-					} else if needsCookieEnv && existingState != nil && len(existingState.Cookies) > 0 {
+					} else if existingState != nil && len(existingState.Cookies) > 0 {
 						cookieHeader = sessionbridge.JoinCookies(existingState.Cookies)
 					}
-				case needsCookieEnv && existingState != nil && len(existingState.Cookies) > 0:
+				case existingState != nil && len(existingState.Cookies) > 0:
 					cookieHeader = sessionbridge.JoinCookies(existingState.Cookies)
 				}
-				if needsCookieEnv && cookieHeader != "" {
-					for _, envName := range entry.MCP.EnvVars {
-						if strings.Contains(strings.ToUpper(envName), "COOKIE") && os.Getenv(envName) == "" {
+				if cookieHeader != "" {
+					for _, envName := range cookieEnvVars {
+						if os.Getenv(envName) == "" {
 							env = append(env, envName+"="+cookieHeader)
 						}
 					}
@@ -353,13 +352,26 @@ func hydrateAndExecLibraryBinary(cmd *cobra.Command, app string, childArgs []str
 	return proc.Run()
 }
 
+func entryCookieEnvVars(entry *registry.Entry) []string {
+	if entry == nil || entry.MCP == nil {
+		return nil
+	}
+	var out []string
+	for _, envName := range entry.MCP.EnvVars {
+		if strings.Contains(strings.ToUpper(envName), "COOKIE") {
+			out = append(out, envName)
+		}
+	}
+	return out
+}
+
 func entryMayUseCookies(entry *registry.Entry) bool {
 	if entry == nil || entry.MCP == nil {
-		return true
+		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(entry.MCP.AuthType)) {
-	case "", "cookie", "browser_cookie", "session":
-		return true
+	case "cookie", "browser_cookie", "session", "composed":
+		return len(entryCookieEnvVars(entry)) > 0
 	default:
 		return false
 	}
@@ -573,11 +585,9 @@ func newSetupCmd() *cobra.Command {
 				ardiaInstalled = true
 			}
 			ardiaPluginPath := ""
-			if ardiaInstalled {
-				pluginDir := filepath.Join(home, ".config", "ardia", "plugins", "printing-press")
-				if err := installArdiaPlugin(pluginDir); err == nil {
-					ardiaPluginPath = pluginDir
-				}
+			pluginDir := filepath.Join(home, ".config", "ardia", "plugins", "printing-press")
+			if ardiaInstalled && hasDir(pluginDir) {
+				ardiaPluginPath = pluginDir
 			}
 
 			browseInstalled := false
@@ -591,6 +601,14 @@ func newSetupCmd() *cobra.Command {
 			var applied []string
 			var applyErrs []string
 			if apply {
+				if ardiaInstalled {
+					if err := installArdiaPlugin(pluginDir); err != nil {
+						applyErrs = append(applyErrs, fmt.Sprintf("%s: %v", pluginDir, err))
+					} else {
+						ardiaPluginPath = pluginDir
+						applied = append(applied, pluginDir)
+					}
+				}
 				defaultClaudeDir := filepath.Clean(filepath.Join(home, ".claude"))
 				claudeCfgDir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR"))
 				if claudeCfgDir != "" && filepath.Clean(claudeCfgDir) != defaultClaudeDir && hasDir(claudeCfgDir) {
@@ -755,30 +773,7 @@ func isPPExecutableName(base, goos string) bool {
 }
 
 func withConfigFileLock(cfgPath string, fn func() error) error {
-	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
-		return err
-	}
-	lockPath := cfgPath + ".pp.lock"
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err == nil {
-			_ = f.Close()
-			defer func() { _ = os.Remove(lockPath) }()
-			return fn()
-		}
-		if !os.IsExist(err) {
-			return err
-		}
-		if info, sErr := os.Stat(lockPath); sErr == nil && time.Since(info.ModTime()) > 30*time.Second {
-			_ = os.Remove(lockPath)
-			continue
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("timed out waiting for config lock %s", lockPath)
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
+	return cartridge.WithFileLock(cfgPath+".pp.lock", 5*time.Second, fn)
 }
 
 func writeFileAtomicUnique(dstPath string, data []byte, perm os.FileMode) error {
