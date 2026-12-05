@@ -528,3 +528,91 @@ func TestDefaultBrowserOpenCommandDoesNotAssumeArdia(t *testing.T) {
 	assert.Contains(t, hint, "https://example.com/login")
 	assert.NotContains(t, strings.ToLower(hint), "ardia")
 }
+
+func TestLocalFilesAndExpandLocalPathHandleGlobMetacharactersInHome(t *testing.T) {
+	isolateEnv(t)
+	home := filepath.Join(t.TempDir(), "dev[1]")
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+
+	docsDir := filepath.Join(home, "Documents")
+	require.NoError(t, os.MkdirAll(docsDir, 0o700))
+	notePath := filepath.Join(docsDir, "note.md")
+	require.NoError(t, os.WriteFile(notePath, []byte("# Bracket Home\nok\n"), 0o600))
+
+	builtins, err := Builtins()
+	require.NoError(t, err)
+	var notes *Cartridge
+	for _, c := range builtins {
+		if c.Name == "local-notes" {
+			notes = c
+			break
+		}
+	}
+	require.NotNil(t, notes)
+
+	res, err := Execute(context.Background(), notes, "search", RunOptions{
+		Params:         map[string]string{"glob": "*.md"},
+		SkipLockVerify: true,
+	})
+	require.NoError(t, err)
+	rows, ok := res.Data.([]any)
+	require.True(t, ok)
+	require.Len(t, rows, 1)
+	row, ok := rows[0].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, notePath, row["path"])
+
+	workDir := filepath.Join(home, "Notes", "work")
+	require.NoError(t, os.MkdirAll(workDir, 0o700))
+	workNote := filepath.Join(workDir, "a.md")
+	require.NoError(t, os.WriteFile(workNote, []byte("# Work\nyes\n"), 0o600))
+
+	prefixCart := &Cartridge{
+		Schema: SchemaVersionV1,
+		Name:   "notes-prefix",
+		Commands: map[string]CommandSpec{
+			"scan": {
+				Description: "static prefix under bracketed home",
+				Driver:      DriverLocalFiles,
+				Glob:        "~/Notes/{sub}/*.md",
+				Params: map[string]ParamSpec{
+					"sub": {Type: "string", Required: true},
+				},
+			},
+		},
+	}
+	require.NoError(t, prefixCart.Validate())
+	res, err = Execute(context.Background(), prefixCart, "scan", RunOptions{
+		Params:         map[string]string{"sub": "work"},
+		SkipLockVerify: true,
+	})
+	require.NoError(t, err)
+	rows, ok = res.Data.([]any)
+	require.True(t, ok)
+	require.Len(t, rows, 1)
+	row, ok = rows[0].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, workNote, row["path"])
+
+	libDir := filepath.Join(home, "Library")
+	require.NoError(t, os.MkdirAll(libDir, 0o700))
+	histPath := filepath.Join(libDir, "History")
+	require.NoError(t, os.WriteFile(histPath, []byte("sqlite"), 0o600))
+
+	resolvedLiteral, err := expandLocalPath("~/Library/History")
+	require.NoError(t, err)
+	assert.Equal(t, histPath, resolvedLiteral)
+
+	profDir := filepath.Join(home, "Profiles", "Profile 1")
+	require.NoError(t, os.MkdirAll(profDir, 0o700))
+	profHist := filepath.Join(profDir, "History")
+	require.NoError(t, os.WriteFile(profHist, []byte("sqlite"), 0o600))
+
+	resolvedGlob, err := expandLocalPath("~/Profiles/Profile */History")
+	require.NoError(t, err)
+	assert.Equal(t, profHist, resolvedGlob)
+}
