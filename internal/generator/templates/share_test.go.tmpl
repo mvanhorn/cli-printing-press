@@ -116,6 +116,84 @@ func TestShare_ExportThenImportRoundtrip(t *testing.T) {
 	}
 }
 
+// TestShare_ImportedSyncFiltersAreUnknown proves that a snapshot carrying
+// sync_state does not carry filter records: those describe the exporting
+// mirror, and a partial allowlist need not carry the data they describe.
+func TestShare_ImportedSyncFiltersAreUnknown(t *testing.T) {
+	skipIfNoGit(t)
+	if !isSnapshotTable("sync_state") {
+		t.Skip("sync_state is not in the snapshot allowlist")
+	}
+	ctx := context.Background()
+	src := openStore(t)
+	if _, err := src.DB().ExecContext(ctx, `INSERT INTO sync_state
+		(resource_type, last_cursor, last_synced_at, total_count, last_attempt_complete, scope_key, filters_hash)
+		VALUES ('filters_seed', '', '2026-01-02T03:04:05Z', 3, 1, '', '')`); err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{RepoPath: filepath.Join(t.TempDir(), "share-repo")}
+	if _, err := Export(ctx, src, opts); err != nil {
+		t.Fatalf("export: %v", err)
+	}
+	dst := openStore(t)
+	if _, err := Import(ctx, dst, opts); err != nil {
+		t.Fatalf("import: %v", err)
+	}
+	var complete int
+	var hash sql.NullString
+	err := dst.DB().QueryRowContext(ctx, `SELECT last_attempt_complete, filters_hash FROM sync_state WHERE resource_type = 'filters_seed'`).Scan(&complete, &hash)
+	if err != nil {
+		t.Fatalf("imported checkpoint: %v", err)
+	}
+	if complete != 1 {
+		t.Fatalf("imported checkpoint lost its progress: complete=%d", complete)
+	}
+	if hash.Valid {
+		t.Fatalf("imported filters_hash = %+v, want NULL", hash)
+	}
+}
+
+// TestShare_ImportClearsReplacedTableFilters proves that an import that
+// keeps sync_state local clears the filter record of the tables it replaced
+// and leaves the rest alone.
+func TestShare_ImportClearsReplacedTableFilters(t *testing.T) {
+	skipIfNoGit(t)
+	if isSnapshotTable("sync_state") || isSnapshotTable("resources") || len(SnapshotTables) == 0 {
+		t.Skip("allowlist carries sync_state or the generic resources table")
+	}
+	ctx := context.Background()
+	opts := Options{RepoPath: filepath.Join(t.TempDir(), "share-repo")}
+	if _, err := Export(ctx, openStore(t), opts); err != nil {
+		t.Fatalf("export: %v", err)
+	}
+	dst := openStore(t)
+	replaced := SnapshotTables[0]
+	for _, resource := range []string{replaced, "filters_untouched"} {
+		if _, err := dst.DB().ExecContext(ctx, `INSERT INTO sync_state
+			(resource_type, last_cursor, last_synced_at, total_count, last_attempt_complete, scope_key, filters_hash)
+			VALUES (?, '', '2026-01-02T03:04:05Z', 3, 1, '', '')`, resource); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Import(ctx, dst, opts); err != nil {
+		t.Fatalf("import: %v", err)
+	}
+	read := func(resource string) sql.NullString {
+		t.Helper()
+		var hash sql.NullString
+		if err := dst.DB().QueryRowContext(ctx, `SELECT filters_hash FROM sync_state WHERE resource_type = ?`, resource).Scan(&hash); err != nil {
+			t.Fatalf("read %s: %v", resource, err)
+		}
+		return hash
+	}
+	if hash := read(replaced); hash.Valid {
+		t.Fatalf("filters_hash of replaced table %s = %+v, want NULL", replaced, hash)
+	}
+	if hash := read("filters_untouched"); !hash.Valid || hash.String != "" {
+		t.Fatalf("filters_hash of a table the import did not touch = %+v, want it kept", hash)
+	}
+}
+
 func TestShare_ChooseSnapshotSeedTable(t *testing.T) {
 	cases := []struct {
 		name    string

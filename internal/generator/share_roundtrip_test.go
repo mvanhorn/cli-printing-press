@@ -42,6 +42,11 @@ func TestGenerateShareRoundtripAcrossSnapshotTables(t *testing.T) {
 			require.NoError(t, err, out)
 			require.Contains(t, out, "--- PASS: TestShare_ExportThenImportRoundtrip")
 			require.NotContains(t, out, "--- SKIP: TestShare_ExportThenImportRoundtrip")
+			if tc.name == "with_sync_state" {
+				require.Contains(t, out, "--- PASS: TestShare_ImportedSyncFiltersAreUnknown")
+			} else {
+				require.Contains(t, out, "--- PASS: TestShare_ImportClearsReplacedTableFilters")
+			}
 			if tc.full {
 				runGoCommand(t, outputDir, "test", "-count=1", "./...")
 			}

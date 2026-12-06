@@ -49,7 +49,7 @@ func TestGeneratedSyncClearDoesNotMarkComplete(t *testing.T) {
 	require.Less(t, sinceAt, clearAt, "invalid --since must be rejected before any checkpoint clear")
 	require.Less(t, strings.LastIndex(syncSrc, "ClearSyncScopeIfCurrent"), stopAt, "cancellation must be observed after the clears and before the walk")
 	require.Less(t, stopAt, walkAt)
-	require.Contains(t, storeSrc, "UPDATE sync_state SET last_cursor = '', last_synced_at = ?, total_count = 0, last_attempt_complete = 0 WHERE resource_type = ?")
+	require.Contains(t, storeSrc, "UPDATE sync_state SET last_cursor = '', last_synced_at = ?, total_count = 0, last_attempt_complete = 0, filters_hash = NULL WHERE resource_type = ?")
 	require.NotContains(t, storeSrc, "last_attempt_complete = 1 WHERE resource_type = ?")
 
 	behaviorTest := strings.ReplaceAll(syncClearCheckpointBehaviorTest, "SYNCCLEAR_BASE_URL", naming.EnvPrefix(apiSpec.Name)+"_BASE_URL")
