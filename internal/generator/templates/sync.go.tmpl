@@ -5175,7 +5175,9 @@ func syncFiltersHash(resource string, dependent bool, explicitSince, dates strin
 		add("global-param", userParams.trueGlobal)
 		add("resource-param", userParams.perResource[resource])
 	}
-	if v := strings.TrimSpace(explicitSince); v != "" {
+	// A resource with no incremental filter drops --since and walks every
+	// page, so the value narrows nothing there.
+	if v := strings.TrimSpace(explicitSince); v != "" && syncResourceSinceParam(resource) != "" {
 		lines = append(lines, "since="+v)
 	}
 	if v := strings.TrimSpace(dates); v != "" {

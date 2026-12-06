@@ -394,9 +394,34 @@ func clearImportedSyncFilters(ctx context.Context, tx *sql.Tx) error {
 		}
 		return nil
 	}
-	for _, table := range SnapshotTables {
-		if _, err := tx.ExecContext(ctx, clear+` WHERE resource_type = ?`, table); err != nil {
-			return fmt.Errorf("clear sync filters for %s: %w", table, err)
+	// A checkpoint is keyed by the resource name (such as "work-items"), but a
+	// snapshot table carries the typed table name (such as "work_items"), so
+	// match each checkpoint through its typed table as well as by name.
+	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT resource_type FROM sync_state`)
+	if err != nil {
+		return fmt.Errorf("list sync checkpoints: %w", err)
+	}
+	var replaced []string
+	for rows.Next() {
+		var resourceType string
+		if err := rows.Scan(&resourceType); err != nil {
+			rows.Close()
+			return fmt.Errorf("list sync checkpoints: %w", err)
+		}
+		table, typed := store.TypedListTable(resourceType)
+		if isSnapshotTable(resourceType) || (typed && isSnapshotTable(table)) {
+			replaced = append(replaced, resourceType)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("list sync checkpoints: %w", err)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("list sync checkpoints: %w", err)
+	}
+	for _, resourceType := range replaced {
+		if _, err := tx.ExecContext(ctx, clear+` WHERE resource_type = ?`, resourceType); err != nil {
+			return fmt.Errorf("clear sync filters for %s: %w", resourceType, err)
 		}
 	}
 	return nil

@@ -280,6 +280,14 @@ func TestWalkRecordsFilters(t *testing.T) {
 		}
 	}
 
+	// A resource with no incremental filter drops --since and walks every
+	// page, so the walk is unfiltered.
+	db = covDB(t)
+	covFlat(t, &covClient{body: func(string, map[string]string) json.RawMessage { return covItems("a") }}, db, "notes", "2024-01-01T00:00:00Z", true, nil)
+	if cp := covCP(t, db, "notes", ""); !covUnfiltered(cp) {
+		t.Fatalf("--since on a resource without an incremental filter = %+v, want complete and unfiltered", cp)
+	}
+
 	// A global-scope selector keys the checkpoint instead of filtering it.
 	db = covDB(t)
 	params := &syncUserParams{trueGlobal: map[string]string{"account_id": "acct-a"}}
