@@ -666,6 +666,20 @@ func TestEmptyParentStampsProvenChild(t *testing.T) {
 		"never synced parent": func(t *testing.T, db *store.Store) (*covClient, *syncUserParams) {
 			return empty(t), nil
 		},
+		"discriminator-dispatched parent": func(t *testing.T, db *store.Store) (*covClient, *syncUserParams) {
+			c := empty(t)
+			covFlat(t, c, db, "projects", "", true, nil)
+			prev, had := discriminatorDispatchers["projects"]
+			discriminatorDispatchers["projects"] = discriminatorDispatch{Field: "kind", Values: map[string]string{"client": "clients"}}
+			t.Cleanup(func() {
+				if had {
+					discriminatorDispatchers["projects"] = prev
+				} else {
+					delete(discriminatorDispatchers, "projects")
+				}
+			})
+			return c, nil
+		},
 		"dry run": func(t *testing.T, db *store.Store) (*covClient, *syncUserParams) {
 			c := empty(t)
 			covFlat(t, c, db, "projects", "", true, nil)

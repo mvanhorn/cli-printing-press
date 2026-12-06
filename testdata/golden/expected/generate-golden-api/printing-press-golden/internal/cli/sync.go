@@ -4134,6 +4134,11 @@ func syncStampEmptyParentChild(c any, db *store.Store, dep dependentResourceDef,
 	if syncFiltersHash(dep.Name, true, sinceTS, dates, userParams) != "" {
 		return false, nil
 	}
+	// A discriminator-dispatched parent stores its rows under the resources
+	// they route to, so its own table can be empty while parents exist.
+	if _, dispatched := discriminatorDispatchers[dep.ParentTable]; dispatched {
+		return false, nil
+	}
 	// Key the parent as this run would: a parent that is itself a dependent
 	// gets a dependent scope key, so a tenant selector that reached it through
 	// flat --param is compared on the parent's own terms.
