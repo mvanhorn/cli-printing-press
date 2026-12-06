@@ -431,8 +431,10 @@ Run 'printing-press-golden-pp-cli doctor' to verify auth and connectivity.`,
 		case "auto", "live", "local":
 			// valid
 		default:
-			return fmt.Errorf("invalid --data-source value %q: must be auto, live, or local", flags.dataSource)
+			return usageErr(fmt.Errorf("invalid --data-source value %q: must be auto, live, or local", flags.dataSource))
 		}
+		// Strategy mismatches stay plain errors. Only an unrecognized
+		// enum value is a usage error.
 		if err := validateDataSourceStrategy(flags, commandDataSourceAnnotation(cmd)); err != nil {
 			return err
 		}
@@ -1035,7 +1037,8 @@ var localDataWriterCommands = map[string]bool{"sync": true, "workflow archive": 
 // applyLocalDataEnv folds the local-data env switches into the parsed flags.
 // The disable switch outranks every flag so an agent-supplied argument cannot
 // undo the operator's choice. Reading a store that already exists saves
-// nothing new, so local reads stay available.
+// nothing new, so local reads stay available. An invalid data-source value
+// is a usage error; a conflict with the disable switch stays a plain error.
 func applyLocalDataEnv(cmd *cobra.Command, flags *rootFlags) error {
 	if localDataDisabled() {
 		flags.noCache = true
@@ -1059,7 +1062,7 @@ func applyLocalDataEnv(cmd *cobra.Command, flags *rootFlags) error {
 		case "auto", "live", "local":
 			flags.dataSource = value
 		default:
-			return fmt.Errorf("invalid %s value %q: must be auto, live, or local", dataSourceEnvVar, value)
+			return usageErr(fmt.Errorf("invalid %s value %q: must be auto, live, or local", dataSourceEnvVar, value))
 		}
 	}
 	return nil
