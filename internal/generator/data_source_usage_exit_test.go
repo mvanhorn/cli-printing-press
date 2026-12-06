@@ -2,10 +2,10 @@ package generator
 
 import (
 	"path/filepath"
-	"runtime"
 	"testing"
 
 	"github.com/mvanhorn/cli-printing-press/v4/internal/naming"
+	"github.com/mvanhorn/cli-printing-press/v4/internal/platform"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/spec"
 	"github.com/stretchr/testify/require"
 )
@@ -132,14 +132,14 @@ func buildPrintedCLI(t *testing.T, apiSpec *spec.APISpec, vision VisionTemplateS
 	t.Helper()
 	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
 	gen := New(apiSpec, outputDir)
+	// The MCP command is always emitted and imports internal/mcp. That
+	// package's non-test files exist only when MCP is selected.
+	vision.MCP = true
 	gen.VisionSet = vision
 	require.NoError(t, gen.Generate())
+	requireGeneratedCompiles(t, outputDir)
 
-	exe := ""
-	if runtime.GOOS == "windows" {
-		exe = ".exe"
-	}
-	binName := naming.CLI(apiSpec.Name) + exe
+	binName := platform.ExecutablePath(naming.CLI(apiSpec.Name))
 	runGoCommand(t, outputDir, "build", "-o", "./"+binName, "./cmd/"+naming.CLI(apiSpec.Name))
 	return outputDir, filepath.Join(outputDir, binName)
 }
