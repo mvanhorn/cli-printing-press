@@ -48,7 +48,6 @@ func TestGeneratedDataSourceUsageExit(t *testing.T) {
 	invalidThrottle := `invalid --throttle-mode value "bogus": must be strict, lenient, or off`
 
 	for _, source := range []string{"auto", "live", "local"} {
-		source := source
 		t.Run("valid flag "+source, func(t *testing.T) {
 			assertPrintedExit(t, storeBin, nil, 0, "", invalidFlag, "version", "--data-source", source)
 		})
@@ -74,7 +73,6 @@ func TestGeneratedDataSourceUsageExit(t *testing.T) {
 		assertPrintedExit(t, storeBin, []string{dataSourceEnv + "=bogus"}, 0, "", invalidEnv, "version", "--data-source", "live")
 	})
 	for _, mode := range []string{"strict", "lenient", "off"} {
-		mode := mode
 		t.Run("valid throttle "+mode, func(t *testing.T) {
 			assertPrintedExit(t, storeBin, nil, 0, "", "invalid --throttle-mode", "version", "--throttle-mode", mode)
 		})
