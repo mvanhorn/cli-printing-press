@@ -4401,25 +4401,6 @@ func (s *Store) Count(resourceType string) (int, error) {
 	return count, err
 }
 
-// HasStoredRows reports whether any row of resourceType is stored, in its
-// typed table (when it has one) or in the generic resources table. Unlike the
-// parent enumerations, it counts rows whose key fields are empty.
-func (s *Store) HasStoredRows(resourceType string) (bool, error) {
-	var table string
-	err := s.db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name=?`, resourceType).Scan(&table)
-	if err != nil && err != sql.ErrNoRows {
-		return false, err
-	}
-	var found bool
-	if table != "" {
-		if err := s.db.QueryRow(fmt.Sprintf(`SELECT EXISTS(SELECT 1 FROM "%s")`, strings.ReplaceAll(table, `"`, `""`))).Scan(&found); err != nil || found {
-			return found, err
-		}
-	}
-	err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM resources WHERE resource_type = ?)`, resourceType).Scan(&found)
-	return found, err
-}
-
 // resourceTypeRenameBatchSize bounds how many cached payloads are held
 // while a legacy resource_type moves onto its canonical name. The move stays
 // one transaction, so a later batch failing does not leave both spellings populated.

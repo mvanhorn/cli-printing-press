@@ -116,13 +116,13 @@ func TestSyncFiltersRecord(t *testing.T) {
 	require.NoError(t, err)
 	syncSrc, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "sync.go"))
 	require.NoError(t, err)
-	for _, needle := range []string{"filters_hash TEXT", "type SyncFilters struct", "func (s *Store) ReadSyncCheckpoint(", "func (s *Store) SaveSyncStateAtInScopeWithFilters(", "func (s *Store) HasStoredRows("} {
+	for _, needle := range []string{"filters_hash TEXT", "type SyncFilters struct", "func (s *Store) ReadSyncCheckpoint(", "func (s *Store) SaveSyncStateAtInScopeWithFilters("} {
 		require.Contains(t, string(storeSrc), needle)
 	}
-	for _, needle := range []string{"func syncFiltersHash(", "func syncRecordedFilters(", "func syncStampEmptyParentChild(", "db.SaveSyncStateInScopeWithFilters(dep.Name, scopeKey"} {
+	for _, needle := range []string{"func syncFiltersHash(", "func syncRecordedFilters(", "db.SaveSyncStateInScopeWithFilters(dep.Name, scopeKey"} {
 		require.Contains(t, string(syncSrc), needle)
 	}
-	for _, gone := range []string{"sync_run_id", "SyncCoverage", "covered_as_of", "filters_proven"} {
+	for _, gone := range []string{"sync_run_id", "SyncCoverage", "covered_as_of", "filters_proven", "syncStampEmptyParentChild", "HasStoredRows"} {
 		require.NotContains(t, string(storeSrc), gone)
 		require.NotContains(t, string(syncSrc), gone)
 	}
@@ -606,149 +606,10 @@ func TestSkippedParentsAreUnknown(t *testing.T) {
 		t.Fatalf("skip list naming no stored parent = %+v, want complete and unfiltered", cp)
 	}
 }
-
-func TestEmptyParentStampsProvenChild(t *testing.T) {
-	empty := func(t *testing.T) *covClient {
-		return &covClient{body: func(path string, _ map[string]string) json.RawMessage {
-			if strings.Contains(path, "/modules") {
-				t.Errorf("empty parent made a child request: %s", path)
-			}
-			return covItems()
-		}}
-	}
-
-	db := covDB(t)
-	c := empty(t)
-	covFlat(t, c, db, "projects", "", true, nil)
-	covDep(t, c, db, nil, nil)
-	parent, child := covCP(t, db, "projects", ""), covCP(t, db, "modules", "")
-	if !covUnfiltered(child) || child.Count != 0 {
-		t.Fatalf("proven empty parent: child = %+v, want complete and unfiltered with 0 rows", child)
-	}
-	if !child.SyncedAt.Equal(parent.SyncedAt) {
-		t.Fatalf("child stamped at %s, want the parent's watermark %s", child.SyncedAt, parent.SyncedAt)
-	}
-
-	skips := map[string]func(t *testing.T, db *store.Store) (*covClient, *syncUserParams){
-		"parent incomplete": func(t *testing.T, db *store.Store) (*covClient, *syncUserParams) {
-			c := empty(t)
-			covFlat(t, c, db, "projects", "", true, nil)
-			if err := db.MarkSyncAttemptIncompleteIfCurrent("projects", ""); err != nil {
-				t.Fatal(err)
-			}
-			return c, nil
-		},
-		"parent filtered": func(t *testing.T, db *store.Store) (*covClient, *syncUserParams) {
-			c := empty(t)
-			params := &syncUserParams{flatGlobal: map[string]string{"statuses": "Online"}}
-			covFlat(t, c, db, "projects", "", true, params)
-			return c, params
-		},
-		"parent unknown": func(t *testing.T, db *store.Store) (*covClient, *syncUserParams) {
-			c := empty(t)
-			if err := db.SaveSyncState("projects", "", 0); err != nil {
-				t.Fatal(err)
-			}
-			return c, nil
-		},
-		"parent in another scope": func(t *testing.T, db *store.Store) (*covClient, *syncUserParams) {
-			c := empty(t)
-			c.template = map[string]string{"server": "a"}
-			covFlat(t, c, db, "projects", "", true, nil)
-			c.template = map[string]string{"server": "b"}
-			return c, nil
-		},
-		"child filtered": func(t *testing.T, db *store.Store) (*covClient, *syncUserParams) {
-			c := empty(t)
-			covFlat(t, c, db, "projects", "", true, nil)
-			return c, &syncUserParams{perResource: map[string]map[string]string{"modules": {"status": "Online"}}}
-		},
-		"never synced parent": func(t *testing.T, db *store.Store) (*covClient, *syncUserParams) {
-			return empty(t), nil
-		},
-		"child rows still stored": func(t *testing.T, db *store.Store) (*covClient, *syncUserParams) {
-			c := empty(t)
-			if err := db.Upsert("modules", "m-stale", []byte("{\"id\":\"m-stale\",\"name\":\"stale\"}")); err != nil {
-				t.Fatal(err)
-			}
-			covFlat(t, c, db, "projects", "", true, nil)
-			return c, nil
-		},
-		"dry run": func(t *testing.T, db *store.Store) (*covClient, *syncUserParams) {
-			c := empty(t)
-			covFlat(t, c, db, "projects", "", true, nil)
-			c.dry = true
-			return c, nil
-		},
-	}
-	for name, setup := range skips {
-		db := covDB(t)
-		c, params := setup(t, db)
-		covDep(t, c, db, params, nil)
-		var n int
-		if err := db.DB().QueryRow("SELECT COUNT(*) FROM sync_state WHERE resource_type = 'modules' AND last_attempt_complete = 1").Scan(&n); err != nil {
-			t.Fatal(err)
-		}
-		if n != 0 {
-			t.Fatalf("%s: empty parent stamped the child complete", name)
-		}
-	}
-
-	// A discriminator-dispatched parent stores its rows under the resources
-	// they route to, so its own empty table proves nothing. The dispatcher is
-	// installed only around this walk so it cannot mask the cases above.
-	db = covDB(t)
-	c = empty(t)
-	covFlat(t, c, db, "projects", "", true, nil)
-	prev, had := discriminatorDispatchers["projects"]
-	discriminatorDispatchers["projects"] = discriminatorDispatch{Field: "kind", Values: map[string]string{"client": "clients"}}
-	covDep(t, c, db, nil, nil)
-	if had {
-		discriminatorDispatchers["projects"] = prev
-	} else {
-		delete(discriminatorDispatchers, "projects")
-	}
-	if cp := covCP(t, db, "modules", ""); cp.Complete {
-		t.Fatalf("discriminator-dispatched parent: empty parent stamped the child complete: %+v", cp)
-	}
-}
-
-func TestEmptyParentNeedsEmptyTable(t *testing.T) {
-	// The parent's key field is absent from every stored parent row, so the
-	// enumeration finds nothing to walk although the parent table is not
-	// empty. That is not a proven empty parent.
-	db := covDB(t)
-	c := &covClient{body: func(path string, _ map[string]string) json.RawMessage {
-		if strings.Contains(path, "/modules") {
-			t.Errorf("unaddressable parent made a child request: %s", path)
-		}
-		return covItems("p1")
-	}}
-	covFlat(t, c, db, "projects", "", true, nil)
-	dep := covModules(t)
-	params := append([]dependentPathParamDef(nil), dep.PathParams...)
-	for i := range params {
-		params[i].Field = "slug"
-	}
-	dep.PathParams = params
-	dep.KeyField = "slug"
-	var buf bytes.Buffer
-	res := syncDependentResource(context.Background(), c, db, dep, "", true, 0, false, false, "", nil, &buf, 1, nil)
-	if res.Err != nil {
-		t.Fatalf("dependent walk: %v (%s)", res.Err, buf.String())
-	}
-	var n int
-	if err := db.DB().QueryRow("SELECT COUNT(*) FROM sync_state WHERE resource_type = 'modules' AND last_attempt_complete = 1").Scan(&n); err != nil {
-		t.Fatal(err)
-	}
-	if n != 0 {
-		t.Fatalf("unaddressable parents stamped the child complete: %+v", covCP(t, db, "modules", ""))
-	}
-}
 `
 	require.NoError(t, os.WriteFile(filepath.Join(outputDir, "internal", "cli", "sync_filters_test.go"), []byte(inlineTest), 0o644))
 	requireGeneratedCompiles(t, outputDir)
-	names := []string{"WalkRecordsFilters", "FilteredThenIncrementalStaysFiltered", "IncrementalKeepsUnknownRecord", "UnfinishedBaseIsNotCarried", "LatestOnlyRecordsUnknown", "RecordedFiltersRule", "WritersResetRecord", "LegacyStoreReadsUnknown", "NarrowingDefaultIsAFilter", "DependentRecordsOwnFilters", "SkippedParentsAreUnknown", "EmptyParentStampsProvenChild", "EmptyParentNeedsEmptyTable"}
+	names := []string{"WalkRecordsFilters", "FilteredThenIncrementalStaysFiltered", "IncrementalKeepsUnknownRecord", "UnfinishedBaseIsNotCarried", "LatestOnlyRecordsUnknown", "RecordedFiltersRule", "WritersResetRecord", "LegacyStoreReadsUnknown", "NarrowingDefaultIsAFilter", "DependentRecordsOwnFilters", "SkippedParentsAreUnknown"}
 	out, err := runGoCommandOutput(t, outputDir, "test", "-count=1", "-v", "-run", "Test("+strings.Join(names, "|")+")$", "./internal/cli")
 	require.NoError(t, err, out)
 	for _, name := range names {

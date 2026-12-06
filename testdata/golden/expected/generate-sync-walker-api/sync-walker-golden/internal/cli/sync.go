@@ -3256,20 +3256,6 @@ func syncDependentResource(ctx context.Context, c interface {
 		return syncResult{Resource: dep.Name, Err: err, Duration: time.Since(started)}
 	}
 	if len(parentRows) == 0 {
-		stamped, stampErr := syncStampEmptyParentChild(c, db, dep, pathParams, sinceTS, "", userParams)
-		if stampErr != nil {
-			err := fmt.Errorf("saving sync state for %s: %w", dep.Name, stampErr)
-			if !humanFriendly {
-				fmt.Fprintln(syncEvents, syncErrorJSON(dep.Name, "", err))
-			}
-			return syncResult{Resource: dep.Name, Err: err, Duration: time.Since(started)}
-		}
-		if stamped {
-			if humanFriendly {
-				fmt.Fprintf(os.Stderr, "  %s: parent table %s is empty after a complete sync; recorded 0 rows\n", dep.Name, dep.ParentTable)
-			}
-			return syncResult{Resource: dep.Name, Duration: time.Since(started)}
-		}
 		if humanFriendly {
 			fmt.Fprintf(os.Stderr, "  %s: skipping (parent table %s is empty, sync it first)\n", dep.Name, dep.ParentTable)
 		}
@@ -3794,70 +3780,6 @@ func syncRecordedFilters(own string, fromScratch, resuming bool, stored store.Sy
 	default:
 		return store.UnknownSyncFilters
 	}
-}
-
-// syncStampEmptyParentChild records a dependent as completely synced with zero
-// rows when its parent table is empty and that emptiness is proven: the
-// parent's checkpoint, in the scope this run keys the parent with, is
-// complete and records no filters, and the dependent walk would itself be
-// unfiltered. The caller has already ruled out a failed parent query. The
-// stamp takes the parent's watermark as its own, so it claims no more than the
-// parent snapshot it rests on. Any other case returns false and the caller
-// keeps today's skip.
-func syncStampEmptyParentChild(c any, db *store.Store, dep dependentResourceDef, pathParams []dependentPathParamDef, sinceTS, dates string, userParams *syncUserParams) (bool, error) {
-	if preview, ok := c.(interface{ IsDryRun() bool }); ok && preview.IsDryRun() {
-		return false, nil
-	}
-	if syncFiltersHash(dep.Name, true, sinceTS, dates, userParams) != "" {
-		return false, nil
-	}
-	// A discriminator-dispatched parent stores its rows under the resources
-	// they route to, so its own table can be empty while parents exist.
-	if _, dispatched := discriminatorDispatchers[dep.ParentTable]; dispatched {
-		return false, nil
-	}
-	// Key the parent as this run would: a parent that is itself a dependent
-	// gets a dependent scope key, so a tenant selector that reached it through
-	// flat --param is compared on the parent's own terms.
-	parentIsDependent := false
-	for _, d := range dependentResourceDefs() {
-		if d.Name == dep.ParentTable {
-			parentIsDependent = true
-			break
-		}
-	}
-	parentScope := syncCheckpointScope(dep.ParentTable, parentIsDependent, userParams, syncClientTemplateVars(c), syncActivePathContext())
-	parent, err := db.ReadSyncCheckpoint(dep.ParentTable, parentScope)
-	if err != nil {
-		return false, err
-	}
-	if !parent.Complete || parent.SyncedAt.IsZero() || !parent.Filters.Known || parent.Filters.Hash != "" {
-		return false, nil
-	}
-	// An enumeration over key fields other than id drops rows whose field is
-	// empty or whose key tuple is incomplete, so finding no rows there does
-	// not mean no parents: only an empty parent table proves it. Those
-	// enumerations are unscoped, as is this check. An id-only enumeration
-	// drops no rows within its tenant scope.
-	if len(dependentParentFields(pathParams)) > 1 {
-		if stored, err := db.HasStoredRows(dep.ParentTable); err != nil || stored {
-			return false, err
-		}
-	}
-	// Child rows cached before the parent emptied would stay behind a zero-row
-	// checkpoint and read as fresh, so only an empty child cache takes the
-	// stamp.
-	if stored, err := db.HasStoredRows(dep.Name); err != nil || stored {
-		return false, err
-	}
-	scopeKey := syncCheckpointScope(dep.Name, true, userParams, syncClientTemplateVars(c), syncActivePathContext())
-	if _, _, _, err := db.BindSyncScope(dep.Name, scopeKey); err != nil {
-		return false, err
-	}
-	if err := db.SaveSyncStateAtInScopeWithFilters(dep.Name, scopeKey, "", 0, parent.SyncedAt, store.SyncFilters{Known: true}); err != nil {
-		return false, err
-	}
-	return true, nil
 }
 
 func syncScopeIsTenant(scopeKey string) bool {
