@@ -666,18 +666,12 @@ func TestEmptyParentStampsProvenChild(t *testing.T) {
 		"never synced parent": func(t *testing.T, db *store.Store) (*covClient, *syncUserParams) {
 			return empty(t), nil
 		},
-		"discriminator-dispatched parent": func(t *testing.T, db *store.Store) (*covClient, *syncUserParams) {
+		"child rows still stored": func(t *testing.T, db *store.Store) (*covClient, *syncUserParams) {
 			c := empty(t)
+			if err := db.Upsert("modules", "m-stale", []byte("{\"id\":\"m-stale\",\"name\":\"stale\"}")); err != nil {
+				t.Fatal(err)
+			}
 			covFlat(t, c, db, "projects", "", true, nil)
-			prev, had := discriminatorDispatchers["projects"]
-			discriminatorDispatchers["projects"] = discriminatorDispatch{Field: "kind", Values: map[string]string{"client": "clients"}}
-			t.Cleanup(func() {
-				if had {
-					discriminatorDispatchers["projects"] = prev
-				} else {
-					delete(discriminatorDispatchers, "projects")
-				}
-			})
 			return c, nil
 		},
 		"dry run": func(t *testing.T, db *store.Store) (*covClient, *syncUserParams) {
@@ -698,6 +692,24 @@ func TestEmptyParentStampsProvenChild(t *testing.T) {
 		if n != 0 {
 			t.Fatalf("%s: empty parent stamped the child complete", name)
 		}
+	}
+
+	// A discriminator-dispatched parent stores its rows under the resources
+	// they route to, so its own empty table proves nothing. The dispatcher is
+	// installed only around this walk so it cannot mask the cases above.
+	db = covDB(t)
+	c = empty(t)
+	covFlat(t, c, db, "projects", "", true, nil)
+	prev, had := discriminatorDispatchers["projects"]
+	discriminatorDispatchers["projects"] = discriminatorDispatch{Field: "kind", Values: map[string]string{"client": "clients"}}
+	covDep(t, c, db, nil, nil)
+	if had {
+		discriminatorDispatchers["projects"] = prev
+	} else {
+		delete(discriminatorDispatchers, "projects")
+	}
+	if cp := covCP(t, db, "modules", ""); cp.Complete {
+		t.Fatalf("discriminator-dispatched parent: empty parent stamped the child complete: %+v", cp)
 	}
 }
 

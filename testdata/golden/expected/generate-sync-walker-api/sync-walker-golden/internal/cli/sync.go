@@ -3844,6 +3844,12 @@ func syncStampEmptyParentChild(c any, db *store.Store, dep dependentResourceDef,
 			return false, err
 		}
 	}
+	// Child rows cached before the parent emptied would stay behind a zero-row
+	// checkpoint and read as fresh, so only an empty child cache takes the
+	// stamp.
+	if stored, err := db.HasStoredRows(dep.Name); err != nil || stored {
+		return false, err
+	}
 	scopeKey := syncCheckpointScope(dep.Name, true, userParams, syncClientTemplateVars(c), syncActivePathContext())
 	if _, _, _, err := db.BindSyncScope(dep.Name, scopeKey); err != nil {
 		return false, err
