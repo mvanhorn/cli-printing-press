@@ -6,6 +6,9 @@ name: Coverage
 # instead of on every push because the uninstrumented suite already needs ten
 # generator shards, and a push trigger with cancel-in-progress would rarely
 # finish on a busy main. Codecov merges the per-shard reports for the commit.
+# The upload uses the CODECOV_TOKEN repository secret (not OIDC, which the
+# supply-chain scanner reserves for publishing workflows). Without the secret
+# the tests still run and the upload step logs an error without failing.
 on:
   schedule:
     - cron: "17 9 * * *"
@@ -29,9 +32,6 @@ jobs:
     runs-on: ubuntu-latest
     if: github.repository == 'mvanhorn/cli-printing-press'
     timeout-minutes: 90
-    permissions:
-      contents: read
-      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -65,5 +65,5 @@ jobs:
         with:
           files: coverage.out
           flags: ${{ matrix.shard }}
-          use_oidc: true
+          token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false
