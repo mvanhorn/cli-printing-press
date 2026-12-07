@@ -1,0 +1,69 @@
+name: Coverage
+
+# Measures statement coverage of the full (non-short) suite on main and uploads
+# it to Codecov for the README badge. This is reporting only: it is not a
+# required check, and main-ci.yml stays the pass/fail gate. It runs once a day
+# instead of on every push because the uninstrumented suite already needs ten
+# generator shards, and a push trigger with cancel-in-progress would rarely
+# finish on a busy main. Codecov merges the per-shard reports for the commit.
+on:
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+  # Only a change to this workflow runs it on a pull request.
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/coverage.yml
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  coverage:
+    name: coverage (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    if: github.repository == 'mvanhorn/cli-printing-press'
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [generator, pipeline, cli, rest]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Test with coverage
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ matrix.shard }}" in
+            generator) packages=(./internal/generator) ;;
+            pipeline) packages=(./internal/pipeline/...) ;;
+            cli) packages=(./internal/cli/...) ;;
+            rest) mapfile -t packages < <(go list ./... | grep -Ev '/internal/(generator|pipeline|cli)(/|$)') ;;
+          esac
+          go test -timeout 80m -coverprofile=coverage.out "${packages[@]}"
+
+      - name: Upload to Codecov
+        if: ${{ !cancelled() && hashFiles('coverage.out') != '' }}
+        uses: codecov/codecov-action@v5
+        with:
+          files: coverage.out
+          flags: ${{ matrix.shard }}
+          use_oidc: true
+          fail_ci_if_error: false
