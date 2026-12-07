@@ -31,11 +31,15 @@ jobs:
     name: coverage (${{ matrix.shard }})
     runs-on: ubuntu-latest
     if: github.repository == 'mvanhorn/cli-printing-press'
-    timeout-minutes: 90
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        shard: [generator, pipeline, cli, rest]
+        # Same ten generator partitions as main-ci.yml full-test; one
+        # instrumented generator job exceeds 80m.
+        shard: [generator-0, generator-1, generator-2, generator-3, generator-4,
+                generator-5, generator-6, generator-7, generator-8, generator-9,
+                pipeline, cli, rest]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -51,19 +55,28 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          run=()
           case "${{ matrix.shard }}" in
-            generator) packages=(./internal/generator) ;;
+            generator-*)
+              packages=(./internal/generator)
+              index="${{ matrix.shard }}"; index="${index#generator-}"
+              go test -list '^(Test|Example|Fuzz)' ./internal/generator > /tmp/tests.txt
+              python3 scripts/generator_test_shards.py select --total 10 --index "$index" < /tmp/tests.txt > /tmp/selected.txt
+              pattern="$(python3 -c 'import re, sys; n = [l.strip() for l in sys.stdin if l.strip()]; print("^(" + "|".join(re.escape(x) for x in n) + ")$")' < /tmp/selected.txt)"
+              run=(-run "$pattern")
+              ;;
             pipeline) packages=(./internal/pipeline/...) ;;
             cli) packages=(./internal/cli/...) ;;
             rest) mapfile -t packages < <(go list ./... | grep -Ev '/internal/(generator|pipeline|cli)(/|$)') ;;
+            *) echo "unknown shard: ${{ matrix.shard }}" >&2; exit 1 ;;
           esac
-          go test -timeout 80m -coverprofile=coverage.out "${packages[@]}"
+          go test -timeout 50m -coverprofile=coverage.out "${run[@]}" "${packages[@]}"
 
       - name: Upload to Codecov
         if: ${{ !cancelled() && hashFiles('coverage.out') != '' }}
         uses: codecov/codecov-action@v5
         with:
           files: coverage.out
-          flags: ${{ matrix.shard }}
+          flags: ${{ startsWith(matrix.shard, 'generator-') && 'generator' || matrix.shard }}
           token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false
