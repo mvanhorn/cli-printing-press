@@ -701,8 +701,8 @@ func TestGeneratedSyncPreservesWatermarkAcrossPaginationCaps(t *testing.T) {
 	require.Contains(t, syncSrc, "func syncResourceSortParam(resource string) string")
 	require.Contains(t, syncSrc, "func syncResourceSortField(resource string) string")
 	require.Contains(t, syncSrc, "restSyncTimestamp(item, sortField)")
-	require.Contains(t, syncSrc, "db.SaveSyncStateAtInScope(resource, scopeKey, finalCursor, cachedCount, watermark)")
-	require.Contains(t, syncSrc, "db.SaveSyncProgressInScope(resource, scopeKey, nextCursor, totalCount)")
+	require.Contains(t, syncSrc, "db.SaveSyncStateAtInScopeWithFilters(resource, scopeKey, finalCursor, cachedCount, watermark, filters)")
+	require.Contains(t, syncSrc, "db.SaveSyncProgressInScopeWithFilters(resource, scopeKey, nextCursor, totalCount, filters)")
 	requireGeneratedCompiles(t, outputDir)
 
 	goMod, err := os.ReadFile(filepath.Join(outputDir, "go.mod"))
@@ -782,6 +782,43 @@ func TestCappedOrderedPageAdvancesToNewestStored(t *testing.T) {
 	want := time.Date(2026, 1, 2, 23, 59, 59, 0, time.UTC)
 	if cursor != "" || !synced.Equal(want) || count != 3 {
 		t.Fatalf("sync state = cursor %q, synced %s, count %d; want empty cursor, %s, 3", cursor, synced, count, want)
+	}
+}
+
+// A cap stamps a watermark without walking every page, so an incremental walk
+// that would otherwise carry a proven "" (unfiltered) record records unknown.
+func TestCappedIncrementalRecordsUnknownFilters(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "data.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer db.Close()
+	old := time.Date(2025, 12, 31, 0, 0, 0, 0, time.UTC)
+	if err := db.Upsert("items", "existing", []byte("{\"id\":\"existing\",\"updated_at\":\"2025-12-31T00:00:00Z\"}")); err != nil {
+		t.Fatalf("seed item: %v", err)
+	}
+	if _, _, _, err := db.BindSyncScope("items", ""); err != nil {
+		t.Fatalf("bind scope: %v", err)
+	}
+	if err := db.SaveSyncStateAtInScopeWithFilters("items", "", "", 1, old, store.SyncFilters{Known: true}); err != nil {
+		t.Fatalf("seed unfiltered checkpoint: %v", err)
+	}
+	client := &watermarkPagerClient{responses: []json.RawMessage{
+		json.RawMessage("{\"items\":[{\"id\":\"one\",\"updated_at\":\"2026-01-02T00:00:00Z\"},{\"id\":\"two\",\"updated_at\":\"2026-01-03T00:00:00Z\"}],\"next_cursor\":\"page-2\",\"has_more\":true}"),
+	}}
+	result := syncResource(context.Background(), client, db, "items", "", false, 1, false, false, &syncUserParams{}, io.Discard)
+	if result.Err != nil || result.Warn != nil {
+		t.Fatalf("sync result error=%v warning=%v", result.Err, result.Warn)
+	}
+	cp, err := db.ReadSyncCheckpoint("items", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cp.SyncedAt.After(old) || cp.Cursor != "" {
+		t.Fatalf("setup: capped incremental walk did not stamp a new watermark: %+v", cp)
+	}
+	if cp.Filters.Known {
+		t.Fatalf("capped walk recorded %+v, want unknown", cp.Filters)
 	}
 }
 

@@ -359,6 +359,9 @@ func Import(ctx context.Context, s *store.Store, opts Options) (Manifest, error)
 			return Manifest{}, err
 		}
 	}
+	if err := clearImportedSyncFilters(ctx, tx); err != nil {
+		return Manifest{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return Manifest{}, err
 	}
@@ -374,6 +377,54 @@ func Import(ctx context.Context, s *store.Store, opts Options) (Manifest, error)
 	}
 	restored = true
 	return manifest, nil
+}
+
+// clearImportedSyncFilters makes the filter record of checkpoints the import
+// could have invalidated read as unknown, until a local walk records it
+// again. Imported sync_state rows describe the exporting mirror, and the
+// allowlist can carry sync_state without the data it describes, so all of
+// them are cleared. When sync_state stays local, only the rows of tables the
+// import replaced are cleared (all of them when the generic resources table
+// was replaced); the import does not touch the rest, so their record stands.
+func clearImportedSyncFilters(ctx context.Context, tx *sql.Tx) error {
+	const clear = `UPDATE sync_state SET filters_hash = NULL`
+	if isSnapshotTable("sync_state") || isSnapshotTable("resources") {
+		if _, err := tx.ExecContext(ctx, clear); err != nil {
+			return fmt.Errorf("clear imported sync filters: %w", err)
+		}
+		return nil
+	}
+	// A checkpoint is keyed by the resource name (such as "work-items"), but a
+	// snapshot table carries the typed table name (such as "work_items"), so
+	// match each checkpoint through its typed table as well as by name.
+	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT resource_type FROM sync_state`)
+	if err != nil {
+		return fmt.Errorf("list sync checkpoints: %w", err)
+	}
+	var replaced []string
+	for rows.Next() {
+		var resourceType string
+		if err := rows.Scan(&resourceType); err != nil {
+			rows.Close()
+			return fmt.Errorf("list sync checkpoints: %w", err)
+		}
+		table, typed := store.TypedListTable(resourceType)
+		if isSnapshotTable(resourceType) || (typed && isSnapshotTable(table)) {
+			replaced = append(replaced, resourceType)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("list sync checkpoints: %w", err)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("list sync checkpoints: %w", err)
+	}
+	for _, resourceType := range replaced {
+		if _, err := tx.ExecContext(ctx, clear+` WHERE resource_type = ?`, resourceType); err != nil {
+			return fmt.Errorf("clear sync filters for %s: %w", resourceType, err)
+		}
+	}
+	return nil
 }
 
 // ImportIfChanged is the warm-import path. When the local

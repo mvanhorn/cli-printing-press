@@ -2372,6 +2372,7 @@ func TestBackfillColumns_OneSnapshotPerOpen(t *testing.T) {
 	want := []struct{ table, column string }{
 		{"sync_state", "last_attempt_complete"},
 		{"sync_state", "scope_key"},
+		{"sync_state", "filters_hash"},
 {{- range $table := .Tables}}
 {{- if ne $table.Name "sync_state"}}
 {{- range $col := $table.Columns}}
@@ -2504,9 +2505,9 @@ func TestBackfillColumns_GeneratedColumnNotReAdded(t *testing.T) {
 		s.Close()
 		t.Fatalf("probes = %d, want 1", stats.probes)
 	}
-	if stats.alters != 1 {
+	if stats.alters != 2 {
 		s.Close()
-		t.Fatalf("alters = %d, want 1 (last_attempt_complete only; table_info would also retry scope_key)", stats.alters)
+		t.Fatalf("alters = %d, want 2 (last_attempt_complete and filters_hash; table_info would also retry scope_key)", stats.alters)
 	}
 	var hidden int
 	if err := s.DB().QueryRow(`SELECT hidden FROM pragma_table_xinfo('sync_state') WHERE name = 'scope_key'`).Scan(&hidden); err != nil {

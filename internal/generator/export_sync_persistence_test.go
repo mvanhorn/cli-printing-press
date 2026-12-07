@@ -51,9 +51,11 @@ func TestSyncTemplates_DoNotDiscardSaveSyncStateErrors(t *testing.T) {
 			if tmpl == "sync.go.tmpl" {
 				require.Equal(t, 0, strings.Count(content, "if err := db.SaveSyncStateInScope(resource"),
 					"REST sync should keep cursor progress separate from watermark writes")
-				require.Equal(t, 3, strings.Count(content, "if err := db.SaveSyncProgressInScope(resource"),
+				require.Equal(t, 3, strings.Count(content, "if err := db.SaveSyncProgressInScopeWithFilters(resource"),
 					"%s must check attempt, per-page, and incomplete-final progress checkpoints", tmpl)
-				require.Contains(t, content, "SaveSyncStateAtInScope(resource, scopeKey, finalCursor, cachedCount, watermark)")
+				require.Equal(t, 0, strings.Count(content, "if err := db.SaveSyncProgressInScope(resource"),
+					"%s checkpoint writes must carry the walk's filter record", tmpl)
+				require.Contains(t, content, "SaveSyncStateAtInScopeWithFilters(resource, scopeKey, finalCursor, cachedCount, watermark, filters)")
 			} else {
 				require.Equal(t, 1, strings.Count(content, "if err := db.SaveSyncStateInScope(resource"),
 					"%s must certify completion only at the natural final checkpoint", tmpl)
@@ -113,8 +115,8 @@ func TestGeneratedSync_PropagatesEveryResourceCheckpoint(t *testing.T) {
 
 	require.NotContains(t, content, "warning: failed to save sync state")
 	require.Equal(t, 0, strings.Count(content, "if err := db.SaveSyncStateInScope(resource"))
-	require.Equal(t, 3, strings.Count(content, "if err := db.SaveSyncProgressInScope(resource"))
-	require.Contains(t, content, "SaveSyncStateAtInScope(resource, scopeKey, finalCursor, cachedCount, watermark)")
+	require.Equal(t, 3, strings.Count(content, "if err := db.SaveSyncProgressInScopeWithFilters(resource"))
+	require.Contains(t, content, "SaveSyncStateAtInScopeWithFilters(resource, scopeKey, finalCursor, cachedCount, watermark, filters)")
 	require.Equal(t, 0, strings.Count(content, "db.SaveSyncProgress("))
 	require.Equal(t, 0, strings.Count(content, "db.SaveSyncState("))
 	require.Equal(t, 0, strings.Count(content, "db.SaveSyncStateAt("))
