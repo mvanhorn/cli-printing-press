@@ -613,10 +613,13 @@ func TestNextStepsRoutesTerminalDogfoodFailureToHold(t *testing.T) {
 	phase := readContractFile(t, filepath.Join("..", "..", "skills", "printing-press", "phases", "21-next-steps.md"))
 	gate := substringBetween(t, phase, "### Gate", "### Check for existing PR")
 	script := substringBetween(t, gate, "```bash\n", "\n```")
-	for _, cmd := range []string{"bash", "jq"} {
-		if _, err := exec.LookPath(cmd); err != nil {
-			t.Skipf("%s is unavailable", cmd)
-		}
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash is unavailable")
+	}
+	jq, err := exec.LookPath("jq")
+	if err != nil {
+		t.Skip("jq is unavailable")
 	}
 
 	for _, tc := range []struct {
@@ -639,8 +642,14 @@ func TestNextStepsRoutesTerminalDogfoodFailureToHold(t *testing.T) {
 			log := filepath.Join(root, "phase-receipts.jsonl")
 			receipt := `{"run_id":%q,"phase":"18-dogfood-testing","event":"completed","next":%q}` + "\n"
 			require.NoError(t, os.WriteFile(log, []byte(fmt.Sprintf(receipt, "old", "20-promote-and-archive")+fmt.Sprintf(receipt, "current", tc.next)), 0o644))
-			cmd := exec.Command("bash", "-c", script)
-			cmd.Env = append(os.Environ(), "RUN_ID=current", "PHASE_RECEIPT_LOG="+log, "PROOFS_DIR="+filepath.Join(root, "current", "proofs"), "SHIP_VERDICT="+tc.verdict)
+			cmd := exec.Command(bash, "-c", script)
+			cmd.Env = applyScopedConfigHome([]string{
+				"PATH=" + filepath.Dir(jq),
+				"RUN_ID=current",
+				"PHASE_RECEIPT_LOG=" + log,
+				"PROOFS_DIR=" + filepath.Join(root, "current", "proofs"),
+				"SHIP_VERDICT=" + tc.verdict,
+			}, t.TempDir())
 			out, err := cmd.CombinedOutput()
 			require.NoError(t, err, "%s", out)
 			assert.Equal(t, tc.want, strings.TrimSpace(string(out)))
