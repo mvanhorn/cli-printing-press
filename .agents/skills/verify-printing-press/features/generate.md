@@ -1,11 +1,11 @@
 # Generate a printed CLI
 
-A user points `cli-printing-press generate` at an API spec and gets a buildable Go project: a `<api>-pp-cli` command tree, a `<api>-pp-mcp` server, SKILL.md/README/AGENTS docs, manifests, and staged binaries. The 9 quality gates must pass first.
+A user points `cli-printing-press generate` at an API spec and gets a buildable Go project: a `<api>-pp-cli` command tree, a `<api>-pp-mcp` server, SKILL.md/README/AGENTS docs, manifests, and staged binaries. The generator validates the project before reporting success.
 
 ## Sub-features
 
 - `gen-print` turns a spec into a printed tree and staged binaries.
-- `gen-gates` runs the 9 quality gates and reports each verdict.
+- `gen-gates` runs the standard quality gates and reports each verdict.
 - `gen-dry-run` parses the spec and reports what it would emit, without writing files.
 - `gen-force` regenerates into an existing directory and preserves hand-edits.
 - `gen-json` emits a machine-readable result.
@@ -23,7 +23,7 @@ Preconditions:
 
 - A launched `RUN` with a healthy doctor. Launch itself already performed `gen-print` and `gen-gates` for the golden fixture.
 
-- **Print + gates.** Read `$EVIDENCE/launch-generate.log`. It ends with `PASS printing-press-golden-pp-cli version`, then `PASS ... doctor`, then `Generated printing-press-golden at $RUN/cli`. Each of the 9 gates shows one `PASS` line. `ls "$RUN/cli/build/stage/bin"` lists both `-pp-cli` and `-pp-mcp`.
+- **Print + gates.** Read `$EVIDENCE/launch-generate.log`. It ends with `PASS printing-press-golden-pp-cli version`, then `PASS ... doctor`, then `Generated printing-press-golden at $RUN/cli`. A normal successful launch shows 12 `PASS` lines. The three `ensure safe` checks directly after `go mod tidy` cover `golang.org/x/net`, `golang.org/x/text`, and `github.com/enetx/http`. Inside Go tests, expect `SKIP` for the live vulnerability scan unless `PP_LIVE_GOVULNCHECK=1`. `ls "$RUN/cli/build/stage/bin"` lists both `-pp-cli` and `-pp-mcp`.
 - **Printed tree shape.** `ls "$RUN/cli"` shows `SKILL.md README.md AGENTS.md manifest.json tools-manifest.json spec.yaml go.mod cmd internal build`.
 - **JSON result.** Run `$V press "$RUN" generate --spec testdata/golden/fixtures/golden-api.yaml --output "$RUN/gen-json" --json`. The stdout's last line is `{"name":"printing-press-golden","output_dir":"$RUN/gen-json",...,"validated":true}` and the exit is 0.
 - **Dry run.** Run `$V press "$RUN" generate --spec testdata/golden/fixtures/golden-api.yaml --output "$RUN/dry" --dry-run`. The exit is 0, and `test ! -e "$RUN/dry"` holds.

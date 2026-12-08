@@ -7,7 +7,7 @@ description: Drive the real Printing Press end to end and capture proof. It buil
 
 The product surface is a CLI that produces other CLIs. A user runs `cli-printing-press generate` on a spec and gets a printed CLI: `<api>-pp-cli`, plus `<api>-pp-mcp` for agents. Proving a change means printing a CLI and then driving what was printed. The four surfaces, in order of how often a change touches them:
 
-1. `cli-printing-press generate` (spec → printed CLI tree, with 9 quality gates)
+1. `cli-printing-press generate` (spec → printed CLI tree, with standard validation)
 2. The printed CLI's commands against an API
 3. The printed MCP server's tools and annotations
 4. The press's verifiers run on a printed CLI (`verify`, `verify-skill`, `scorecard`, `shipcheck`, `dogfood`)
@@ -97,7 +97,7 @@ Then drive it with `press verify --dir "$RUN/other" --spec <spec>`. That uses th
 
 Evidence goes to `$EVIDENCE`, which is `.gotmp/verify-printing-press/evidence/<run-id>/` in the repo (gitignored). It survives cleanup:
 
-- `launch-generate.log`: full generate output, including the 9 quality gate verdicts
+- `launch-generate.log`: full generate output, including each quality gate verdict
 - `NNN-<label>.stdout`, `.stderr`, `.requests.jsonl`: one set per drive
 - `transcript.md`: per drive, the command, exit code, and mock request count
 - `all-requests.jsonl`: written at cleanup

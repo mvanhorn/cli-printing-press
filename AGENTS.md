@@ -280,7 +280,7 @@ Add tests for new non-trivial logic. Match the package's existing style (typical
 Run `go test ./...` before considering your work done.
 
 ## Quality Gates
-Generated CLIs must pass 9 gates: `go mod tidy`, generated `go test ./...`, `govulncheck`, `go vet`, `go build`, binary build, `--help`, `version`, and `doctor`.
+Standard generation runs 12 gates in order. After `go mod tidy`, check the dependency floors for `golang.org/x/net`, `golang.org/x/text`, and `github.com/enetx/http` individually. Then run the generated module’s `go test ./...`, `govulncheck`, `go vet`, and `go build`, build the runnable binary, and exercise its `--help`, `version`, and `doctor` commands.
 Run `govulncheck` in default mode only, scoped to the generated or publishing CLI module (`./...` from that CLI directory). Do not use `-show verbose` or a whole public-library scan as a blocking gate; blocking CI scans only added or changed CLI modules, leaving whole-library sweeps to scheduled/reporting workflows.
 Under `go test`, that govulncheck gate skips the live vulnerability database unless `PP_LIVE_GOVULNCHECK=1`. See Go security floor.
 - For CLIs with `auth.type` of `cookie` or `composed`, `press-auth` (`cmd/press-auth/`) is the canonical cookie capture path. The generated `auth login --chrome` prefers it; the legacy extraction chain (pycookiecheat / browser-use / etc.) is the fallback when press-auth isn't installed. See [`skills/printing-press/references/auth-companion.md`](skills/printing-press/references/auth-companion.md).
