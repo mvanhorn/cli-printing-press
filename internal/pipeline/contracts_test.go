@@ -1319,6 +1319,13 @@ func TestReprintSkillSurfacesManifestDiffBeforeHandoff(t *testing.T) {
 	assert.Contains(t, reprintSkill, "Do not continue silently when tracked manifest fields")
 }
 
+func TestPolishRediagnosisRunsLiveScorecard(t *testing.T) {
+	skill := readContractFile(t, filepath.Join("..", "..", "skills", "printing-press-polish", "SKILL.md"))
+	after := substringBetween(t, skill, "## Phase 3: Re-diagnose", "## Ship logic")
+	assert.Contains(t, after, `"$PRINTING_PRESS_BIN" scorecard --dir "$CLI_DIR" $SPEC_FLAG "${RESEARCH_ARGS[@]}" --live-check --json`)
+	assert.NotContains(t, after, "/tmp/polish-scorecard.json", "the final verdict needs fresh post-fix samples")
+}
+
 func TestPolishSkillBuildsGosecThatLoadsCurrentGo(t *testing.T) {
 	skill := readContractFile(t, filepath.Join("..", "..", "skills", "printing-press-polish", "SKILL.md"))
 
