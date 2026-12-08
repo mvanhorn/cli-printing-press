@@ -612,10 +612,41 @@ func TestSkillsProhibitProposalFallbackForRequestedArtifacts(t *testing.T) {
 func TestNextStepsRoutesTerminalDogfoodFailureToHold(t *testing.T) {
 	phase := readContractFile(t, filepath.Join("..", "..", "skills", "printing-press", "phases", "21-next-steps.md"))
 	gate := substringBetween(t, phase, "### Gate", "### Check for existing PR")
-	hold := substringBetween(t, gate, "18→20", "Otherwise, use the most recent shipcheck verdict")
-	assert.Contains(t, hold, "phase5-acceptance.json")
-	assert.Contains(t, hold, `status: "fail"`)
-	assert.Contains(t, hold, "**hold-path menu**")
+	script := substringBetween(t, gate, "```bash\n", "\n```")
+	for _, cmd := range []string{"bash", "jq"} {
+		if _, err := exec.LookPath(cmd); err != nil {
+			t.Skipf("%s is unavailable", cmd)
+		}
+	}
+
+	for _, tc := range []struct {
+		name, status, next, verdict, want, reject string
+	}{
+		{"current failure overrides ship", "fail", "19-polish", "ship", "hold", "ship"},
+		{"hold handoff overrides ship", "", "20-promote-and-archive", "ship-with-gaps", "hold", "ship"},
+		{"current pass overrides older failure", "pass", "19-polish", "ship-with-gaps", "ship", "hold"},
+		{"polish can still hold a pass", "pass", "19-polish", "hold", "hold", "ship"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			for run, status := range map[string]string{"old": "fail", "current": tc.status} {
+				dir := filepath.Join(root, run, "proofs")
+				require.NoError(t, os.MkdirAll(dir, 0o755))
+				if status != "" {
+					require.NoError(t, os.WriteFile(filepath.Join(dir, "phase5-acceptance.json"), fmt.Appendf(nil, `{"status":%q}`, status), 0o644))
+				}
+			}
+			log := filepath.Join(root, "phase-receipts.jsonl")
+			receipt := `{"run_id":%q,"phase":"18-dogfood-testing","event":"completed","next":%q}` + "\n"
+			require.NoError(t, os.WriteFile(log, []byte(fmt.Sprintf(receipt, "old", "20-promote-and-archive")+fmt.Sprintf(receipt, "current", tc.next)), 0o644))
+			cmd := exec.Command("bash", "-c", script)
+			cmd.Env = append(os.Environ(), "RUN_ID=current", "PHASE_RECEIPT_LOG="+log, "PROOFS_DIR="+filepath.Join(root, "current", "proofs"), "SHIP_VERDICT="+tc.verdict)
+			out, err := cmd.CombinedOutput()
+			require.NoError(t, err, "%s", out)
+			assert.Equal(t, tc.want, strings.TrimSpace(string(out)))
+			assert.NotContains(t, string(out), tc.reject)
+		})
+	}
 }
 
 func TestRetroIssueTaxonomyAndRelationshipContracts(t *testing.T) {

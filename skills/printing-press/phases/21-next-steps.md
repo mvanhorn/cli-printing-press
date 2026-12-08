@@ -12,16 +12,30 @@ After archiving, offer the user the next action for this run.
 
 ### Gate
 
-If this run reached archive on the `18→20` dogfood hold handoff or its final `phase5-acceptance.json` marker has `status: "fail"`, use the **hold-path menu** immediately. Take the reason from the hold receipt’s note or the archived dogfood acceptance report. Phase 20 skipped promotion.
+Set `SHIP_VERDICT` to the most recent shipcheck verdict, using the Phase 5 rerun after a live-smoke fix when available. If [polish](19-polish.md) downgraded it to `hold`, use that verdict. Run this gate with the current run’s proofs and receipt ledger. Its output selects exactly one menu.
 
-Otherwise, use the most recent shipcheck verdict:
-- if [Phase 5](18-dogfood-testing.md) reran shipcheck after a live-smoke fix, use that rerun verdict
-- otherwise use the [Phase 4](12-shipcheck.md) verdict
-- if [Phase 5.5](19-polish.md) polish downgraded the verdict (`ship_recommendation: hold`), use the downgraded verdict
+```bash
+dogfood_next=$(jq -rs --arg run "$RUN_ID" '
+  map(select(.run_id == $run and .phase == "18-dogfood-testing" and .event == "completed"))
+  | last | .next // empty
+' "$PHASE_RECEIPT_LOG") || exit 1
+marker="$PROOFS_DIR/phase5-acceptance.json"
+status=
+if [ -f "$marker" ]; then
+  status=$(jq -er '.status | select(. == "pass" or . == "fail")' "$marker") || exit 1
+fi
+if [ "$dogfood_next" = "20-promote-and-archive" ] || [ "$status" = "fail" ]; then
+  echo hold
+else
+  case "$SHIP_VERDICT" in
+    ship|ship-with-gaps) echo ship ;;
+    hold) echo hold ;;
+    *) exit 1 ;;
+  esac
+fi
+```
 
-Route to the menu shape:
-- `ship` or `ship-with-gaps` → **ship-path menu** (below)
-- `hold` → **hold-path menu** (below). The CLI did not promote to library; the working copy stays in `$CLI_WORK_DIR`.
+For `hold`, show the **hold-path menu** with the reason from the hold receipt, acceptance report, shipcheck, or polish. For `ship`, continue to the **ship-path menu**. If the gate cannot read the current evidence, report the error and keep the working copy on hold.
 
 ### Check for existing PR (ship-path only)
 
@@ -181,6 +195,15 @@ Three reasons for this exact form, all mirroring [Phase 5.5](19-polish.md):
 3. **Do not include `--standalone` in `args`.** The flag is what polish gates its Publish Offer on (see polish SKILL.md "Publish Offer"). On the hold path the CLI has not been promoted; firing the offer would open a public PR for an un-promoted, un-shipped working copy.
 4. **Pass `printing_press_bin`.** Use the absolute path captured by the parent setup preflight so this forked polish pass cannot downgrade the CLI by resolving an older global binary.
 
+After polish returns, read its `ship_recommendation`:
+
+If polish returns `hold`, show the hold-path menu again with the new reason. For `ship` or `ship-with-gaps`, validate the polished working copy before offering publication.
+
+- **Dogfood hold.** When Phase 18 handed off a hold or the final acceptance marker failed, rerun [Phase 5’s live dogfood matrix](18-dogfood-testing.md#step-2-run-the-binary-owned-test-matrix) against `$CLI_WORK_DIR` at the previously selected level, with the approved fixtures and credentials. Use `--write-acceptance "$PROOFS_DIR/phase5-acceptance.json"` and require a fresh `status: "pass"`. If setup, execution, or acceptance fails, return to the hold-path menu with that reason.
+- **Other holds.** Obtain the acceptance evidence required by [Phase 5.6](20-promote-and-archive.md#acceptance-gate-check) for the final source tree.
+
+For every retry with valid acceptance evidence, follow Phase 5.6’s instructions to synchronize the embedded and archived proofs and choose its promotion path for the target. Show the ship-path menu using the new polish result only after promotion succeeds. A promotion error returns to the hold-path menu.
+
 #### If "Add to blocked-API journal"
 
 Invoke `/printing-press-publish --blocked-api-journal <api>`. The publish skill owns public-library writes and will append or update only `blocked-apis.json`, not `registry.json`, README catalog cells, generated skill mirrors, or a printed CLI package.
@@ -195,18 +218,6 @@ Pass the journal fields from the current run context:
 - `permanent`: `true` only when the API is fundamentally incompatible with a replayable printed CLI, such as a resident-browser-only product surface with no API or stable replayable HTTP path. Use `false` for machine gaps that could be fixed.
 
 If the current hold also warrants a retro, tell the user after the journal PR opens that a retro is still useful for the machine-level fix. Do not run retro automatically from this branch; the user chose the journal action.
-
-After polish returns, parse the result block and act on the new `ship_recommendation`:
-
-- **Polish landed on `ship` or `ship-with-gaps`** — the verdict transitioned out of hold. The working copy is still un-promoted; the library is stale. Run promote, then route to the ship-path menu (above):
-
-  ```bash
-  "$PRINTING_PRESS_BIN" lock promote --cli <api>-pp-cli --dir "$CLI_WORK_DIR"
-  ```
-
-  Then re-enter the ship-path menu using polish's new result block. Skip the [Phase 5.6](20-promote-and-archive.md) acceptance-gate JSON check — that gate was already satisfied when this run originally reached [Phase 5.6](20-promote-and-archive.md), and polish does not regenerate it.
-
-- **Polish still on `hold`** — re-show this hold-path menu so the user can pick again. Do not loop polish automatically; the user may want retro or to give up after a failed retry.
 
 #### If "Done for now"
 
