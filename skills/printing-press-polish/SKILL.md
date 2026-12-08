@@ -544,7 +544,8 @@ After the mechanical diagnostics above complete, invoke the `printing-press-outp
 ```
 Skill(
   skill: "cli-printing-press:printing-press-output-review",
-  args: "$CLI_DIR"
+  args: "$CLI_DIR
+printing_press_bin: <captured PRINTING_PRESS_BIN>"
 )
 ```
 

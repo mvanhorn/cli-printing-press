@@ -23,7 +23,7 @@ This skill is **internal-only** (`user-invocable: false`). It's invoked by paren
 
 ## Input
 
-The caller passes `$CLI_DIR` as the argument: an absolute path to the printed CLI's working directory.
+Set `CLI_DIR` to the first line of the caller's arguments and `PRINTING_PRESS_BIN` to the absolute path in the following `printing_press_bin:` line. Carry both values into the shell that gathers the samples. If the selected binary is missing or cannot be executed, return `SKIP` with that reason.
 
 ## What this catches
 
@@ -55,7 +55,7 @@ if [ ! -f "$CLI_DIR/research.json" ]; then
   fi
 fi
 
-cli-printing-press scorecard --dir "$CLI_DIR" "${RESEARCH_ARGS[@]}" --live-check --json > /tmp/output-review-livecheck.json 2>&1 || true
+"$PRINTING_PRESS_BIN" scorecard --dir "$CLI_DIR" "${RESEARCH_ARGS[@]}" --live-check --json > /tmp/output-review-livecheck.json 2>&1 || true
 ```
 
 If the scorecard call fails or `/tmp/output-review-livecheck.json` is empty, return the SKIP result (Step 3) without dispatching the reviewer.

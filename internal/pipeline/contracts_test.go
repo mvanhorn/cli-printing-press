@@ -1301,6 +1301,17 @@ func TestPolishSkillInheritsPrintingPressBinaryFromParent(t *testing.T) {
 	assert.NotContains(t, polishSkill, "cli-printing-press mcp-sync \"$CLI_DIR\"")
 }
 
+func TestOutputReviewInheritsPrintingPressBinary(t *testing.T) {
+	for _, parent := range []string{"printing-press", "printing-press-polish"} {
+		skill := readContractFile(t, filepath.Join("..", "..", "skills", parent, "SKILL.md"))
+		call := substringBetween(t, skill, `skill: "cli-printing-press:printing-press-output-review"`, ")")
+		assert.Contains(t, call, "printing_press_bin: <captured PRINTING_PRESS_BIN>", parent)
+	}
+
+	review := readContractFile(t, filepath.Join("..", "..", "skills", "printing-press-output-review", "SKILL.md"))
+	assert.Contains(t, review, `"$PRINTING_PRESS_BIN" scorecard --dir "$CLI_DIR"`)
+}
+
 func TestReprintSkillInitializesPrintingPressBinary(t *testing.T) {
 	reprintSkill := readContractFile(t, filepath.Join("..", "..", "skills", "printing-press-reprint", "SKILL.md"))
 

@@ -13,7 +13,8 @@ Invoke the sub-skill via the Skill tool:
 ```
 Skill(
   skill: "cli-printing-press:printing-press-output-review",
-  args: "$CLI_WORK_DIR"
+  args: "$CLI_WORK_DIR
+printing_press_bin: <captured PRINTING_PRESS_BIN>"
 )
 ```
 
