@@ -735,10 +735,10 @@ there instead of restating it in run artifacts.
 Before running any generate command, acquire the build lock:
 
 ```bash
-cli-printing-press lock acquire --cli <api>-pp-cli --scope "$PRESS_SCOPE"
+"$PRINTING_PRESS_BIN" lock acquire --cli <api>-pp-cli --scope "$PRESS_SCOPE" > "$API_RUN_DIR/build-lock.json"
 ```
 
-If acquire fails (another session holds a fresh lock), present the lock status to the user and let them decide: wait, use a different CLI name, force-reclaim, or pick a different API.
+Keep the acquire result in this run directory so Phase 19 polish can recognize the lock that protects its working tree. If acquisition fails, show the status from `build-lock.json` and let the user choose whether to wait, use a different CLI name, force-reclaim, or pick a different API. Write any retry’s acquire result to the same file.
 
 The `--category <public-library-category>` flag shown below is for runs whose
 category was not already authored into an editable spec.

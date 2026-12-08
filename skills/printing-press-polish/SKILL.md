@@ -277,13 +277,20 @@ CLI_DIR="<resolved path>"
 CLI_NAME="$(basename "$CLI_DIR")"
 STANDALONE_MODE="<true|false>"  # true iff slash-command invocation or --standalone in args; default false for Skill-tool invocations
 
-# Check if there's an active build lock — polish edits would be overwritten
-# when the running build promotes to library.
-_lock_json=$("$PRINTING_PRESS_BIN" lock status --cli "$CLI_NAME" --json 2>/dev/null)
+# A parent run keeps its acquire result beside working/, outside the CLI tree.
+_working_parent=$(dirname "$CLI_DIR")
+_lock_receipt="$(dirname "$_working_parent")/build-lock.json"
+_lock_json=$("$PRINTING_PRESS_BIN" lock status --cli "$CLI_NAME" --json) || exit 1
 if echo "$_lock_json" | grep -q '"held".*true'; then
   if echo "$_lock_json" | grep -q '"stale".*true'; then
     echo "Warning: stale lock exists for $CLI_NAME (build may have crashed)."
     echo "Proceeding with polish. Run '$PRINTING_PRESS_BIN lock release --cli $CLI_NAME' to clear."
+  elif [ "$STANDALONE_MODE" = false ] && [ "$(basename "$_working_parent")" = working ] &&
+       [ -r "$_lock_receipt" ] && jq -e --arg cli "$CLI_NAME" --argjson current "$_lock_json" '
+         .acquired == true and .cli == $cli and .scope == $current.scope and
+         .acquired_at != null and .acquired_at == $current.lock.acquired_at
+       ' "$_lock_receipt" >/dev/null; then
+    echo "Polishing the working copy under its parent run’s build lock."
   else
     echo "An active build is in progress for $CLI_NAME."
     echo "Polish edits would be overwritten when the build promotes."

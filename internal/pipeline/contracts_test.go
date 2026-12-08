@@ -894,13 +894,52 @@ func TestPrintingPressSkillUsesRunstateForBuilds(t *testing.T) {
 	assert.NotContains(t, skill, `--output "$PRESS_LIBRARY/<api>-pp-cli"`)
 
 	// Lock acquire should appear before generation.
-	assert.Contains(t, skill, `cli-printing-press lock acquire --cli <api>-pp-cli --scope "$PRESS_SCOPE"`)
+	assert.Contains(t, skill, `"$PRINTING_PRESS_BIN" lock acquire --cli <api>-pp-cli --scope "$PRESS_SCOPE" > "$API_RUN_DIR/build-lock.json"`)
 
 	// Lock promote should use the preflight-selected binary, not PATH.
 	assert.Contains(t, skill, `"$PRINTING_PRESS_BIN" lock promote --cli <api>-pp-cli --dir "$CLI_WORK_DIR"`)
 
 	// Phase 6 should still reference $PRESS_LIBRARY (reads from promoted location, slug-keyed).
 	assert.Contains(t, skill, `$PRESS_LIBRARY/<api>`)
+}
+
+func TestPolishEntryRecognizesOnlyItsParentBuildLock(t *testing.T) {
+	for _, tool := range []string{"bash", "jq"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s not available", tool)
+		}
+	}
+	skill := readContractFile(t, filepath.Join("..", "..", "skills", "printing-press-polish", "SKILL.md"))
+	guard := substringBetween(t, skill, "# A parent run keeps its acquire result beside working/, outside the CLI tree.", "# Verify it's a valid Go CLI")
+
+	runDir := t.TempDir()
+	cli := filepath.Join(runDir, "working", "fixture-pp-cli")
+	require.NoError(t, os.MkdirAll(cli, 0o755))
+	receipt := `{"acquired":true,"cli":"fixture-pp-cli","scope":"scope-a","acquired_at":"original"}`
+	require.NoError(t, os.WriteFile(filepath.Join(runDir, "build-lock.json"), []byte(receipt), 0o600))
+
+	for _, tc := range []struct {
+		name, mode, scope, acquired string
+		allowed                     bool
+	}{
+		{"own working tree", "false", "scope-a", "original", true},
+		{"standalone", "true", "scope-a", "original", false},
+		{"different scope", "false", "scope-b", "original", false},
+		{"reacquired in same scope", "false", "scope-a", "replacement", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status := fmt.Sprintf(`{"held":true,"stale":false,"scope":%q,"lock":{"acquired_at":%q}}`, tc.scope, tc.acquired)
+			cmd := exec.Command("bash", "-c", "press() { printf '%s\\n' \"$STATUS\"; }\n"+guard)
+			cmd.Env = append(os.Environ(), "PRINTING_PRESS_BIN=press", "CLI_NAME=fixture-pp-cli", "CLI_DIR="+cli, "STANDALONE_MODE="+tc.mode, "STATUS="+status)
+			output, err := cmd.CombinedOutput()
+			if tc.allowed {
+				require.NoError(t, err, string(output))
+			} else {
+				require.Error(t, err)
+				assert.Contains(t, string(output), "An active build is in progress")
+			}
+		})
+	}
 }
 
 func TestPrintingPressSkillReprintPromoteRoutingHandlesRebuiltNovels(t *testing.T) {
