@@ -8,11 +8,13 @@
 
 **This phase is NOT optional.** Every run MUST reach this point — both `ship` and `hold` verdicts get a menu. Do not skip it.
 
-After archiving, offer the user the next action. The menu shape is determined by the shipcheck verdict and (for ship runs) by polish's self-assessment.
+After archiving, offer the user the next action for this run.
 
 ### Gate
 
-Use the most recent shipcheck verdict:
+If this run reached archive on the `18→20` dogfood hold handoff or its final `phase5-acceptance.json` marker has `status: "fail"`, use the **hold-path menu** immediately. Take the reason from the hold receipt’s note or the archived dogfood acceptance report. Phase 20 skipped promotion.
+
+Otherwise, use the most recent shipcheck verdict:
 - if [Phase 5](18-dogfood-testing.md) reran shipcheck after a live-smoke fix, use that rerun verdict
 - otherwise use the [Phase 4](12-shipcheck.md) verdict
 - if [Phase 5.5](19-polish.md) polish downgraded the verdict (`ship_recommendation: hold`), use the downgraded verdict
@@ -147,7 +149,7 @@ Before rendering the menu, decide whether this hold should offer a blocked-API j
 
 Present via `AskUserQuestion`:
 
-> "<api> couldn't pass shipcheck — <one-line reason from the shipcheck report or polish result>. The working copy is at <expanded $CLI_WORK_DIR path> and was not added to the library. What do you want to do?"
+> "<api> is on hold — <one-line reason from the dogfood hold, shipcheck report, or polish result>. The working copy is at <expanded $CLI_WORK_DIR path> and was not added to the library. What do you want to do?"
 >
 > 1. **Run retro** (recommended) — capture what blocked ship so the Printing Press maintainers can fix it for the next CLI you generate
 > 2. **Polish to retry** — run another polish pass and try again to reach ship

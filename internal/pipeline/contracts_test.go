@@ -609,6 +609,15 @@ func TestSkillsProhibitProposalFallbackForRequestedArtifacts(t *testing.T) {
 	assert.Contains(t, holdBlock, "The only public-library PR this menu may lead to is the explicit `blocked-apis.json` journal option")
 }
 
+func TestNextStepsRoutesTerminalDogfoodFailureToHold(t *testing.T) {
+	phase := readContractFile(t, filepath.Join("..", "..", "skills", "printing-press", "phases", "21-next-steps.md"))
+	gate := substringBetween(t, phase, "### Gate", "### Check for existing PR")
+	hold := substringBetween(t, gate, "18→20", "Otherwise, use the most recent shipcheck verdict")
+	assert.Contains(t, hold, "phase5-acceptance.json")
+	assert.Contains(t, hold, `status: "fail"`)
+	assert.Contains(t, hold, "**hold-path menu**")
+}
+
 func TestRetroIssueTaxonomyAndRelationshipContracts(t *testing.T) {
 	t.Parallel()
 
