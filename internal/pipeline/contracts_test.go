@@ -912,22 +912,28 @@ func TestPolishEntryRecognizesOnlyItsParentBuildLock(t *testing.T) {
 	skill := readContractFile(t, filepath.Join("..", "..", "skills", "printing-press-polish", "SKILL.md"))
 	guard := substringBetween(t, skill, "# A parent run keeps its acquire result beside working/, outside the CLI tree.", "# Verify it's a valid Go CLI")
 
-	runDir := t.TempDir()
-	cli := filepath.Join(runDir, "working", "fixture-pp-cli")
-	require.NoError(t, os.MkdirAll(cli, 0o755))
-	receipt := `{"acquired":true,"cli":"fixture-pp-cli","scope":"scope-a","acquired_at":"original"}`
-	require.NoError(t, os.WriteFile(filepath.Join(runDir, "build-lock.json"), []byte(receipt), 0o600))
-
+	const receipt = `{"acquired":true,"cli":"fixture-pp-cli","scope":"scope-a","acquired_at":"original"}`
+	const otherCLI = `{"acquired":true,"cli":"other-pp-cli","scope":"scope-a","acquired_at":"original"}`
 	for _, tc := range []struct {
-		name, mode, scope, acquired string
-		allowed                     bool
+		name, mode, scope, acquired, receipt string
+		allowed                              bool
 	}{
-		{"own working tree", "false", "scope-a", "original", true},
-		{"standalone", "true", "scope-a", "original", false},
-		{"different scope", "false", "scope-b", "original", false},
-		{"reacquired in same scope", "false", "scope-a", "replacement", false},
+		{"own working tree", "false", "scope-a", "original", receipt, true},
+		{"standalone", "true", "scope-a", "original", receipt, false},
+		{"different scope", "false", "scope-b", "original", receipt, false},
+		{"reacquired in same scope", "false", "scope-a", "replacement", receipt, false},
+		{"missing receipt", "false", "scope-a", "original", "", false},
+		{"malformed receipt", "false", "scope-a", "original", "{", false},
+		{"receipt for another CLI", "false", "scope-a", "original", otherCLI, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			runDir := t.TempDir()
+			cli := filepath.Join(runDir, "working", "fixture-pp-cli")
+			require.NoError(t, os.MkdirAll(cli, 0o755))
+			if tc.receipt != "" {
+				require.NoError(t, os.WriteFile(filepath.Join(runDir, "build-lock.json"), []byte(tc.receipt), 0o600))
+			}
+
 			status := fmt.Sprintf(`{"held":true,"stale":false,"scope":%q,"lock":{"acquired_at":%q}}`, tc.scope, tc.acquired)
 			cmd := exec.Command("bash", "-c", "press() { printf '%s\\n' \"$STATUS\"; }\n"+guard)
 			cmd.Env = append(os.Environ(), "PRINTING_PRESS_BIN=press", "CLI_NAME=fixture-pp-cli", "CLI_DIR="+cli, "STANDALONE_MODE="+tc.mode, "STATUS="+status)
