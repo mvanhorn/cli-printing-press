@@ -129,7 +129,7 @@ func TestGenerateMCPPostDestructiveHints(t *testing.T) {
 	recallSrc := readGeneratedFile(t, outputDir, "internal", "learn", "recall.go")
 	require.Contains(t, recallSrc, "untrusted_data,omitempty")
 	require.Contains(t, recallSrc, "untrustedPlaybookTrial")
-	require.Contains(t, readGeneratedFile(t, outputDir, "internal", "store", "store.go"), "const StoreSchemaVersion = 14")
+	require.Contains(t, readGeneratedFile(t, outputDir, "internal", "store", "store.go"), "const StoreSchemaVersion = 15")
 	walkerSrc := readGeneratedFile(t, outputDir, "internal", "mcp", "cobratree", "walker.go")
 	require.Contains(t, walkerSrc, "WithOpenWorldHintAnnotation(true)")
 	require.NotContains(t, walkerSrc, "WithOpenWorldHintAnnotation(false)")
