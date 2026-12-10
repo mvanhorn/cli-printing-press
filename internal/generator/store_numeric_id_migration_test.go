@@ -94,6 +94,7 @@ func TestGeneratedStoreMigratesExponentNumericIDs(t *testing.T) {
 	require.Contains(t, source, "const StoreSchemaVersion = 9")
 	require.Contains(t, source, "const numericIDCanonicalSchemaVersion = 9")
 	require.Contains(t, source, "s.migrateCanonicalNumericIDs(ctx, conn)")
+	require.Contains(t, source, "WHERE (resource_type, id) > (?, ?)")
 	require.Contains(t, source, "if current < numericIDCanonicalSchemaVersion")
 	require.Contains(t, source, `"transactions": {"parent_id"`)
 	parentKey := strings.Index(source, "s.migrateParentKeyStorageIDs(ctx, conn)")

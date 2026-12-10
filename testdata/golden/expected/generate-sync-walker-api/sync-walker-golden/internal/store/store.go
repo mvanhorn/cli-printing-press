@@ -1005,8 +1005,10 @@ func rebuildResourcesFTS(ctx context.Context, conn *sql.Conn) error {
 		query := `SELECT id, resource_type, data FROM resources`
 		args := make([]any, 0, 4)
 		if hasCursor {
-			query += ` WHERE resource_type > ? OR (resource_type = ? AND id > ?)`
-			args = append(args, afterType, afterType, afterID)
+			// Row comparison seeks the primary key. The OR form only
+			// constrains resource_type, so each later page rereads earlier ids.
+			query += ` WHERE (resource_type, id) > (?, ?)`
+			args = append(args, afterType, afterID)
 		}
 		query += ` ORDER BY resource_type, id LIMIT ?`
 		args = append(args, parentKeyLegacyBatchSize)
