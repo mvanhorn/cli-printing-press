@@ -1012,43 +1012,64 @@ func resourcesTableHasCompositeKey(ctx context.Context, conn *sql.Conn) (bool, e
 	return pk["resource_type"] == 1 && pk["id"] == 2, nil
 }
 
+// rebuildResourcesFTS rewrites the generic search index in pages. Holding
+// every payload at once makes a one-row id repair retain the whole store.
 func rebuildResourcesFTS(ctx context.Context, conn *sql.Conn) error {
-	rows, err := conn.QueryContext(ctx, `SELECT id, resource_type, data FROM resources`)
-	if err != nil {
-		return fmt.Errorf("querying resources: %w", err)
-	}
+	var afterType, afterID string
+	hasCursor := false
+	for {
+		query := `SELECT id, resource_type, data FROM resources`
+		args := make([]any, 0, 4)
+		if hasCursor {
+			query += ` WHERE resource_type > ? OR (resource_type = ? AND id > ?)`
+			args = append(args, afterType, afterType, afterID)
+		}
+		query += ` ORDER BY resource_type, id LIMIT ?`
+		args = append(args, parentKeyLegacyBatchSize)
+		rows, err := conn.QueryContext(ctx, query, args...)
+		if err != nil {
+			return fmt.Errorf("querying resources: %w", err)
+		}
 
-	type resourceRow struct {
-		id           string
-		resourceType string
-		data         string
-	}
-	var resources []resourceRow
-	for rows.Next() {
-		var r resourceRow
-		if err := rows.Scan(&r.id, &r.resourceType, &r.data); err != nil {
+		type resourceRow struct {
+			id           string
+			resourceType string
+			data         string
+		}
+		batch := make([]resourceRow, 0, parentKeyLegacyBatchSize)
+		for rows.Next() {
+			var r resourceRow
+			if err := rows.Scan(&r.id, &r.resourceType, &r.data); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("scanning resource: %w", err)
+			}
+			batch = append(batch, r)
+		}
+		if err := rows.Err(); err != nil {
 			_ = rows.Close()
-			return fmt.Errorf("scanning resource: %w", err)
+			return fmt.Errorf("reading resource rows: %w", err)
 		}
-		resources = append(resources, r)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return fmt.Errorf("reading resource rows: %w", err)
-	}
-	if err := rows.Close(); err != nil {
-		return fmt.Errorf("closing resource rows: %w", err)
-	}
-
-	for _, r := range resources {
-		if _, err := conn.ExecContext(ctx,
-			`INSERT INTO resources_fts (rowid, id, resource_type, content) VALUES (?, ?, ?, ?)`,
-			ftsRowID(r.resourceType, r.id), r.id, r.resourceType, searchableResourceContent(json.RawMessage(r.data)),
-		); err != nil {
-			return fmt.Errorf("indexing resource %s/%s: %w", r.resourceType, r.id, err)
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("closing resource rows: %w", err)
+		}
+		if len(batch) == 0 {
+			return nil
+		}
+		for _, r := range batch {
+			if _, err := conn.ExecContext(ctx,
+				`INSERT INTO resources_fts (rowid, id, resource_type, content) VALUES (?, ?, ?, ?)`,
+				ftsRowID(r.resourceType, r.id), r.id, r.resourceType, searchableResourceContent(json.RawMessage(r.data)),
+			); err != nil {
+				return fmt.Errorf("indexing resource %s/%s: %w", r.resourceType, r.id, err)
+			}
+		}
+		last := batch[len(batch)-1]
+		afterType, afterID = last.resourceType, last.id
+		hasCursor = true
+		if len(batch) < parentKeyLegacyBatchSize {
+			return nil
 		}
 	}
-	return nil
 }
 
 // parentKeyLegacyBatchSize bounds how many bare resource payloads are held
@@ -1804,10 +1825,12 @@ func isInjectedParentIDKey(resourceType, key string) bool {
 	if key == "id" || key == "bare_id" || key == "" {
 		return false
 	}
-	if key == "parent_id" || strings.HasSuffix(key, "_id") {
-		return true
-	}
 	for _, col := range resourceParentKeyColumns[resourceType] {
+		if key == col {
+			return true
+		}
+	}
+	for _, col := range injectedParentIDKeys[resourceType] {
 		if key == col {
 			return true
 		}
@@ -3758,6 +3781,13 @@ var resourceParentKeyColumns = map[string][]string{
 	"export":  {"reports_id"},
 	"summary": {"reports_id"},
 	"tasks":   {"parent_id", "projects_id"},
+}
+
+// injectedParentIDKeys is the parent-reference fields dependent sync writes
+// (parent_id, the parent FK column, and the path param). Other *_id fields
+// stay literal: a string external_id can equal some other row's legacy %v form.
+var injectedParentIDKeys = map[string][]string{
+	"tasks": {"parent_id", "projectId", "projects_id"},
 }
 
 // ExtractResourceID resolves the bare resource id field that UpsertBatch

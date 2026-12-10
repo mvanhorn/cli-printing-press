@@ -92,11 +92,11 @@ func TestNumericIDRewriteRules(t *testing.T) {
 	if jsonField(t, rewritten, "id") != "1e+06" || jsonField(t, rewritten, "parent_id") != "2112150655" || jsonField(t, rewritten, "name") != "see+plus" {
 		t.Fatalf("string parent rewrite = %s", rewritten)
 	}
-	rewritten, changed, err = rewriteParentIDJSON("transactions", `{"id":1234567,"parent_id":"2.112150655e+09","account_id":"2.112150655e+09","name":"A & B"}`, subs)
+	rewritten, changed, err = rewriteParentIDJSON("transactions", `{"id":1234567,"parent_id":"2.112150655e+09","account_id":"2.112150655e+09","external_id":"2.112150655e+09","name":"A & B"}`, subs)
 	if err != nil || !changed {
 		t.Fatalf("rewrite numeric parent: %v changed=%v", err, changed)
 	}
-	if jsonField(t, rewritten, "id") != "1234567" || jsonField(t, rewritten, "parent_id") != "2112150655" || jsonField(t, rewritten, "account_id") != "2112150655" || jsonField(t, rewritten, "name") != "A & B" {
+	if jsonField(t, rewritten, "id") != "1234567" || jsonField(t, rewritten, "parent_id") != "2112150655" || jsonField(t, rewritten, "account_id") != "2112150655" || jsonField(t, rewritten, "external_id") != "2.112150655e+09" || jsonField(t, rewritten, "name") != "A & B" {
 		t.Fatalf("numeric parent rewrite = %s", rewritten)
 	}
 	if strings.Contains(rewritten, `\u0026`) {
@@ -110,8 +110,11 @@ func TestNumericIDRewriteRules(t *testing.T) {
 	if isInjectedParentIDKey("transactions", "id") || isInjectedParentIDKey("transactions", "bare_id") || isInjectedParentIDKey("transactions", "") || isInjectedParentIDKey("transactions", "name") {
 		t.Fatal("identity or display keys were treated as parent ids")
 	}
-	if !isInjectedParentIDKey("transactions", "parent_id") || !isInjectedParentIDKey("transactions", "account_id") {
+	if !isInjectedParentIDKey("transactions", "parent_id") || !isInjectedParentIDKey("transactions", "account_id") || !isInjectedParentIDKey("transactions", "accounts_id") {
 		t.Fatal("injected parent keys were not recognized")
+	}
+	if isInjectedParentIDKey("transactions", "external_id") || isInjectedParentIDKey("accounts", "external_id") || isInjectedParentIDKey("widgets", "widget_id") {
+		t.Fatal("native id fields were treated as injected parents")
 	}
 
 	if err := numericIDRowsAffected(fakeResult{n: 1}, "re-keying resource", "accounts", "1"); err != nil {
@@ -152,7 +155,7 @@ func TestMigrateCanonicalNumericIDs(t *testing.T) {
 		t.Fatalf("seed collision winner: %v", err)
 	}
 
-	rent := json.RawMessage(`{"id":1234567,"parent_id":"2.112150655e+09","account_id":"2.112150655e+09","name":"A & B","description":"rentzxqtoken","summary":"rent summary"}`)
+	rent := json.RawMessage(`{"id":1234567,"parent_id":"2.112150655e+09","account_id":"2.112150655e+09","external_id":"2.112150655e+09","name":"A & B","description":"rentzxqtoken","summary":"rent summary"}`)
 	seedNumericID(t, s, "transactions", "1.234567e+06", rent, s.upsertTransactionsTx)
 	stale := json.RawMessage(`{"id":1000001,"parent_id":"2.112150655e+09","account_id":"2.112150655e+09","name":"dropzxqtoken","description":"stale description","summary":"stale summary"}`)
 	seedNumericID(t, s, "transactions", "1.000001e+06", stale, s.upsertTransactionsTx)
@@ -236,6 +239,7 @@ func TestMigrateCanonicalNumericIDs(t *testing.T) {
 	requireJSONField(t, rentData, "id", "1234567")
 	requireJSONField(t, rentData, "parent_id", parent)
 	requireJSONField(t, rentData, "account_id", parent)
+	requireJSONField(t, rentData, "external_id", "2.112150655e+09")
 	requireJSONField(t, rentData, "description", "rentzxqtoken")
 	requireJSONField(t, rentData, "name", "A & B")
 	if strings.Contains(rentData, `\u0026`) {
@@ -318,6 +322,13 @@ func TestMigrateCanonicalNumericIDs(t *testing.T) {
 	if parentCol != parent || accountCol != parent || bare != "1234567" {
 		t.Fatalf("typed rent = parent %q account %q bare %q", parentCol, accountCol, bare)
 	}
+	var externalCol string
+	if err := db.QueryRow(`SELECT external_id FROM transactions WHERE id = ?`, rentID).Scan(&externalCol); err != nil {
+		t.Fatalf("read typed external id: %v", err)
+	}
+	if externalCol != "2.112150655e+09" {
+		t.Fatalf("typed external_id = %q", externalCol)
+	}
 	if err := db.QueryRow(`SELECT parent_id, account_id FROM transactions WHERE id = ?`, blockedID).Scan(&parentCol, &accountCol); err != nil {
 		t.Fatalf("read typed blocked row: %v", err)
 	}
@@ -351,6 +362,17 @@ func TestMigrateCanonicalNumericIDs(t *testing.T) {
 	requireNumericSearch(t, upgraded, "keptzxqtoken", 1)
 	requireNumericSearch(t, upgraded, "dropzxqtoken", 0)
 	requireNumericSearch(t, upgraded, "branchnamex", 1)
+	var resourceCount, ftsCount int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM resources`).Scan(&resourceCount); err != nil {
+		t.Fatalf("count resources: %v", err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM resources_fts`).Scan(&ftsCount); err != nil {
+		t.Fatalf("count resources_fts: %v", err)
+	}
+	if resourceCount != ftsCount {
+		t.Fatalf("resources_fts rows = %d, resources = %d", ftsCount, resourceCount)
+	}
+	requireNumericCount(t, db, `SELECT COUNT(*) FROM resources_fts WHERE resources_fts MATCH ?`, batchN, FTSMatchQuery("batchtokenx"))
 
 	if version, err := upgraded.SchemaVersion(); err != nil || version != StoreSchemaVersion {
 		t.Fatalf("upgraded version = %d, %v", version, err)

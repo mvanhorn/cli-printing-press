@@ -578,6 +578,7 @@ func New(s *spec.APISpec, outputDir string) *Generator {
 		"syncOwnedPartitionNames":                  syncOwnedPartitionNames,
 		"resourceIDBaseOverrideEntries":            resourceIDBaseOverrideEntries,
 		"resourceParentKeyColumnEntries":           resourceParentKeyColumnEntries,
+		"injectedParentIDKeyEntries":               injectedParentIDKeyEntries,
 		"criticalResourceEntries":                  criticalResourceEntries,
 		"isBackfillColumn":                         isStoreBackfillColumn,
 		"hasBackfillColumns":                       hasStoreBackfillColumns,
@@ -5896,6 +5897,51 @@ func resourceParentKeyColumnEntries(tables []TableDef, dependent []profiler.Depe
 		entries = append(entries, resourceParentKeyColumnEntry{
 			Name:   name,
 			Values: columns[name],
+		})
+	}
+	return entries
+}
+
+// injectedParentIDKeyEntries lists JSON and typed columns dependent sync
+// writes as a parent reference. Native *_id fields (external_id) are absent
+// so a string that collides with another row's legacy %v form stays put.
+func injectedParentIDKeyEntries(dependent []profiler.DependentResource) []resourceParentKeyColumnEntry {
+	columns := make(map[string][]string)
+	add := func(resource, column string) {
+		if resource == "" || column == "" || column == "id" || column == "bare_id" {
+			return
+		}
+		if slices.Contains(columns[resource], column) {
+			return
+		}
+		columns[resource] = append(columns[resource], column)
+	}
+	for _, dep := range dependent {
+		add(dep.Name, "parent_id")
+		if dep.ParentResource != "" {
+			add(dep.Name, parentFKColumnName(dep.ParentResource))
+		}
+		add(dep.Name, dep.ParentScopeColumn)
+		add(dep.Name, dep.ParentIDParam)
+		for _, param := range dep.PathParams {
+			add(dep.Name, param.Param)
+			add(dep.Name, param.Field)
+		}
+	}
+
+	names := make([]string, 0, len(columns))
+	for name := range columns {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	entries := make([]resourceParentKeyColumnEntry, 0, len(names))
+	for _, name := range names {
+		values := columns[name]
+		sort.Strings(values)
+		entries = append(entries, resourceParentKeyColumnEntry{
+			Name:   name,
+			Values: values,
 		})
 	}
 	return entries

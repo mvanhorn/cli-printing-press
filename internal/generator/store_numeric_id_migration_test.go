@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/mvanhorn/cli-printing-press/v4/internal/profiler"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/spec"
 	"github.com/stretchr/testify/require"
 )
@@ -80,6 +81,7 @@ func TestGeneratedStoreMigratesExponentNumericIDs(t *testing.T) {
 			{Name: "id", Type: "string"},
 			{Name: "parent_id", Type: "string"},
 			{Name: "account_id", Type: "string"},
+			{Name: "external_id", Type: "string"},
 		}, textFields...)},
 		"Branch": {Fields: append([]spec.TypeField{{Name: "id", Type: "string"}}, textFields...)},
 		"Widget": {Fields: append([]spec.TypeField{{Name: "id", Type: "string"}}, textFields...)},
@@ -108,4 +110,30 @@ func TestGeneratedStoreMigratesExponentNumericIDs(t *testing.T) {
 
 	requireGeneratedCompiles(t, outputDir)
 	runGoCommand(t, outputDir, "test", "./internal/store", "-run", "TestMigrateCanonicalNumericIDs|TestNumericIDRewriteRules|TestNumericIDNoLegacyRowsUnchanged|TestNumericIDStringIDKeepsFTS", "-count=1")
+}
+
+func TestInjectedParentIDKeyEntriesSkipsIdentityFields(t *testing.T) {
+	entries := injectedParentIDKeyEntries([]profiler.DependentResource{
+		{
+			Name:           "transactions",
+			ParentResource: "accounts",
+			ParentIDParam:  "account_id",
+			PathParams: []profiler.DependentPathParam{
+				{Param: "account_id", Field: "id"},
+				{Param: "account_id", Field: "bare_id"},
+			},
+		},
+		{
+			Name:          "notes",
+			ParentIDParam: "id",
+			PathParams: []profiler.DependentPathParam{
+				{Param: "id", Field: "id"},
+			},
+		},
+		{Name: "", ParentResource: "accounts", ParentIDParam: "account_id"},
+	})
+	require.Equal(t, []resourceParentKeyColumnEntry{
+		{Name: "notes", Values: []string{"parent_id"}},
+		{Name: "transactions", Values: []string{"account_id", "accounts_id", "parent_id"}},
+	}, entries)
 }
