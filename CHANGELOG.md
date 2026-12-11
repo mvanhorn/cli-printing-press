@@ -1,5 +1,15 @@
 # Changelog
 
+## [4.36.3](https://github.com/mvanhorn/cli-printing-press/compare/v4.36.2...v4.36.3) (2026-12-11)
+
+
+### Bug Fixes
+
+* **cli:** exit 2 for invalid --data-source values ([#5545](https://github.com/mvanhorn/cli-printing-press/issues/5545)) ([ed9fcd7](https://github.com/mvanhorn/cli-printing-press/commit/ed9fcd76a22129a9329c420430534e40fd93ba6e))
+* **cli:** key the store scope backfill on the normalized parent FK column ([#5554](https://github.com/mvanhorn/cli-printing-press/issues/5554)) ([4a6407e](https://github.com/mvanhorn/cli-printing-press/commit/4a6407e6de4f01a26107dabe094dbfb10c29f06e))
+* **cli:** merge set body flags into --stdin JSON ([#5540](https://github.com/mvanhorn/cli-printing-press/issues/5540)) ([9e897da](https://github.com/mvanhorn/cli-printing-press/commit/9e897da5a1726a1f7c6178afbf4d1d211315f3e1))
+* **cli:** migrate pre-4.18 exponent numeric store ids ([#5557](https://github.com/mvanhorn/cli-printing-press/issues/5557)) ([3f12dc4](https://github.com/mvanhorn/cli-printing-press/commit/3f12dc41799565aa4847314c87dce017fe1d36c7))
+
 ## [4.36.2](https://github.com/mvanhorn/cli-printing-press/compare/v4.36.1...v4.36.2) (2026-12-03)
 
 
