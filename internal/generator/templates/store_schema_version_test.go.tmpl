@@ -24,6 +24,7 @@ import (
 )
 
 func TestOpenHardensSQLiteFilePermissions(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows does not expose Unix permission bits")
 	}
@@ -79,6 +80,7 @@ func TestOpenHardensSQLiteFilePermissions(t *testing.T) {
 }
 
 func TestOpenWithRelativePathDoesNotChmodWorkingDirectory(t *testing.T) {
+	// serial: uses t.Chdir
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows does not expose Unix permission bits")
 	}
@@ -108,6 +110,7 @@ func TestOpenWithRelativePathDoesNotChmodWorkingDirectory(t *testing.T) {
 }
 
 func TestHardenSQLiteFilesSkipsSymlinkSidecars(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows does not expose Unix permission bits")
 	}
@@ -133,6 +136,7 @@ func TestHardenSQLiteFilesSkipsSymlinkSidecars(t *testing.T) {
 }
 
 func TestHardenSQLiteFilesChmodsPermissiveRegularFiles(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows does not expose Unix permission bits")
 	}
@@ -153,6 +157,7 @@ func TestHardenSQLiteFilesChmodsPermissiveRegularFiles(t *testing.T) {
 }
 
 func TestHardenSQLiteFilesKeepsLivePOSIXLocks(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("PP_STORE_HARDEN_LOCK_PROBE") == "1" {
 		runHardenLockProbe()
 		return
@@ -217,6 +222,7 @@ func runHardenLockProbe() {
 }
 
 func TestHardenSQLiteFilesConcurrentWritersKeepIntegrity(t *testing.T) {
+	// serial: timing-sensitive concurrent SQLite writer test
 	if os.Getenv("PP_STORE_HARDEN_WRITER") == "1" {
 		runHardenWriterHelper()
 		return
@@ -373,6 +379,7 @@ func sqliteBusyOrLocked(err error) bool {
 }
 
 func TestSQLiteBusyOrLockedClassifiesContention(t *testing.T) {
+	t.Parallel()
 	for _, msg := range []string{
 		"database is locked (5) (SQLITE_BUSY)",
 		"database table is locked (SQLITE_LOCKED)",
@@ -392,6 +399,7 @@ func TestSQLiteBusyOrLockedClassifiesContention(t *testing.T) {
 }
 
 func TestHardenSQLiteFilesWriterHelperStderr(t *testing.T) {
+	// serial: uses t.Setenv
 	// The re-exec'd helper inherits os.Environ. Drop a parent PP_STORE_HARDEN_DB
 	// so this case stays on the missing-path error.
 	t.Setenv("PP_STORE_HARDEN_DB", filepath.Join(t.TempDir(), "inherited.db"))
@@ -417,6 +425,7 @@ func TestHardenSQLiteFilesWriterHelperStderr(t *testing.T) {
 }
 
 func TestHardenSQLiteFilesWriterBusyTimeout(t *testing.T) {
+	// serial: timing-sensitive SQLite busy-timeout test
 	dbPath := filepath.Join(t.TempDir(), "data.db")
 	s, err := Open(dbPath)
 	if err != nil {
@@ -451,6 +460,7 @@ func assertPrivateMode(t *testing.T, path string, want os.FileMode) {
 // makes StoreSchemaVersion upgrades safe: every freshly-created DB
 // records the version it was built under.
 func TestSchemaVersion_StampedOnFreshDB(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "data.db")
 	s, err := Open(dbPath)
 	if err != nil {
@@ -468,6 +478,7 @@ func TestSchemaVersion_StampedOnFreshDB(t *testing.T) {
 }
 
 func TestMigrateAddsSyncAttemptCompletion(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "data.db")
 	raw, err := sql.Open("sqlite", dbPath)
 	if err != nil {
@@ -568,6 +579,7 @@ func TestMigrateAddsSyncAttemptCompletion(t *testing.T) {
 // the instant the DSN regresses to the mattn-style pragma form, which
 // modernc.org/sqlite silently drops.
 func TestOpenAppliesPragmas(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "data.db")
 	s, err := Open(dbPath)
 	if err != nil {
@@ -620,6 +632,7 @@ func requirePragma(t *testing.T, db *sql.DB, name, want string) {
 // is still in the WAL. wal_autocheckpoint=0 keeps the writer from folding
 // that commit into the main file before the reader opens.
 func TestOpenReadOnly_SeesCommittedWALFrames(t *testing.T) {
+	t.Parallel()
 	{{- if .Cache.Enabled}}
 	t.Skip("WAL frame visibility is the WAL-profile contract")
 	{{- end}}
@@ -661,6 +674,7 @@ func TestOpenReadOnly_SeesCommittedWALFrames(t *testing.T) {
 // cannot create the WAL index still opens the checkpointed main file.
 // The writable-directory case is TestOpenReadOnly_SeesCommittedWALFrames.
 func TestOpenReadOnly_ReadOnlyDirReadsCheckpointedDB(t *testing.T) {
+	t.Parallel()
 	{{- if .Cache.Enabled}}
 	t.Skip("checkpointed fallback is the WAL-profile contract")
 	{{- end}}
@@ -713,6 +727,7 @@ func TestOpenReadOnly_ReadOnlyDirReadsCheckpointedDB(t *testing.T) {
 // A directory at that path fails the first open without depending on directory
 // mode bits, which root and Windows can ignore after chmod 0555.
 func TestOpenReadOnly_BlockedWALReadsCheckpointedDB(t *testing.T) {
+	t.Parallel()
 	{{- if .Cache.Enabled}}
 	t.Skip("checkpointed fallback is the WAL-profile contract")
 	{{- end}}
@@ -765,6 +780,7 @@ func TestOpenReadOnly_BlockedWALReadsCheckpointedDB(t *testing.T) {
 // against one store. The readers must both succeed. They may map -shm; that
 // coordination is what makes uncheckpointed WAL commits visible.
 func TestOpenReadOnly_ConcurrentProcesses(t *testing.T) {
+	// serial: timing-sensitive concurrent subprocess test
 	if os.Getenv("PP_STORE_RO_HELPER") == "1" {
 		runOpenReadOnlyHelper()
 		return
@@ -833,6 +849,7 @@ func runOpenReadOnlyHelper() {
 // with "attempt to write a readonly database". OpenReadOnly must read such a
 // DB without error, so its DSN carries no journal_mode pragma.
 func TestOpenReadOnly_DeleteModeDBDoesNotWrite(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "data.db")
 
 	// Create a delete-journal-mode DB directly (no WAL conversion), mirroring
@@ -863,6 +880,7 @@ func TestOpenReadOnly_DeleteModeDBDoesNotWrite(t *testing.T) {
 // pre-transaction snapshot or SQLITE_BUSY, never a mix of old and new
 // pages. immutable=1 on this journal mode is the torn-read DSN.
 func TestOpenReadOnly_RollbackJournalNoTornRead(t *testing.T) {
+	t.Parallel()
 	{{- if not .Cache.Enabled}}
 	t.Skip("torn-read isolation is the rollback-journal contract")
 	{{- end}}
@@ -940,6 +958,7 @@ func TestOpenReadOnly_RollbackJournalNoTornRead(t *testing.T) {
 // TestListScanStopsEarly pins that the local-list scan can stop without
 // consuming the rest of the partition.
 func TestListScanStopsEarly(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "data.db")
 	s, err := Open(dbPath)
 	if err != nil {
@@ -965,6 +984,7 @@ func TestListScanStopsEarly(t *testing.T) {
 }
 
 func TestTypedNewestFirstOrder(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "data.db")
 	s, err := Open(dbPath)
 	if err != nil {
@@ -998,6 +1018,7 @@ func TestTypedNewestFirstOrder(t *testing.T) {
 // user_version = 0; opening it with this binary should stamp the version
 // to StoreSchemaVersion without touching any data.
 func TestSchemaVersion_StampExistingZeroDB(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "data.db")
 
 	// Pre-create the DB with user_version = 0 and no tables, simulating
@@ -1032,6 +1053,7 @@ func TestSchemaVersion_StampExistingZeroDB(t *testing.T) {
 // who upgrades their library but not their binary would hit silent
 // "no such column" errors instead of a clear version mismatch.
 func TestSchemaVersion_RefusesNewerDB(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "data.db")
 
 	raw, err := sql.Open("sqlite", dbPath)
@@ -1055,10 +1077,10 @@ func TestSchemaVersion_RefusesNewerDB(t *testing.T) {
 // the busy_timeout. With it, they serialize on the RESERVED lock
 // acquired at BEGIN time and every Open succeeds.
 func TestMigrate_ConcurrentFreshDB(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("concurrent migration test can take up to migrationLockTimeout under contention")
 	}
-	t.Parallel()
 
 	dbPath := filepath.Join(t.TempDir(), "data.db")
 
@@ -1188,6 +1210,7 @@ func TestMigrate_RejectsNewerDBImmediately(t *testing.T) {
 // correctly-stamped DB is a no-op — the second open reads the version
 // and the migrations are all idempotent (CREATE TABLE IF NOT EXISTS).
 func TestSchemaVersion_ReopenIsIdempotent(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "data.db")
 
 	s1, err := Open(dbPath)
@@ -1212,6 +1235,7 @@ func TestSchemaVersion_ReopenIsIdempotent(t *testing.T) {
 }
 
 func TestResources_CompositeKeyPreservesOverlappingIDs(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "data.db")
 	s, err := Open(dbPath)
 	if err != nil {
@@ -1262,6 +1286,7 @@ func TestResources_CompositeKeyPreservesOverlappingIDs(t *testing.T) {
 // Callers detect missing rows via errors.Is(err, sql.ErrNoRows); present
 // rows return the JSON payload with a nil error.
 func TestGet_MissingRowReturnsErrNoRows(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "data.db")
 	s, err := Open(dbPath)
 	if err != nil {
@@ -1290,6 +1315,7 @@ func TestGet_MissingRowReturnsErrNoRows(t *testing.T) {
 }
 
 func TestMigrate_ResourcesCompositeKeyUpgrade(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "data.db")
 
 	raw, err := sql.Open("sqlite", dbPath)
@@ -1394,6 +1420,7 @@ func TestMigrate_ResourcesCompositeKeyUpgrade(t *testing.T) {
 }
 
 func TestMigrate_V2ResourcesFTSRowIDUpgrade(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "data.db")
 
 	raw, err := sql.Open("sqlite", dbPath)
@@ -1482,6 +1509,7 @@ func TestMigrate_V2ResourcesFTSRowIDUpgrade(t *testing.T) {
 }
 
 func TestMigrate_V3ResourcesFTSRebuildsSearchableContent(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "data.db")
 
 	raw, err := sql.Open("sqlite", dbPath)
@@ -1543,6 +1571,7 @@ func TestMigrate_V3ResourcesFTSRebuildsSearchableContent(t *testing.T) {
 }
 
 func TestMigrate_ResourcesFTSContentSchemaVersionNoRebuild(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "data.db")
 
 	raw, err := sql.Open("sqlite", dbPath)
@@ -1594,6 +1623,7 @@ func TestMigrate_ResourcesFTSContentSchemaVersionNoRebuild(t *testing.T) {
 }
 
 func TestMigrate_TokenizerRebuildsCJKSearch(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "data.db")
 
 	raw, err := sql.Open("sqlite", dbPath)
@@ -1701,6 +1731,7 @@ func TestMigrate_TokenizerRebuildsCJKSearch(t *testing.T) {
 // refactor that turns the additive step into a destructive one would silently
 // nuke every existing library CLI's local data on first reopen.
 func TestMigrate_V3ToV6IsAdditive(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "data.db")
 
 	raw, err := sql.Open("sqlite", dbPath)
@@ -1756,6 +1787,7 @@ func TestMigrate_V3ToV6IsAdditive(t *testing.T) {
 // v7 migration is the canonical home of the playbook primitive; opening a
 // new DB must leave it queryable without an upgrade step.
 func TestSchemaVersion_FreshDBHasPlaybooksTable(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "data.db")
 	s, err := Open(dbPath)
 	if err != nil {
@@ -1791,6 +1823,7 @@ func TestSchemaVersion_FreshDBHasPlaybooksTable(t *testing.T) {
 // future refactor that turns it destructive would silently nuke every
 // existing library CLI's learn-loop state on first reopen.
 func TestMigrate_V6ToV7AddsPlaybooks(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "data.db")
 
 	raw, err := sql.Open("sqlite", dbPath)
@@ -1888,6 +1921,7 @@ func TestMigrate_V6ToV7AddsPlaybooks(t *testing.T) {
 // so the second Open should reach the version stamp without an error and
 // leave learning_playbooks untouched.
 func TestMigrate_V6ToV7IsIdempotent(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "data.db")
 
 	s1, err := Open(dbPath)
@@ -1944,6 +1978,7 @@ func requireTableExists(t *testing.T, s *Store, name string) {
 // measurement substrate — neither may silently regress to a missing table
 // or an unchecked enum column.
 func TestSchemaVersion_FreshDBHasCandidateAndEventTables(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "data.db")
 	s, err := Open(dbPath)
 	if err != nil {
@@ -1993,6 +2028,7 @@ func TestSchemaVersion_FreshDBHasCandidateAndEventTables(t *testing.T) {
 // advances, and resources rows stay put. The tokenizer pin (current schema)
 // does rebuild resources_fts so porter indexes are not left behind.
 func TestMigrate_V4ToV9AdditiveNoFTSContentRewrite(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "data.db")
 
 	raw, err := sql.Open("sqlite", dbPath)
@@ -2074,6 +2110,7 @@ func TestMigrate_V4ToV9AdditiveNoFTSContentRewrite(t *testing.T) {
 // learning_playbooks) gains learn_candidates and learn_events, keeps every
 // learn row intact, and never touches FTS content.
 func TestMigrate_V8ToV9AddsCandidatesAndEvents(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "data.db")
 
 	raw, err := sql.Open("sqlite", dbPath)
@@ -2201,6 +2238,7 @@ func TestMigrate_V8ToV9AddsCandidatesAndEvents(t *testing.T) {
 // assert VACUUM INTO and ATTACH DATABASE — modernc.org/sqlite allows both
 // under mode=ro, so those defenses live in the handleSQL keyword blocklist.
 func TestOpenReadOnly_RejectsWrites(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "data.db")
 
 	rw, err := Open(dbPath)
@@ -2258,6 +2296,7 @@ func TestOpenReadOnly_RejectsWrites(t *testing.T) {
 // columns before CREATE INDEX runs against the pre-existing table. Regression
 // coverage for parent_id upgrades and indexed generated columns.
 func TestMigrate_AddsColumnsOnUpgrade_{{pascal $table.Name}}(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "data.db")
 
 	// Pre-create the DB with the older table shape: id, data, synced_at and
@@ -2334,6 +2373,7 @@ func TestMigrate_AddsColumnsOnUpgrade_{{pascal $table.Name}}(t *testing.T) {
 {{- end}}
 
 func TestColumnNeedsBackfill(t *testing.T) {
+	t.Parallel()
 	known := map[string]map[string]struct{}{
 		"items": {"id": {}, "name": {}},
 	}
@@ -2369,6 +2409,7 @@ func TestColumnNeedsBackfill(t *testing.T) {
 }
 
 func TestBackfillColumns_OneSnapshotPerOpen(t *testing.T) {
+	t.Parallel()
 	want := []struct{ table, column string }{
 		{"sync_state", "last_attempt_complete"},
 		{"sync_state", "scope_key"},
@@ -2476,6 +2517,7 @@ func TestBackfillColumns_OneSnapshotPerOpen(t *testing.T) {
 }
 
 func TestBackfillColumns_GeneratedColumnNotReAdded(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "data.db")
 	raw, err := sql.Open("sqlite", dbPath)
 	if err != nil {
@@ -2538,6 +2580,7 @@ func TestBackfillColumns_GeneratedColumnNotReAdded(t *testing.T) {
 }
 
 func TestBackfillColumns_FreshStoreDoesNotAlter(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "data.db")
 	ctx, stats := contextWithBackfillStats(context.Background())
 	s, err := OpenWithContext(ctx, dbPath)
@@ -2578,6 +2621,7 @@ func TestBackfillColumns_FreshStoreDoesNotAlter(t *testing.T) {
 }
 
 func TestSnapshotTableColumnsCanceled(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "data.db")
 	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
@@ -2602,6 +2646,7 @@ func TestSnapshotTableColumnsCanceled(t *testing.T) {
 }
 
 func TestAddColumnDuplicateAndInvalid(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "data.db")
 	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {

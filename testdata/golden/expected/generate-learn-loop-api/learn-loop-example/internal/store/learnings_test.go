@@ -25,6 +25,7 @@ func openLearnings(t *testing.T) *store.Store {
 }
 
 func TestNormalizeQuery_KeepsRegisteredTickersWhole(t *testing.T) {
+	// serial: mutates package-global ticker pattern registry
 	defer store.RegisterTickerPatterns(nil)
 	store.RegisterTickerPatterns([]*regexp.Regexp{
 		regexp.MustCompile(`^\d{1,3}(\.\d{1,3}){3}$`),
@@ -47,6 +48,7 @@ func TestNormalizeQuery_KeepsRegisteredTickersWhole(t *testing.T) {
 }
 
 func TestNormalizeQuery_UnregisteredIdentifierStillSplits(t *testing.T) {
+	// serial: mutates package-global ticker pattern registry
 	store.RegisterTickerPatterns(nil)
 	got := store.NormalizeQuery("where is 10.6.1.60")
 	if got != "where 10 6 1 60" {
@@ -55,6 +57,7 @@ func TestNormalizeQuery_UnregisteredIdentifierStillSplits(t *testing.T) {
 }
 
 func TestNormalizeQuery_StripsStopwordsAndPunctuation(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		in   string
 		want string
@@ -75,6 +78,7 @@ func TestNormalizeQuery_StripsStopwordsAndPunctuation(t *testing.T) {
 }
 
 func TestUpsertLearning_InsertsAndBumpsConfidence(t *testing.T) {
+	t.Parallel()
 	s := openLearnings(t)
 	in := store.UpsertLearningInput{
 		Query:        "portugal world cup odds",
@@ -116,6 +120,7 @@ func TestUpsertLearning_InsertsAndBumpsConfidence(t *testing.T) {
 }
 
 func TestUpsertLearning_NormalizesQueryAcrossVariants(t *testing.T) {
+	t.Parallel()
 	s := openLearnings(t)
 	// Two different phrasings should collapse to the same row.
 	_, _, err := s.UpsertLearning(context.Background(), store.UpsertLearningInput{
@@ -142,6 +147,7 @@ func TestUpsertLearning_NormalizesQueryAcrossVariants(t *testing.T) {
 }
 
 func TestUpsertLearning_RejectsEmptyResourceOrQuery(t *testing.T) {
+	t.Parallel()
 	s := openLearnings(t)
 	if _, _, err := s.UpsertLearning(context.Background(), store.UpsertLearningInput{Query: "x", ResourceID: ""}); err == nil {
 		t.Errorf("want error for empty resource_id")
@@ -158,6 +164,7 @@ func TestUpsertLearning_RejectsEmptyResourceOrQuery(t *testing.T) {
 }
 
 func TestRecall_ExactAndJaccardMatch(t *testing.T) {
+	t.Parallel()
 	s := openLearnings(t)
 	if _, _, err := s.UpsertLearning(context.Background(), store.UpsertLearningInput{
 		Query:      "portugal world cup odds",
@@ -206,6 +213,7 @@ func TestRecall_ExactAndJaccardMatch(t *testing.T) {
 }
 
 func TestRecall_StopwordSymmetry(t *testing.T) {
+	t.Parallel()
 	s := openLearnings(t)
 	if _, _, err := s.UpsertLearning(context.Background(), store.UpsertLearningInput{
 		Query:      "what are portugal's odds",
@@ -225,6 +233,7 @@ func TestRecall_StopwordSymmetry(t *testing.T) {
 }
 
 func TestRecall_MinConfidenceAndLimit(t *testing.T) {
+	t.Parallel()
 	s := openLearnings(t)
 	if _, _, err := s.UpsertLearning(context.Background(), store.UpsertLearningInput{
 		Query:      "portugal world cup",
@@ -267,6 +276,7 @@ func TestRecall_MinConfidenceAndLimit(t *testing.T) {
 }
 
 func TestForgetLearnings(t *testing.T) {
+	t.Parallel()
 	s := openLearnings(t)
 	for _, rid := range []string{"X", "Y", "Z"} {
 		if _, _, err := s.UpsertLearning(context.Background(), store.UpsertLearningInput{
@@ -374,6 +384,7 @@ func (a *stubApplier) ReplaceHit(srcType, srcID, dstType, dstID string) error {
 }
 
 func TestApply_BoostMovesExistingHitToFront(t *testing.T) {
+	t.Parallel()
 	s := openLearnings(t)
 	if _, _, err := s.UpsertLearning(context.Background(), store.UpsertLearningInput{
 		Query:        "portugal world cup",
@@ -402,6 +413,7 @@ func TestApply_BoostMovesExistingHitToFront(t *testing.T) {
 }
 
 func TestApply_BoostInsertsSyntheticLearnedHit(t *testing.T) {
+	t.Parallel()
 	s := openLearnings(t)
 	if _, _, err := s.UpsertLearning(context.Background(), store.UpsertLearningInput{
 		Query:        "portugal world cup",
@@ -427,6 +439,7 @@ func TestApply_BoostInsertsSyntheticLearnedHit(t *testing.T) {
 }
 
 func TestApply_HideRemoves(t *testing.T) {
+	t.Parallel()
 	s := openLearnings(t)
 	if _, _, err := s.UpsertLearning(context.Background(), store.UpsertLearningInput{
 		Query:        "portugal world cup",
@@ -456,6 +469,7 @@ func TestApply_HideRemoves(t *testing.T) {
 }
 
 func TestApply_AliasReplaces(t *testing.T) {
+	t.Parallel()
 	s := openLearnings(t)
 	if _, _, err := s.UpsertLearning(context.Background(), store.UpsertLearningInput{
 		Query:        "portugal world cup",
@@ -479,6 +493,7 @@ func TestApply_AliasReplaces(t *testing.T) {
 }
 
 func TestApply_AliasCycleIsDropped(t *testing.T) {
+	t.Parallel()
 	s := openLearnings(t)
 	if _, _, err := s.UpsertLearning(context.Background(), store.UpsertLearningInput{
 		Query:        "portugal world cup",
@@ -519,6 +534,7 @@ func TestApply_AliasCycleIsDropped(t *testing.T) {
 }
 
 func TestApply_SubstringMatchOnQueryPattern(t *testing.T) {
+	t.Parallel()
 	s := openLearnings(t)
 	// Rule keyed on "bitcoin" alone.
 	if _, _, err := s.UpsertLearning(context.Background(), store.UpsertLearningInput{
@@ -545,6 +561,7 @@ func TestApply_SubstringMatchOnQueryPattern(t *testing.T) {
 }
 
 func TestApply_NormalizationAtApplyTime(t *testing.T) {
+	t.Parallel()
 	s := openLearnings(t)
 	if _, _, err := s.UpsertLearning(context.Background(), store.UpsertLearningInput{
 		Query:        "Portugal World Cup",
@@ -567,6 +584,7 @@ func TestApply_NormalizationAtApplyTime(t *testing.T) {
 }
 
 func TestListLearnings_FiltersByQueryAndSource(t *testing.T) {
+	t.Parallel()
 	s := openLearnings(t)
 	if _, _, err := s.UpsertLearning(context.Background(), store.UpsertLearningInput{
 		Query:      "portugal world cup",
@@ -598,6 +616,7 @@ func TestListLearnings_FiltersByQueryAndSource(t *testing.T) {
 }
 
 func TestNormalizeQuery_SameReferentSynonymsFold(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		a, b string
 	}{
@@ -617,6 +636,7 @@ func TestNormalizeQuery_SameReferentSynonymsFold(t *testing.T) {
 }
 
 func TestNormalizeQuery_TonightDoesNotFoldToYesterday(t *testing.T) {
+	t.Parallel()
 	got := store.NormalizeQuery("who wins tonight")
 	if got != "who wins tonight" {
 		t.Errorf("NormalizeQuery = %q, want %q (same-referent only, never across day boundaries)",
@@ -625,6 +645,7 @@ func TestNormalizeQuery_TonightDoesNotFoldToYesterday(t *testing.T) {
 }
 
 func TestRegisterQuerySynonyms_DeclaredFoldsUndeclaredDoesNot(t *testing.T) {
+	// serial: mutates package-global query synonym registry
 	// Uses a vocabulary no other test touches; registration is
 	// process-wide and additive by design (one-shot at CLI startup).
 	store.RegisterQuerySynonyms(map[string]string{"foo bar": "baz"})
@@ -637,6 +658,7 @@ func TestRegisterQuerySynonyms_DeclaredFoldsUndeclaredDoesNot(t *testing.T) {
 }
 
 func TestUpsertAndRecall_SynonymPhrasingSymmetry(t *testing.T) {
+	t.Parallel()
 	s := openLearnings(t)
 	// Teach with phrasing A ("last night"), recall with phrasing B
 	// ("yesterday"): the write-side fold keys the row under the

@@ -104,6 +104,7 @@ func TestLearnEvent_InsertRejectsUnknownEvent(t *testing.T) {
 }
 
 func TestLearnEvent_InsertOnClosedStoreErrorsWithoutPanic(t *testing.T) {
+	t.Parallel()
 	// The best-effort contract: a broken store yields an error the
 	// caller logs, never a panic.
 	dbPath := filepath.Join(t.TempDir(), "closed.db")
@@ -118,6 +119,7 @@ func TestLearnEvent_InsertOnClosedStoreErrorsWithoutPanic(t *testing.T) {
 }
 
 func TestLearnEvent_SurfaceDetection(t *testing.T) {
+	// serial: uses t.Setenv and mutates package-global learn event surface
 	// Not parallel: mutates process env and the in-process override.
 	t.Cleanup(func() { SetLearnEventSurface("") })
 
