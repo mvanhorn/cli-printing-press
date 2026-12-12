@@ -599,7 +599,7 @@ func RegisterNovelFeatureTools() { shellOutToCLI("items list") }
 
 	cmd := exec.Command("go", "build", "-mod=mod", "./internal/cli/", "./internal/mcp/")
 	cmd.Dir = cliDir
-	cmd.Env = append(os.Environ(), "GOTOOLCHAIN=go1.26.11")
+	cmd.Env = append(os.Environ(), "GOTOOLCHAIN=go1.26.12")
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(out))
 }
