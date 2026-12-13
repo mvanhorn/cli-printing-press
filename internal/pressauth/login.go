@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -24,6 +25,8 @@ type LoginFlags struct {
 	JWTCarrierCookie  string
 	Force             bool
 }
+
+var captureLogin = Capture
 
 func newLoginCmd(_ *GlobalFlags) *cobra.Command {
 	lf := &LoginFlags{}
@@ -90,7 +93,7 @@ JWT session you want press-auth to refresh lazily on expiry.`,
 	cmd.Flags().BoolVar(&lf.IncludeSubdomains, "include-subdomains", false, "Also keep host-only cookies set on subdomains of <domain> (default is RFC 6265 exact-host matching)")
 	cmd.Flags().StringVar(&lf.RefreshEndpoint, "refresh-endpoint", "", "API path press-auth GETs to refresh an expiring JWT (e.g. /account/token)")
 	cmd.Flags().StringVar(&lf.JWTCarrierCookie, "jwt-carrier-cookie", "", "Name of the cookie that holds the JWT; its exp claim drives refresh timing")
-	cmd.Flags().BoolVar(&lf.Force, "force", false, "Overwrite existing state for <domain> without prompting")
+	cmd.Flags().BoolVar(&lf.Force, "force", false, "Replace the capture without reading the old session. Saving still requires Keychain access")
 
 	return cmd
 }
@@ -108,20 +111,26 @@ func runLogin(ctx context.Context, out io.Writer, domain string, lf *LoginFlags)
 		return &ExitError{Code: ExitUsageError, Err: err}
 	}
 
-	// Refuse to clobber an existing captured session unless --force is set.
-	if existing, err := Load(domain); err == nil && existing != nil && !lf.Force {
-		return &ExitError{
-			Code: ExitUsageError,
-			Err:  fmt.Errorf("state already exists for %s — re-run with: press-auth login %s --force", domain, domain),
+	path, err := stateFilePath(domain)
+	if err != nil {
+		return &ExitError{Code: ExitUsageError, Err: err}
+	}
+	// Checking overwrite intent must not unlock the old session.
+	if !lf.Force {
+		if _, err := os.Lstat(path); err == nil {
+			return &ExitError{
+				Code: ExitUsageError,
+				Err:  fmt.Errorf("state already exists for %s. To replace it, repeat the login command with --force", domain),
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return &ExitError{Code: ExitUnknownError, Err: fmt.Errorf("checking existing state: %w", err)}
 		}
-	} else if err != nil && !errors.Is(err, ErrStateNotFound) {
-		return &ExitError{Code: ExitUnknownError, Err: fmt.Errorf("checking existing state: %w", err)}
 	}
 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	state, err := Capture(ctx, CaptureOptions{
+	state, err := captureLogin(ctx, CaptureOptions{
 		Domain:            domain,
 		LoginURL:          lf.LoginURL,
 		CompleteSelector:  lf.CompleteSelector,
