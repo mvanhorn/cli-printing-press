@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -263,6 +264,239 @@ func TestValidatePatchRecordsSchemaV1StillAccepted(t *testing.T) {
 	})
 
 	require.NoError(t, ValidatePatchRecords(dir))
+}
+
+func TestValidatePatchRecordsRemovedFileAbsentPasses(t *testing.T) {
+	t.Parallel()
+
+	dir := writePatchTree(t, patchTree{
+		files: map[string]string{
+			"internal/cli/search.go": "package cli\n\nfunc Search() {}\n",
+		},
+		records: []string{`{
+  "schema_version": 2,
+  "id": "drop-import",
+  "files": ["internal/cli/search.go"],
+  "removed_files": ["internal/cli/import.go"]
+}`},
+	})
+	require.NoError(t, ValidatePatchRecords(dir))
+
+	removalOnly := writePatchTree(t, patchTree{
+		records: []string{`{
+  "schema_version": 2,
+  "id": "drop-import",
+  "removed_files": ["./internal/cli/import.go"]
+}`},
+	})
+	require.NoError(t, ValidatePatchRecords(removalOnly))
+	records, err := LoadPatchRecords(removalOnly)
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+	assert.Equal(t, []string{"./internal/cli/import.go"}, records[0].RemovedFiles)
+}
+
+func TestValidatePatchRecordsRemovedFilePresentFails(t *testing.T) {
+	t.Parallel()
+
+	dir := writePatchTree(t, patchTree{
+		files: map[string]string{
+			"internal/cli/import.go": "package cli\n\nfunc Import() {}\n",
+		},
+		records: []string{`{
+  "schema_version": 2,
+  "id": "drop-import",
+  "removed_files": ["internal/cli/import.go"]
+}`},
+	})
+
+	err := ValidatePatchRecords(dir)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `patch "drop-import"`)
+	assert.Contains(t, err.Error(), `recorded removed file "internal/cli/import.go" still exists`)
+}
+
+func TestValidatePatchRecordsRemovedFileUnsafePathFails(t *testing.T) {
+	t.Parallel()
+
+	dir := writePatchTree(t, patchTree{
+		records: []string{`{
+  "schema_version": 2,
+  "id": "drop-import",
+  "removed_files": ["../outside.go", "/tmp/abs.go", "internal/../../etc/passwd", "", ".", "   "]
+}`},
+	})
+
+	err := ValidatePatchRecords(dir)
+	require.Error(t, err)
+	for _, raw := range []string{"../outside.go", "/tmp/abs.go", "internal/../../etc/passwd"} {
+		assert.Contains(t, err.Error(), `recorded removed file "`+raw+`" is not a safe relative path`)
+	}
+	assert.Contains(t, err.Error(), "is not a safe relative path")
+	assert.NotContains(t, err.Error(), "still exists")
+	assert.NotContains(t, err.Error(), "declares no files or call sites")
+}
+
+func TestValidatePatchRecordsRemovedFileOverlapsFilesFails(t *testing.T) {
+	t.Parallel()
+
+	absent := writePatchTree(t, patchTree{
+		records: []string{`{
+  "schema_version": 2,
+  "id": "drop-import",
+  "files": ["./internal/cli/import.go"],
+  "removed_files": ["internal/cli/import.go", "internal/cli/import.go"]
+}`},
+	})
+	err := ValidatePatchRecords(absent)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `path "internal/cli/import.go" is listed in both files and removed_files`)
+	assert.Contains(t, err.Error(), `recorded file "internal/cli/import.go" is missing`)
+	assert.NotContains(t, err.Error(), "still exists")
+	assert.Equal(t, 1, strings.Count(err.Error(), "listed in both files and removed_files"))
+
+	present := writePatchTree(t, patchTree{
+		files: map[string]string{
+			"internal/cli/import.go": "package cli\n",
+		},
+		records: []string{`{
+  "schema_version": 2,
+  "id": "drop-import",
+  "files": ["internal/cli/import.go"],
+  "removed_files": ["internal/cli/import.go"]
+}`},
+	})
+	err = ValidatePatchRecords(present)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `path "internal/cli/import.go" is listed in both files and removed_files`)
+	assert.Contains(t, err.Error(), `recorded removed file "internal/cli/import.go" still exists`)
+	assert.NotContains(t, err.Error(), "is missing")
+}
+
+func TestValidatePatchRecordsFilesTypoStillFailsWithRemovedFiles(t *testing.T) {
+	t.Parallel()
+
+	dir := writePatchTree(t, patchTree{
+		records: []string{`{
+  "schema_version": 2,
+  "id": "drop-import",
+  "files": ["internal/cli/typo.go"],
+  "removed_files": ["internal/cli/import.go"]
+}`},
+	})
+
+	err := ValidatePatchRecords(dir)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `recorded file "internal/cli/typo.go" is missing`)
+	assert.NotContains(t, err.Error(), "still exists")
+}
+
+func TestValidatePatchRecordsEmptyRemovedFilesStillFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	dir := writePatchTree(t, patchTree{
+		records: []string{`{
+  "schema_version": 2,
+  "id": "empty-claim",
+  "removed_files": []
+}`},
+	})
+
+	err := ValidatePatchRecords(dir)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `patch "empty-claim"`)
+	assert.Contains(t, err.Error(), "declares no files or call sites")
+}
+
+func TestValidatePatchRecordsRemovedFileStatErrorFails(t *testing.T) {
+	t.Parallel()
+
+	// A NUL in the path is rejected by the OS on Linux and Windows without
+	// being a not-exist result, so a read error is not treated as absence.
+	dir := writePatchTree(t, patchTree{
+		records: []string{`{
+  "schema_version": 2,
+  "id": "drop-import",
+  "removed_files": ["has\u0000nul.go"]
+}`},
+	})
+
+	err := ValidatePatchRecords(dir)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `patch "drop-import"`)
+	assert.Contains(t, err.Error(), "checking recorded removed file")
+	assert.NotContains(t, err.Error(), "still exists")
+	assert.NotContains(t, err.Error(), "declares no files or call sites")
+}
+
+func TestValidatePatchRecordsLegacyRecordWithoutRemovedFiles(t *testing.T) {
+	t.Parallel()
+
+	dir := writePatchTree(t, patchTree{
+		files: map[string]string{
+			"internal/store/sync.go": "package store\n\nfunc Sync() { guardAgainstErrorEnvelope(body) }\n",
+		},
+		records: []string{`{
+  "schema_version": 2,
+  "id": "drop-envelope",
+  "files": ["internal/store/sync.go"],
+  "call_sites": ["guardAgainstErrorEnvelope("]
+}`},
+	})
+
+	require.NoError(t, ValidatePatchRecords(dir))
+	records, err := LoadPatchRecords(dir)
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+	assert.Nil(t, records[0].RemovedFiles)
+}
+
+func TestLoadPatchRecordsKeepsRemovedFiles(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, PatchesIndexFilename), []byte(`{
+  "schema_version": 1,
+  "applied_at": "2026-08-24",
+  "base_run_id": "test",
+  "base_printing_press_version": "4.0.0",
+  "patches": [
+    {"id": "drop-import", "removed_files": ["internal/cli/import.go"]}
+  ]
+}`), 0o644))
+
+	require.NoError(t, ValidatePatchRecords(dir))
+	records, err := LoadPatchRecords(dir)
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+	assert.Equal(t, []string{"internal/cli/import.go"}, records[0].RemovedFiles)
+}
+
+func TestReemittedRemovedFiles(t *testing.T) {
+	t.Parallel()
+
+	published := writePatchTree(t, patchTree{
+		records: []string{`{
+  "schema_version": 2,
+  "id": "drop-import",
+  "removed_files": ["internal/cli/import.go", "../outside.go", "internal/cli/import.go"]
+}`},
+	})
+	fresh := t.TempDir()
+	got, err := ReemittedRemovedFiles(published, fresh)
+	require.NoError(t, err)
+	assert.Empty(t, got)
+
+	require.NoError(t, os.MkdirAll(filepath.Join(fresh, "internal", "cli"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(fresh, "internal", "cli", "import.go"), []byte("package cli\n"), 0o644))
+	got, err = ReemittedRemovedFiles(published, fresh)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"internal/cli/import.go"}, got)
+
+	require.NoError(t, os.WriteFile(filepath.Join(published, PatchesDirName, "broken.json"), []byte("{"), 0o644))
+	_, err = ReemittedRemovedFiles(published, fresh)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "broken.json")
 }
 
 func TestValidatePatchRecordsLegacyIndex(t *testing.T) {

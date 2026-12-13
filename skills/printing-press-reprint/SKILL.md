@@ -357,8 +357,11 @@ Invoke `/printing-press <api>` and bundle these into the prompt:
    with the *substance* the patch encodes (the API truth, the
    architectural pattern, the cross-file convention) drawn from each
    patch's `reason` and `validated_outcome` — not just `summary`. Patch
-   metadata (`id`, `files`) is fine as parenthetical context but never
-   the headline.
+   metadata (`id`, `files`, `removed_files`) is fine as parenthetical context
+   but never the headline. A path in `removed_files` is a deletion the next
+   print must keep absent. `regen-merge` dry-run lists it under
+   `reemitted_removed_files` when the fresh tree emits that file again;
+   `--apply` fails closed until the record or the emission changes.
 
    Scale the section to patch count:
 

@@ -19,9 +19,12 @@ type PatchRecord struct {
 	SchemaVersion int      `json:"schema_version"`
 	ID            string   `json:"id"`
 	Files         []string `json:"files,omitempty"`
-	Marker        string   `json:"marker,omitempty"`
-	Markers       []string `json:"markers,omitempty"`
-	CallSites     []string `json:"call_sites,omitempty"`
+	// RemovedFiles lists paths this patch deleted. Each must be absent, and
+	// none may also appear in Files. Omit the field when nothing was deleted.
+	RemovedFiles []string `json:"removed_files,omitempty"`
+	Marker       string   `json:"marker,omitempty"`
+	Markers      []string `json:"markers,omitempty"`
+	CallSites    []string `json:"call_sites,omitempty"`
 
 	// Source is the relative path of the file that produced this record.
 	Source string `json:"-"`
@@ -155,13 +158,17 @@ func loadLegacyPatchRecords(dir string) ([]PatchRecord, error) {
 
 // ValidatePatchRecords fails closed when a recorded customization is no
 // longer present in dir. A missing or empty patches index passes. A record
-// naming a missing file, declaring no files or call sites, or declaring a
-// marker / call site absent from its recorded files, fails and names the
-// patch id. Needles are checked only in files[]; a leftover substring in
-// another file cannot mask a dropped call site. files[] is required whenever
-// a record declares call_sites or markers. Per-patch files must declare
-// schema_version 1 or CurrentPatchesIndexSchemaVersion; omitted schema is
-// accepted only on legacy index entries.
+// naming a missing file, declaring no files, no removed files, and no call
+// sites, or declaring a marker / call site absent from its recorded files,
+// fails and names the patch id. Needles are checked only in files[]; a
+// leftover substring in another file cannot mask a dropped call site.
+// files[] is required whenever a record declares call_sites or markers.
+// removed_files is optional: each path must be absent, must be a safe
+// relative path inside the CLI directory, and must not also appear in files.
+// Records that omit removed_files validate as before, and a missing files[]
+// path still fails. Per-patch files must declare schema_version 1 or
+// CurrentPatchesIndexSchemaVersion; omitted schema is accepted only on
+// legacy index entries.
 func ValidatePatchRecords(dir string) error {
 	records, err := LoadPatchRecords(dir)
 	if err != nil {
@@ -177,6 +184,37 @@ func ValidatePatchRecords(dir string) error {
 	return errors.New(strings.Join(violations, "; "))
 }
 
+// ReemittedRemovedFiles returns the normalized removed_files paths that exist
+// under freshDir. Records are read from publishedDir. Unsafe paths are
+// skipped; ValidatePatchRecords reports those. A path present in fresh is the
+// signal that a later print emitted a file the record says was deleted.
+func ReemittedRemovedFiles(publishedDir, freshDir string) ([]string, error) {
+	records, err := LoadPatchRecords(publishedDir)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]struct{}{}
+	var out []string
+	for _, rec := range records {
+		for _, raw := range rec.RemovedFiles {
+			rel, pathErr := safePatchRelPath(raw)
+			if pathErr != nil {
+				continue
+			}
+			if _, ok := seen[rel]; ok {
+				continue
+			}
+			seen[rel] = struct{}{}
+			if _, statErr := os.Stat(filepath.Join(freshDir, filepath.FromSlash(rel))); statErr != nil {
+				continue
+			}
+			out = append(out, rel)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
 func patchRecordViolations(dir string, rec PatchRecord) []string {
 	id := rec.ID
 	if id == "" {
@@ -187,6 +225,7 @@ func patchRecordViolations(dir string, rec PatchRecord) []string {
 	}
 	needles := recNeedles(rec)
 	var listed []string
+	listedSet := map[string]struct{}{}
 	var violations []string
 	for _, raw := range rec.Files {
 		rel, err := safePatchRelPath(raw)
@@ -195,11 +234,34 @@ func patchRecordViolations(dir string, rec PatchRecord) []string {
 			continue
 		}
 		listed = append(listed, rel)
+		listedSet[rel] = struct{}{}
 		if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(rel))); err != nil {
 			violations = append(violations, fmt.Sprintf("patch %q: recorded file %q is missing", id, rel))
 		}
 	}
-	if len(listed) == 0 && len(needles) == 0 {
+	seenRemoved := map[string]struct{}{}
+	for _, raw := range rec.RemovedFiles {
+		rel, err := safePatchRelPath(raw)
+		if err != nil {
+			violations = append(violations, fmt.Sprintf("patch %q: recorded removed file %q is not a safe relative path", id, raw))
+			continue
+		}
+		if _, dup := seenRemoved[rel]; dup {
+			continue
+		}
+		seenRemoved[rel] = struct{}{}
+		if _, overlap := listedSet[rel]; overlap {
+			violations = append(violations, fmt.Sprintf("patch %q: path %q is listed in both files and removed_files", id, rel))
+		}
+		_, err = os.Stat(filepath.Join(dir, filepath.FromSlash(rel)))
+		switch {
+		case err == nil:
+			violations = append(violations, fmt.Sprintf("patch %q: recorded removed file %q still exists", id, rel))
+		case err != nil && !errors.Is(err, os.ErrNotExist):
+			violations = append(violations, fmt.Sprintf("patch %q: checking recorded removed file %q: %v", id, rel, err))
+		}
+	}
+	if len(listed) == 0 && len(rec.RemovedFiles) == 0 && len(needles) == 0 {
 		return append(violations, fmt.Sprintf("patch %q: record declares no files or call sites", id))
 	}
 	for _, needle := range needles {
