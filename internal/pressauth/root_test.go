@@ -46,6 +46,7 @@ func TestHelpExplainsKeychainScope(t *testing.T) {
 	}{
 		{[]string{"--help"}, []string{"press-auth status <domain>", "without accessing Keychain"}},
 		{[]string{"list", "--help"}, []string{"press-auth status <domain>", "without accessing Keychain", "stored dates"}},
+		{[]string{"login", "--help"}, []string{"without reading the old session", "Keychain access"}},
 		{[]string{"status", "--help"}, []string{"only the requested domain", "7  ", "Keychain access denied"}},
 	} {
 		out, _, err := runCmd(tc.args)
