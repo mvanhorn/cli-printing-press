@@ -75,6 +75,9 @@ type PackageResult struct {
 	ManuscriptsIncluded bool     `json:"manuscripts_included"`
 	RunID               string   `json:"run_id,omitempty"`
 	ExcludedManuscripts []string `json:"excluded_manuscripts,omitempty"`
+	// BaseDirDrift is set when --base-dir is passed. It lists library-entry
+	// files the staged package would overwrite or drop.
+	BaseDirDrift []string `json:"base_dir_drift,omitempty"`
 }
 
 // RenameResult is the JSON output of publish rename.
@@ -591,6 +594,18 @@ func newPublishPackageCmd() *cobra.Command {
 				return &ExitError{Code: ExitPublishError, Err: fmt.Errorf("recording reviewed secret suppressions: %w", err)}
 			}
 
+			if strings.TrimSpace(baseDir) != "" {
+				drift, driftErr := compareBaseCatalogDrift(resolvedBase, outCLIDir, dir)
+				if driftErr != nil {
+					cleanupOnFailure()
+					return &ExitError{Code: ExitPublishError, Err: fmt.Errorf("comparing --base-dir with the staged package: %w", driftErr)}
+				}
+				result.BaseDirDrift = drift
+				if len(drift) > 0 {
+					fmt.Fprint(os.Stderr, formatBaseCatalogDriftWarning(drift))
+				}
+			}
+
 			// Success — remove stashed old CLI dirs
 			removeStashedDirs(stashedDirs)
 
@@ -614,7 +629,7 @@ func newPublishPackageCmd() *cobra.Command {
 	cmd.Flags().StringVar(&category, "category", "", "Category for the CLI (required)")
 	cmd.Flags().StringVar(&target, "target", "", "Staging directory to create (mutually exclusive with --dest)")
 	cmd.Flags().StringVar(&dest, "dest", "", "Publish repo to write into directly (mutually exclusive with --target)")
-	cmd.Flags().StringVar(&baseDir, "base-dir", "", "Existing library entry whose runtime version declaration layout is preserved into the package")
+	cmd.Flags().StringVar(&baseDir, "base-dir", "", "Existing library entry whose runtime version layout is preserved; files that differ from the staged package are reported")
 	cmd.Flags().StringVar(&modulePath, "module-path", "", "Go module path to set (e.g., github.com/org/repo/library/category/cli-name)")
 	cmd.Flags().BoolVar(&allowMirrorDeletions, "allow-mirror-deletions", false, "Allow the overlay to delete mirror files that have no source counterpart (use only after manual reconciliation)")
 	cmd.Flags().BoolVar(&includeRawCaptures, "include-raw-captures", false, "Include raw discovery captures in bundled manuscripts (private use only)")
