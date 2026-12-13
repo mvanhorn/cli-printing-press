@@ -39,6 +39,27 @@ func TestRootHelpListsAllSubcommands(t *testing.T) {
 	}
 }
 
+func TestHelpExplainsKeychainScope(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want []string
+	}{
+		{[]string{"--help"}, []string{"press-auth status <domain>", "without accessing Keychain"}},
+		{[]string{"list", "--help"}, []string{"press-auth status <domain>", "without accessing Keychain", "stored dates"}},
+		{[]string{"status", "--help"}, []string{"only the requested domain", "7  ", "Keychain access denied"}},
+	} {
+		out, _, err := runCmd(tc.args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, phrase := range tc.want {
+			if !strings.Contains(out, phrase) {
+				t.Errorf("%v missing %q", tc.args, phrase)
+			}
+		}
+	}
+}
+
 func TestLoginChecksPresenceWithoutKeychain(t *testing.T) {
 	home := useTempHome(t)
 	const domain = "one.example"

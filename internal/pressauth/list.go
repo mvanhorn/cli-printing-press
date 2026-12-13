@@ -24,9 +24,10 @@ func newListCmd(gf *GlobalFlags) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "list",
 		Short: "List every captured domain with its capture time and JWT expiry",
-		Long: `Walks the state directory (default ~/.press-auth/) and prints one row
-per captured domain. Output includes the domain, when it was captured,
-and when its stored JWT expires.
+		Long: `Lists saved sessions in ~/.press-auth/ without accessing Keychain.
+The state estimate uses stored dates only. It cannot confirm that cookies
+decrypt or that the site still accepts them. Use press-auth status <domain>
+to check one saved session.
 
 Use --json for machine-readable output suitable for piping into other
 tools (e.g. a status dashboard).`,

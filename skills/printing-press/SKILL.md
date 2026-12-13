@@ -61,6 +61,8 @@ library, opening a pull request, or writing anywhere else on the user's machine.
 
 ## Steps
 
+For saved browser sessions, follow the [single-site check](references/auth-companion.md#check-one-saved-session).
+
 Enter [phases/01-preflight.md](phases/01-preflight.md) before any user-facing prompt,
 then read [references/run-resolution.md](references/run-resolution.md): it resolves the
 API target, the briefing context, and the source priority for combo runs.

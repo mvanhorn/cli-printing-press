@@ -494,6 +494,9 @@ browser-chrome`. If it returns `browser_clearance_http`, return to the
 browser-clearance flow above so the generated CLI has both browser-compatible
 HTTP and reusable browser auth proof.
 
+To check a saved session for one site, use `press-auth status <domain>`.
+Avoid `press-auth list` for this check. Older versions unlock every capture.
+
 For cookie/composed-auth CLIs, recommend the `press-auth` companion binary —
 it captures cookies once via a controlled Chrome window and serves them to
 generated CLIs on demand, avoiding the on-disk session-cookie blind spot
