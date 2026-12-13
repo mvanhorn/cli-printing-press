@@ -186,8 +186,10 @@ func ValidatePatchRecords(dir string) error {
 
 // ReemittedRemovedFiles returns the normalized removed_files paths that exist
 // under freshDir. Records are read from publishedDir. Unsafe paths are
-// skipped; ValidatePatchRecords reports those. A path present in fresh is the
-// signal that a later print emitted a file the record says was deleted.
+// skipped; ValidatePatchRecords reports those. A path present in fresh,
+// including a symlink whose target is gone, is the signal that a later print
+// emitted a file the record says was deleted. A stat error other than
+// not-found is returned.
 func ReemittedRemovedFiles(publishedDir, freshDir string) ([]string, error) {
 	records, err := LoadPatchRecords(publishedDir)
 	if err != nil {
@@ -196,6 +198,10 @@ func ReemittedRemovedFiles(publishedDir, freshDir string) ([]string, error) {
 	seen := map[string]struct{}{}
 	var out []string
 	for _, rec := range records {
+		id := rec.ID
+		if id == "" {
+			id = rec.Source
+		}
 		for _, raw := range rec.RemovedFiles {
 			rel, pathErr := safePatchRelPath(raw)
 			if pathErr != nil {
@@ -205,14 +211,31 @@ func ReemittedRemovedFiles(publishedDir, freshDir string) ([]string, error) {
 				continue
 			}
 			seen[rel] = struct{}{}
-			if _, statErr := os.Stat(filepath.Join(freshDir, filepath.FromSlash(rel))); statErr != nil {
-				continue
+			present, statErr := removedPathPresent(freshDir, rel)
+			if statErr != nil {
+				return nil, fmt.Errorf("patch %q: checking removed file %q: %w", id, rel, statErr)
 			}
-			out = append(out, rel)
+			if present {
+				out = append(out, rel)
+			}
 		}
 	}
 	slices.Sort(out)
 	return out, nil
+}
+
+// removedPathPresent reports whether rel is a directory entry under dir.
+// Lstat does not follow links, so a dangling or looping symlink still counts
+// as present. Stat would treat a missing target as absence.
+func removedPathPresent(dir, rel string) (bool, error) {
+	_, err := os.Lstat(filepath.Join(dir, filepath.FromSlash(rel)))
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, err
 }
 
 func patchRecordViolations(dir string, rec PatchRecord) []string {
@@ -253,12 +276,12 @@ func patchRecordViolations(dir string, rec PatchRecord) []string {
 		if _, overlap := listedSet[rel]; overlap {
 			violations = append(violations, fmt.Sprintf("patch %q: path %q is listed in both files and removed_files", id, rel))
 		}
-		_, err = os.Stat(filepath.Join(dir, filepath.FromSlash(rel)))
+		present, err := removedPathPresent(dir, rel)
 		switch {
-		case err == nil:
-			violations = append(violations, fmt.Sprintf("patch %q: recorded removed file %q still exists", id, rel))
-		case err != nil && !errors.Is(err, os.ErrNotExist):
+		case err != nil:
 			violations = append(violations, fmt.Sprintf("patch %q: checking recorded removed file %q: %v", id, rel, err))
+		case present:
+			violations = append(violations, fmt.Sprintf("patch %q: recorded removed file %q still exists", id, rel))
 		}
 	}
 	if len(listed) == 0 && len(rec.RemovedFiles) == 0 && len(needles) == 0 {

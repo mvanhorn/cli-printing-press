@@ -429,6 +429,28 @@ func TestValidatePatchRecordsRemovedFileStatErrorFails(t *testing.T) {
 	assert.NotContains(t, err.Error(), "declares no files or call sites")
 }
 
+func TestValidatePatchRecordsDanglingRemovedSymlinkFails(t *testing.T) {
+	t.Parallel()
+
+	dir := writePatchTree(t, patchTree{
+		records: []string{`{
+  "schema_version": 2,
+  "id": "drop-import",
+  "removed_files": ["internal/cli/import.go"]
+}`},
+	})
+	link := filepath.Join(dir, "internal", "cli", "import.go")
+	require.NoError(t, os.MkdirAll(filepath.Dir(link), 0o755))
+	if err := os.Symlink("gone.go", link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	err := ValidatePatchRecords(dir)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `patch "drop-import"`)
+	assert.Contains(t, err.Error(), `recorded removed file "internal/cli/import.go" still exists`)
+}
+
 func TestValidatePatchRecordsLegacyRecordWithoutRemovedFiles(t *testing.T) {
 	t.Parallel()
 
@@ -497,6 +519,46 @@ func TestReemittedRemovedFiles(t *testing.T) {
 	_, err = ReemittedRemovedFiles(published, fresh)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "broken.json")
+}
+
+func TestReemittedRemovedFilesReportsDanglingSymlink(t *testing.T) {
+	t.Parallel()
+
+	published := writePatchTree(t, patchTree{
+		records: []string{`{
+  "schema_version": 2,
+  "id": "drop-import",
+  "removed_files": ["internal/cli/import.go"]
+}`},
+	})
+	fresh := t.TempDir()
+	link := filepath.Join(fresh, "internal", "cli", "import.go")
+	require.NoError(t, os.MkdirAll(filepath.Dir(link), 0o755))
+	if err := os.Symlink("gone.go", link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	got, err := ReemittedRemovedFiles(published, fresh)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"internal/cli/import.go"}, got)
+}
+
+func TestReemittedRemovedFilesStatError(t *testing.T) {
+	t.Parallel()
+
+	published := writePatchTree(t, patchTree{
+		records: []string{`{
+  "schema_version": 2,
+  "id": "drop-import",
+  "removed_files": ["has\u0000nul.go"]
+}`},
+	})
+
+	_, err := ReemittedRemovedFiles(published, t.TempDir())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `patch "drop-import"`)
+	assert.Contains(t, err.Error(), "checking removed file")
+	assert.Contains(t, err.Error(), "has\x00nul.go")
 }
 
 func TestValidatePatchRecordsLegacyIndex(t *testing.T) {
