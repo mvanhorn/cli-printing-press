@@ -22,6 +22,33 @@ func runCookiesCmd(domain string) (string, string, error) {
 	return out.String(), errOut.String(), err
 }
 
+func TestRefreshOnlyReadsTargetKey(t *testing.T) {
+	home := useTempHome(t)
+	writeCaptureFile(t, home, "other.example", `{"domain":"other.example","cookies_encrypted":"opaque"}`)
+	const domain = "one.example"
+	stubKeyReader(t, domain, make([]byte, aesKeySize))
+	rotated, _ := freshJWT(t, 30*time.Minute)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "guestsession", Value: rotated})
+	}))
+	defer srv.Close()
+	withRefreshClient(t, srv)
+	for _, command := range []string{"cookies", "refresh"} {
+		token, exp := freshJWT(t, 20*time.Second)
+		st := makeStateForStatus(domain, time.Now(), exp, token)
+		st.RefreshEndpoint = srv.URL
+		if err := Save(st); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := runCmd([]string{command, domain}); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := Load(domain); err != nil || got.Cookies["guestsession"] != rotated {
+			t.Fatalf("%s did not persist refreshed session: %v", command, err)
+		}
+	}
+}
+
 func TestCookiesFarFromExpiryNoRefresh(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("requires macOS keychain")

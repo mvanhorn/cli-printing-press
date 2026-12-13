@@ -2,11 +2,13 @@ package pressauth
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // runCmd executes the press-auth Cobra tree with the given argv slice and
@@ -33,6 +35,40 @@ func TestRootHelpListsAllSubcommands(t *testing.T) {
 	for _, sub := range wantSubs {
 		if !strings.Contains(stdout, sub) {
 			t.Errorf("--help output missing subcommand %q; got:\n%s", sub, stdout)
+		}
+	}
+}
+
+func TestLoginChecksPresenceWithoutKeychain(t *testing.T) {
+	home := useTempHome(t)
+	const domain = "one.example"
+	const old = `{"domain":"other.example","cookies_encrypted":"opaque"}`
+	writeCaptureFile(t, home, domain, old)
+	args := []string{"login", domain, "--login-url", "https://one.example/login"}
+	orig := captureLogin
+	t.Cleanup(func() { captureLogin = orig })
+	captured := false
+	captureLogin = func(_ context.Context, opts CaptureOptions) (*State, error) {
+		captured = true
+		return sampleState(opts.Domain, time.Now()), nil
+	}
+	stubKeyReader(t, "", nil)
+	var exit *ExitError
+	if _, _, err := runCmd(args); !errors.As(err, &exit) || exit.Code != ExitUsageError || captured {
+		t.Errorf("existing login: %v, captured=%v", err, captured)
+	}
+	if _, _, err := runCmd([]string{"login", "../bad", "--force", "--login-url", "https://one.example/login"}); err == nil || captured {
+		t.Errorf("invalid login: %v, captured=%v", err, captured)
+	}
+	stubKeyReader(t, domain, nil)
+	for _, previous := range []string{old, "{"} {
+		writeCaptureFile(t, home, domain, previous)
+		captured = false
+		if _, _, err := runCmd(append(args, "--force")); !errors.Is(err, errTestDenied) || !captured {
+			t.Errorf("forced login: %v, captured=%v", err, captured)
+		}
+		if data, err := os.ReadFile(filepath.Join(home, domain+".json")); err != nil || string(data) != previous {
+			t.Fatalf("denied save changed state: %v", err)
 		}
 	}
 }
