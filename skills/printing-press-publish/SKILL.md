@@ -1200,6 +1200,14 @@ Rules:
   files. `files[]` is required for every `call_sites` / `markers` /
   `marker` needle so a leftover substring elsewhere cannot mask a dropped
   customization. Needles are checked only in those recorded files.
+  `removed_files` is optional. List a generated file the patch deletes there
+  instead of in `files`. `publish validate` fails when a `removed_files` path
+  exists, is not a safe relative path inside the CLI directory, or is also
+  listed in `files`. A record that only names `removed_files` is valid.
+  Records that omit the field validate as before, and a typo in `files` still
+  fails as a missing file. `regen-merge` dry-run reports those paths in
+  `reemitted_removed_files` when a fresh print emits them again; `--apply`
+  fails closed.
 - Inline `// PATCH(...)` source comments are optional navigation aids. The public
   library verifier requires a patches index (the directory or the legacy file)
   and well-formed entries; it does not require a marker/comment pairing.

@@ -1202,6 +1202,8 @@ func TestPublishSkillDocumentsPatchesIndexContract(t *testing.T) {
 	assert.Contains(t, block, "`publish validate` reads the records")
 	assert.Contains(t, block, "`files[]` is required for every `call_sites`")
 	assert.Contains(t, block, "Needles are checked only in those recorded files")
+	assert.Contains(t, block, "`removed_files` is optional")
+	assert.Contains(t, block, "a typo in `files` still")
 }
 
 func TestAmendSkillRequiresUpstreamBreadcrumbsForTemporaryPatches(t *testing.T) {
