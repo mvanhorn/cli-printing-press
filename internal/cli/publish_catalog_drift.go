@@ -35,12 +35,20 @@ var versionDeclLine = regexp.MustCompile(`(?m)^[ \t]*var[ \t]+version[ \t]*=.*(?
 // that follows them, release-ledger files, and runtime version declarations
 // are not drift.
 func listBaseCatalogDrift(baseDir, stagedDir, sourceDir string) ([]string, error) {
+	// WalkDir does not follow a symlink root, so a linked --base-dir would
+	// otherwise scan nothing after os.Stat already accepted it.
+	resolvedBase, err := filepath.EvalSymlinks(baseDir)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", baseDir, err)
+	}
+	baseDir = resolvedBase
+
 	sourceModule := readGoModulePath(sourceDir)
 	stagedModule := readGoModulePath(stagedDir)
 	baseModule := readGoModulePath(baseDir)
 
 	var drift []string
-	err := filepath.WalkDir(baseDir, func(path string, d fs.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(baseDir, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return fmt.Errorf("%s: %w", path, walkErr)
 		}
@@ -52,8 +60,17 @@ func listBaseCatalogDrift(baseDir, stagedDir, sourceDir string) ([]string, error
 			return err
 		}
 		relSlash := filepath.ToSlash(rel)
+		stagedPath := filepath.Join(stagedDir, rel)
 		if d.IsDir() {
 			if _, skip := catalogDriftSkipDirs[relSlash]; skip {
+				return fs.SkipDir
+			}
+			replaced, statErr := stagedReplacesDirectory(stagedPath)
+			if statErr != nil {
+				return statErr
+			}
+			if replaced {
+				drift = append(drift, relSlash)
 				return fs.SkipDir
 			}
 			return nil
@@ -62,7 +79,6 @@ func listBaseCatalogDrift(baseDir, stagedDir, sourceDir string) ([]string, error
 			return nil
 		}
 
-		stagedPath := filepath.Join(stagedDir, rel)
 		stagedInfo, statErr := os.Lstat(stagedPath)
 		if statErr != nil && !os.IsNotExist(statErr) {
 			return fmt.Errorf("%s: %w", stagedPath, statErr)
@@ -70,6 +86,14 @@ func listBaseCatalogDrift(baseDir, stagedDir, sourceDir string) ([]string, error
 		missing := os.IsNotExist(statErr)
 		if !d.Type().IsRegular() {
 			if missing {
+				drift = append(drift, relSlash)
+				return nil
+			}
+			differs, cmpErr := catalogNonRegularDiffers(path, d, stagedPath, stagedInfo)
+			if cmpErr != nil {
+				return cmpErr
+			}
+			if differs {
 				drift = append(drift, relSlash)
 			}
 			return nil
@@ -124,6 +148,43 @@ func formatBaseCatalogDriftWarning(paths []string) string {
 	}
 	b.WriteString("Review each path before copying. A difference may be a catalog-side edit or a change in the packaged source.\n")
 	return b.String()
+}
+
+// stagedReplacesDirectory reports whether stagedPath exists and is not a
+// directory. Descending would then Lstat a child through that file and fail
+// the package; the directory path itself is the drift.
+func stagedReplacesDirectory(stagedPath string) (bool, error) {
+	info, err := os.Lstat(stagedPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("%s: %w", stagedPath, err)
+	}
+	return !info.IsDir(), nil
+}
+
+// catalogNonRegularDiffers compares symlink targets without following them.
+// A link and a regular file at the same path differ. Other non-regular pairs
+// that both exist are not byte-compared.
+func catalogNonRegularDiffers(basePath string, baseEntry fs.DirEntry, stagedPath string, stagedInfo fs.FileInfo) (bool, error) {
+	baseLink := baseEntry.Type()&os.ModeSymlink != 0
+	stagedLink := stagedInfo.Mode()&os.ModeSymlink != 0
+	if !baseLink && !stagedLink {
+		return false, nil
+	}
+	if !baseLink || !stagedLink {
+		return true, nil
+	}
+	baseTarget, err := os.Readlink(basePath)
+	if err != nil {
+		return false, fmt.Errorf("%s: %w", basePath, err)
+	}
+	stagedTarget, err := os.Readlink(stagedPath)
+	if err != nil {
+		return false, fmt.Errorf("%s: %w", stagedPath, err)
+	}
+	return baseTarget != stagedTarget, nil
 }
 
 // Release-ledger files are copied back by the publish skill. Packaging
@@ -187,7 +248,7 @@ func stripVersionDeclLines(content []byte) []byte {
 
 func runtimeVersionFileIsDeclOnly(content []byte) bool {
 	stripped := string(stripVersionDeclLines(content))
-	for _, line := range strings.Split(stripped, "\n") {
+	for line := range strings.SplitSeq(stripped, "\n") {
 		trim := strings.TrimSpace(line)
 		if trim == "" || strings.HasPrefix(trim, "package ") || strings.HasPrefix(trim, "//") {
 			continue
@@ -202,7 +263,7 @@ func readGoModulePath(dir string) string {
 	if err != nil {
 		return ""
 	}
-	for _, line := range strings.Split(string(data), "\n") {
+	for line := range strings.SplitSeq(string(data), "\n") {
 		line = strings.TrimSpace(strings.TrimRight(line, "\r"))
 		modulePath, ok := strings.CutPrefix(line, "module ")
 		if !ok {

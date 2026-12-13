@@ -203,6 +203,44 @@ func TestListBaseCatalogDrift(t *testing.T) {
 		assert.Empty(t, got)
 	})
 
+	t.Run("directory replaced by a file is drift", func(t *testing.T) {
+		t.Parallel()
+		base := t.TempDir()
+		staged := t.TempDir()
+		source := t.TempDir()
+		writeTree(t, source, map[string]string{"go.mod": sourceGoMod})
+		writeTree(t, base, map[string]string{
+			"go.mod":          stagedGoMod,
+			"docs/example.md": "catalog page\n",
+		})
+		writeTree(t, staged, map[string]string{
+			"go.mod": stagedGoMod,
+			"docs":   "not a directory\n",
+		})
+		got, err := listBaseCatalogDrift(base, staged, source)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"docs"}, got)
+	})
+
+	t.Run("file replaced by a directory is drift", func(t *testing.T) {
+		t.Parallel()
+		base := t.TempDir()
+		staged := t.TempDir()
+		source := t.TempDir()
+		writeTree(t, source, map[string]string{"go.mod": sourceGoMod})
+		writeTree(t, base, map[string]string{
+			"go.mod": stagedGoMod,
+			"docs":   "catalog file\n",
+		})
+		writeTree(t, staged, map[string]string{
+			"go.mod":          stagedGoMod,
+			"docs/example.md": "packaged page\n",
+		})
+		got, err := listBaseCatalogDrift(base, staged, source)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"docs"}, got)
+	})
+
 	t.Run("missing base is an error", func(t *testing.T) {
 		t.Parallel()
 		_, err := listBaseCatalogDrift(filepath.Join(t.TempDir(), "missing"), t.TempDir(), t.TempDir())
@@ -236,12 +274,37 @@ func TestListBaseCatalogDriftSymlinks(t *testing.T) {
 	}
 	require.NoError(t, os.Symlink("same", filepath.Join(base, "both-link")))
 	require.NoError(t, os.Symlink("same", filepath.Join(staged, "both-link")))
+	require.NoError(t, os.Symlink("catalog-target", filepath.Join(base, "changed-link")))
+	require.NoError(t, os.Symlink("staged-target", filepath.Join(staged, "changed-link")))
+	require.NoError(t, os.Symlink("catalog-target", filepath.Join(base, "link-vs-file")))
+	require.NoError(t, os.WriteFile(filepath.Join(staged, "link-vs-file"), []byte("file\n"), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(base, "regular.go"), []byte("package p\n"), 0o644))
 	require.NoError(t, os.Symlink("elsewhere", filepath.Join(staged, "regular.go")))
 
 	got, err := listBaseCatalogDrift(base, staged, source)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"base-link", "regular.go"}, got)
+	assert.Equal(t, []string{"base-link", "changed-link", "link-vs-file", "regular.go"}, got)
+}
+
+func TestListBaseCatalogDriftFollowsSymlinkedBase(t *testing.T) {
+	t.Parallel()
+
+	realBase := t.TempDir()
+	staged := t.TempDir()
+	source := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(source, "go.mod"), []byte("module test-pp-cli\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(realBase, "go.mod"), []byte("module github.com/example/test\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(staged, "go.mod"), []byte("module github.com/example/test\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(realBase, "fleet.go"), []byte("package p\n\nfunc FromFleetPR() {}\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(staged, "fleet.go"), []byte("package p\n\nfunc FromSource() {}\n"), 0o644))
+
+	link := filepath.Join(t.TempDir(), "entry")
+	if err := os.Symlink(realBase, link); err != nil {
+		t.Skipf("cannot create symlink in this environment: %v", err)
+	}
+	got, err := listBaseCatalogDrift(link, staged, source)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"fleet.go"}, got)
 }
 
 func TestFormatBaseCatalogDriftWarning(t *testing.T) {
