@@ -934,7 +934,7 @@ cli-printing-press publish package \
   --json
 ```
 
-Parse the JSON result. Note the `staged_dir`, `module_path`, `manuscripts_included`, and `run_id`. `excluded_manuscripts`, when present, lists manuscript paths the package left out. The `module_path` field confirms the Go module path that was set in the packaged CLI's `go.mod` and import paths.
+Parse the JSON result. Note the `staged_dir`, `module_path`, `manuscripts_included`, and `run_id`. `excluded_manuscripts`, when present, lists manuscript paths the package left out. The `module_path` field confirms the Go module path that was set in the packaged CLI's `go.mod` and import paths. When `--base-dir` is set, `base_dir_drift` (also printed as a warning on stderr) lists library-entry files the staged package would overwrite, including files that exist only in the library entry. Read that list before the copy below. The comparison ignores the module-path rewrite, gofmt from that rewrite, release-ledger files, and runtime `var version` declarations; decide whether each remaining path is catalog work to bring back into the source tree first.
 
 `publish package` performs the mandatory vendor-prefix secret scan over the staged CLI, including copied manuscripts, before returning success. If it reports `vendor-prefix tokens detected`, stop and remove or redact the reported file:line findings before retrying. A SQLite store that still reaches the staged tree is reported as `unscanned SQLite database in staged package` and fails the package the same way; the manuscript filter is supposed to drop those files before the scan. This is a hard gate and does not depend on `gitleaks`, `trufflehog`, or destination-repo push protection.
 

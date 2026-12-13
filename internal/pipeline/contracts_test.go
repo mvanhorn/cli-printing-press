@@ -1042,6 +1042,16 @@ func TestPublishSkillSkipsCliSkillsMirrorRegen(t *testing.T) {
 	assert.NotContains(t, skill, "New CLIs keep the blank skeletons")
 }
 
+func TestPublishSkillReadsBaseDirDriftBeforeCopy(t *testing.T) {
+	skill := readContractFile(t, filepath.Join("..", "..", "skills", "printing-press-publish", "SKILL.md"))
+	drift := strings.Index(skill, "base_dir_drift")
+	copyIntoLibrary := strings.Index(skill, `cp -R "$STAGED_CLI_DIR/." "$PUBLISH_SWAP_DIR/"`)
+	require.NotEqual(t, -1, drift)
+	require.NotEqual(t, -1, copyIntoLibrary)
+	assert.Less(t, drift, copyIntoLibrary, "operators must see catalog drift before the staged tree replaces the library entry")
+	assert.Contains(t, skill, "Read that list before the copy below")
+}
+
 func TestPublishSkillReconcilesRuntimeVersionLayoutForReprints(t *testing.T) {
 	skill := readContractFile(t, filepath.Join("..", "..", "skills", "printing-press-publish", "SKILL.md"))
 
