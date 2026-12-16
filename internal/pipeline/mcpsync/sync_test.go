@@ -581,6 +581,7 @@ func RegisterNovelFeatureTools() { shellOutToCLI("items list") }
 	require.NoError(t, err)
 	assert.Contains(t, string(restored), "func SinglePageNextCursor(")
 	assert.NotContains(t, string(restored), "listPageFieldsFrom(")
+	assert.NotContains(t, string(restored), "TotalCount")
 
 	tools, err := os.ReadFile(filepath.Join(cliDir, "internal", "mcp", "tools.go"))
 	require.NoError(t, err)

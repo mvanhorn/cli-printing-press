@@ -1896,10 +1896,12 @@ type listPageSlot struct {
 }
 
 type listPageFields struct {
-	NextCursor string
-	HasMore    bool
-	Count      int
-	CountSet   bool
+	NextCursor    string
+	HasMore       bool
+	Count         int
+	CountSet      bool
+	TotalCount    int
+	TotalCountSet bool
 }
 
 type listPageSlotKey struct{}
@@ -1931,8 +1933,30 @@ func rememberListPage(ctx context.Context, data json.RawMessage, nextCursorPath,
 	if !ok {
 		return
 	}
+	// mcp-sync rewrites pagecursor.go and leaves helpers.go, so this field
+	// is filled here instead of in pageFieldsFrom.
+	attachSeparateCollectionTotal(&fields, data)
 	slot.Meta = fields
 	slot.Set = true
+}
+
+func attachSeparateCollectionTotal(fields *listPageFields, data json.RawMessage) {
+	if fields == nil {
+		return
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(data, &obj) != nil {
+		return
+	}
+	if _, pageSized := responsePageSizeCount(obj); !pageSized {
+		return
+	}
+	total := reportedCollectionTotal(obj)
+	if total <= 0 {
+		return
+	}
+	fields.TotalCount = total
+	fields.TotalCountSet = true
 }
 
 func listPageFieldsFrom(data json.RawMessage, nextCursorPath, hasMoreField, paginationType, cursorParam, limitParam string, params map[string]string, requestPath string) (listPageFields, bool) {
@@ -1941,18 +1965,24 @@ func listPageFieldsFrom(data json.RawMessage, nextCursorPath, hasMoreField, pagi
 }
 
 func responseCollectionCount(obj map[string]json.RawMessage) (int, bool) {
-	if obj == nil {
-		return 0, false
-	}
-	if raw, ok := obj["count"]; ok {
-		if n, ok := jsonNonNegativeInt(raw); ok {
-			return n, true
-		}
+	if n, ok := responsePageSizeCount(obj); ok {
+		return n, true
 	}
 	if n := reportedCollectionTotal(obj); n > 0 {
 		return n, true
 	}
 	return 0, false
+}
+
+func responsePageSizeCount(obj map[string]json.RawMessage) (int, bool) {
+	if obj == nil {
+		return 0, false
+	}
+	raw, ok := obj["count"]
+	if !ok {
+		return 0, false
+	}
+	return jsonNonNegativeInt(raw)
 }
 
 func jsonNonNegativeInt(raw json.RawMessage) (int, bool) {
@@ -1979,10 +2009,19 @@ func pageWalkBlocked(obj map[string]json.RawMessage, fetched int) bool {
 	if topLevelNextIsNull(obj) {
 		return false
 	}
-	if n, ok := responseCollectionCount(obj); ok && n > fetched {
-		return true
+	n, ok := walkCollectionSize(obj)
+	return ok && n > fetched
+}
+
+// A page-size count is not the collection length. Comparing it with rows
+// already fetched hides a separate total that says more rows exist.
+func walkCollectionSize(obj map[string]json.RawMessage) (int, bool) {
+	if _, pageSized := responsePageSizeCount(obj); pageSized {
+		if total := reportedCollectionTotal(obj); total > 0 {
+			return total, true
+		}
 	}
-	return false
+	return responseCollectionCount(obj)
 }
 
 func pageWalkBlockedCursorPath(obj map[string]json.RawMessage) string {
@@ -2082,6 +2121,9 @@ func writeListPageMeta(meta map[string]any, slot *listPageSlot) {
 	}
 	if slot.Meta.CountSet {
 		meta["count"] = slot.Meta.Count
+	}
+	if slot.Meta.TotalCountSet {
+		meta["total_count"] = slot.Meta.TotalCount
 	}
 }
 
