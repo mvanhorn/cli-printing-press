@@ -1,5 +1,22 @@
 # Changelog
 
+## [4.36.3](https://github.com/mvanhorn/cli-printing-press/compare/v4.36.2...v4.36.3) (2026-12-18)
+
+
+### Bug Fixes
+
+* **cli:** accept removed_files on patch records ([#5567](https://github.com/mvanhorn/cli-printing-press/issues/5567)) ([ea2d1d5](https://github.com/mvanhorn/cli-printing-press/commit/ea2d1d592d772530d5b8d3773c861fad64961356))
+* **cli:** bump Go floor to 1.26.12 ([#5562](https://github.com/mvanhorn/cli-printing-press/issues/5562)) ([d104b2d](https://github.com/mvanhorn/cli-printing-press/commit/d104b2df86341c3513fde27073dc6b737db21b69)), refs [#5561](https://github.com/mvanhorn/cli-printing-press/issues/5561)
+* **cli:** detect start_after cursors with a page.nextPage response cursor ([#5576](https://github.com/mvanhorn/cli-printing-press/issues/5576)) ([817ee3e](https://github.com/mvanhorn/cli-printing-press/commit/817ee3e9e573d15c59f2cf01a24b7761490a25fd))
+* **cli:** exit 2 for invalid --data-source values ([#5545](https://github.com/mvanhorn/cli-printing-press/issues/5545)) ([ed9fcd7](https://github.com/mvanhorn/cli-printing-press/commit/ed9fcd76a22129a9329c420430534e40fd93ba6e))
+* **cli:** key the store scope backfill on the normalized parent FK column ([#5554](https://github.com/mvanhorn/cli-printing-press/issues/5554)) ([4a6407e](https://github.com/mvanhorn/cli-printing-press/commit/4a6407e6de4f01a26107dabe094dbfb10c29f06e))
+* **cli:** list press-auth sessions without accessing Keychain ([#5571](https://github.com/mvanhorn/cli-printing-press/issues/5571)) ([a78df97](https://github.com/mvanhorn/cli-printing-press/commit/a78df9707d7d33af8bc7f9bd47ac50e4c7b29d67))
+* **cli:** merge set body flags into --stdin JSON ([#5540](https://github.com/mvanhorn/cli-printing-press/issues/5540)) ([9e897da](https://github.com/mvanhorn/cli-printing-press/commit/9e897da5a1726a1f7c6178afbf4d1d211315f3e1))
+* **cli:** migrate pre-4.18 exponent numeric store ids ([#5557](https://github.com/mvanhorn/cli-printing-press/issues/5557)) ([3f12dc4](https://github.com/mvanhorn/cli-printing-press/commit/3f12dc41799565aa4847314c87dce017fe1d36c7))
+* **cli:** report a separate list total when count is the page size ([#5574](https://github.com/mvanhorn/cli-printing-press/issues/5574)) ([544e459](https://github.com/mvanhorn/cli-printing-press/commit/544e459504fb0b4f6a1efadb93e0ec4699812bed)), refs [#5573](https://github.com/mvanhorn/cli-printing-press/issues/5573)
+* **cli:** sort group-by buckets deterministically on equal counts ([#5579](https://github.com/mvanhorn/cli-printing-press/issues/5579)) ([3d81eee](https://github.com/mvanhorn/cli-printing-press/commit/3d81eeeb5305e311a886e0f8cd16f7c7fb829bbc))
+* **cli:** warn when --base-dir catalog files differ from the staged package ([#5568](https://github.com/mvanhorn/cli-printing-press/issues/5568)) ([ea4f79f](https://github.com/mvanhorn/cli-printing-press/commit/ea4f79feb60d16ee7a8e0f01fa09fdfa8d87353c))
+
 ## [4.36.2](https://github.com/mvanhorn/cli-printing-press/compare/v4.36.1...v4.36.2) (2026-12-03)
 
 
