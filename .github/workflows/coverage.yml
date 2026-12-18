@@ -1,0 +1,82 @@
+name: Coverage
+
+# Measures statement coverage of the full (non-short) suite on main and uploads
+# it to Codecov for the README badge. This is reporting only: it is not a
+# required check, and main-ci.yml stays the pass/fail gate. It runs once a day
+# instead of on every push because the uninstrumented suite already needs ten
+# generator shards, and a push trigger with cancel-in-progress would rarely
+# finish on a busy main. Codecov merges the per-shard reports for the commit.
+# The upload uses the CODECOV_TOKEN repository secret (not OIDC, which the
+# supply-chain scanner reserves for publishing workflows). Without the secret
+# the tests still run and the upload step logs an error without failing.
+on:
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+  # Only a change to this workflow runs it on a pull request.
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/coverage.yml
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  coverage:
+    name: coverage (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    if: github.repository == 'mvanhorn/cli-printing-press'
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # Same ten generator partitions as main-ci.yml full-test; one
+        # instrumented generator job exceeds 80m.
+        shard: [generator-0, generator-1, generator-2, generator-3, generator-4,
+                generator-5, generator-6, generator-7, generator-8, generator-9,
+                pipeline, cli, rest]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Test with coverage
+        shell: bash
+        run: |
+          set -euo pipefail
+          run=()
+          case "${{ matrix.shard }}" in
+            generator-*)
+              packages=(./internal/generator)
+              index="${{ matrix.shard }}"; index="${index#generator-}"
+              go test -list '^(Test|Example|Fuzz)' ./internal/generator > /tmp/tests.txt
+              python3 scripts/generator_test_shards.py select --total 10 --index "$index" < /tmp/tests.txt > /tmp/selected.txt
+              pattern="$(python3 -c 'import re, sys; n = [l.strip() for l in sys.stdin if l.strip()]; print("^(" + "|".join(re.escape(x) for x in n) + ")$")' < /tmp/selected.txt)"
+              run=(-run "$pattern")
+              ;;
+            pipeline) packages=(./internal/pipeline/...) ;;
+            cli) packages=(./internal/cli/...) ;;
+            rest) mapfile -t packages < <(go list ./... | grep -Ev '/internal/(generator|pipeline|cli)(/|$)') ;;
+            *) echo "unknown shard: ${{ matrix.shard }}" >&2; exit 1 ;;
+          esac
+          go test -timeout 50m -coverprofile=coverage.out "${run[@]}" "${packages[@]}"
+
+      - name: Upload to Codecov
+        if: ${{ !cancelled() && hashFiles('coverage.out') != '' }}
+        uses: codecov/codecov-action@v5
+        with:
+          files: coverage.out
+          flags: ${{ startsWith(matrix.shard, 'generator-') && 'generator' || matrix.shard }}
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
