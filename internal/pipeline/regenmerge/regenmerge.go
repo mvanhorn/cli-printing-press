@@ -7,6 +7,8 @@ package regenmerge
 import (
 	"fmt"
 	"path/filepath"
+
+	"github.com/mvanhorn/cli-printing-press/v4/internal/pipeline"
 )
 
 // Verdict names a per-file classification produced by Classify.
@@ -208,6 +210,11 @@ type MergeReport struct {
 	// BothSidesNote is set when no base tree was available, so a hand edit
 	// inside a shared declaration cannot be distinguished from a template change.
 	BothSidesNote string `json:"both_sides_note,omitempty"`
+
+	// ReemittedRemovedFiles lists fresh paths a patch record says must stay
+	// absent. Dry-run surfaces them; Apply and MergeIntoFreshTree still fail
+	// closed through ValidatePatchRecords when the path is present.
+	ReemittedRemovedFiles []string `json:"reemitted_removed_files,omitempty"`
 }
 
 // Options configure Classify, Apply, and MergeIntoFreshTree behavior.
@@ -310,6 +317,12 @@ func Classify(publishedDir, freshDir string, opts Options) (*MergeReport, error)
 		return nil, fmt.Errorf("planning go.mod merge: %w", err)
 	}
 	report.GoMod = gomod
+
+	reemitted, err := pipeline.ReemittedRemovedFiles(pubAbs, freshAbs)
+	if err != nil {
+		return nil, fmt.Errorf("checking removed patch files: %w", err)
+	}
+	report.ReemittedRemovedFiles = reemitted
 
 	return report, nil
 }

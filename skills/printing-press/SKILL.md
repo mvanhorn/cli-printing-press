@@ -62,8 +62,8 @@ library, opening a pull request, or writing anywhere else on the user's machine.
 ## Steps
 
 Enter [phases/01-preflight.md](phases/01-preflight.md) before any user-facing prompt,
-then read [references/run-resolution.md](references/run-resolution.md): it resolves the
-API target, the briefing context, and the source priority for combo runs.
+then read [references/run-resolution.md](references/run-resolution.md) for the API target, briefing and combo source priority.
+For saved browser sessions, follow the [single-site check](references/auth-companion.md#check-one-saved-session).
 
 **Never execute a phase from memory. When you enter a phase, Read its file from phases/ first.**
 Code orchestration in [phases/10-generate.md](phases/10-generate.md) serves reads on `<api>_read` and previews state-changing `<api>_execute` calls until `confirm` is boolean `true`.

@@ -581,6 +581,7 @@ func RegisterNovelFeatureTools() { shellOutToCLI("items list") }
 	require.NoError(t, err)
 	assert.Contains(t, string(restored), "func SinglePageNextCursor(")
 	assert.NotContains(t, string(restored), "listPageFieldsFrom(")
+	assert.NotContains(t, string(restored), "TotalCount")
 
 	tools, err := os.ReadFile(filepath.Join(cliDir, "internal", "mcp", "tools.go"))
 	require.NoError(t, err)
@@ -599,7 +600,7 @@ func RegisterNovelFeatureTools() { shellOutToCLI("items list") }
 
 	cmd := exec.Command("go", "build", "-mod=mod", "./internal/cli/", "./internal/mcp/")
 	cmd.Dir = cliDir
-	cmd.Env = append(os.Environ(), "GOTOOLCHAIN=go1.26.11")
+	cmd.Env = append(os.Environ(), "GOTOOLCHAIN=go1.26.12")
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(out))
 }

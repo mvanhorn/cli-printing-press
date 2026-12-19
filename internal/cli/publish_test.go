@@ -748,7 +748,7 @@ func TestRunGoVulnCheckUsesPinnedDefaultCommandWithModuleToolchain(t *testing.T)
 		t.Skip("fake shell go binary is Unix-only")
 	}
 	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/test\n\ngo 1.26.11\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/test\n\ngo 1.26.12\n"), 0o644))
 
 	fakeBin := t.TempDir()
 	callsPath := filepath.Join(t.TempDir(), "go-calls.txt")
@@ -770,7 +770,7 @@ exit 42
 
 	calls, err := os.ReadFile(callsPath)
 	require.NoError(t, err)
-	assert.Equal(t, "args=run "+govulncheck.ToolModule+" ./...\ntoolchain=go1.26.11\n", string(calls))
+	assert.Equal(t, "args=run "+govulncheck.ToolModule+" ./...\ntoolchain=go1.26.12\n", string(calls))
 	assert.NotContains(t, string(calls), "-show")
 	assert.NotContains(t, string(calls), "verbose")
 }
@@ -1350,6 +1350,103 @@ func TestPublishPackageStampsRuntimeVersionFromDestStash(t *testing.T) {
 	version, err := os.ReadFile(filepath.Join(result.StagedDir, "internal", "cli", "version.go"))
 	require.NoError(t, err)
 	assert.NotContains(t, string(version), "var version")
+}
+
+func TestPublishPackagePreservesOperatorMCPBManifest(t *testing.T) {
+	home := setLibraryTestEnv(t)
+	cliDir := filepath.Join(home, "library", "test-pp-cli")
+	writePublishableTestCLI(t, cliDir)
+	stubPublishPackageValidation(t)
+	require.NoError(t, os.MkdirAll(filepath.Join(cliDir, "cmd", "test-pp-mcp"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(cliDir, "cmd", "test-pp-mcp", "main.go"), []byte("package main\nfunc main() {}\n"), 0o644))
+
+	manifest, err := pipeline.ReadCLIManifest(cliDir)
+	require.NoError(t, err)
+	manifest.AuthType = "api_key"
+	manifest.AuthEnvVars = []string{"TEST_API_KEY"}
+	manifest.MCPBinary = "test-pp-mcp"
+	writeTestManifest(t, cliDir, manifest)
+
+	configDir := filepath.Join(cliDir, "internal", "config")
+	require.NoError(t, os.MkdirAll(configDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, "hooks.go"), []byte(`package config
+
+import "os"
+
+func probe() {
+	_ = os.Getenv("APPDATA")
+	_ = os.Getenv("TEST_API_KEY")
+	_ = os.Getenv("TEST_QUOTA_PROJECT")
+	_ = os.Getenv("GOOGLE_APPLICATION_CREDENTIALS")
+}
+`), 0o644))
+	require.NoError(t, pipeline.WriteMCPBManifest(cliDir))
+
+	data, err := os.ReadFile(filepath.Join(cliDir, pipeline.MCPBManifestFilename))
+	require.NoError(t, err)
+	var edited pipeline.MCPBManifest
+	require.NoError(t, json.Unmarshal(data, &edited))
+	apiKey := edited.UserConfig["test_api_key"]
+	require.True(t, apiKey.Required, "classifier starts the spec credential required")
+	apiKey.Required = false
+	apiKey.Description = "Operator kept the token optional for ADC."
+	edited.UserConfig["test_api_key"] = apiKey
+	if edited.Server.MCPConfig.Env == nil {
+		edited.Server.MCPConfig.Env = map[string]string{}
+	}
+	edited.Server.MCPConfig.Env["APPDATA"] = "${user_config.appdata}"
+	edited.UserConfig["appdata"] = pipeline.MCPBVar{
+		Type: "string", Title: "APPDATA", Required: true, Sensitive: true,
+	}
+	rewritten, err := json.MarshalIndent(edited, "", "  ")
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(cliDir, pipeline.MCPBManifestFilename), append(rewritten, '\n'), 0o644))
+
+	packageOnce := func(t *testing.T) pipeline.MCPBManifest {
+		t.Helper()
+		target := filepath.Join(t.TempDir(), "staging")
+		cmd := newPublishCmd()
+		cmd.SetArgs([]string{
+			"package", "--dir", cliDir, "--category", "other", "--target", target,
+			"--module-path", "github.com/mvanhorn/printing-press-library/library/other/test", "--json",
+		})
+		output, err := runWithCapturedStdout(t, cmd.Execute)
+		require.NoError(t, err)
+		var result PackageResult
+		require.NoError(t, json.Unmarshal([]byte(output), &result))
+		staged, err := os.ReadFile(filepath.Join(result.StagedDir, pipeline.MCPBManifestFilename))
+		require.NoError(t, err)
+		var got pipeline.MCPBManifest
+		require.NoError(t, json.Unmarshal(staged, &got))
+		return got
+	}
+
+	first := packageOnce(t)
+	assertPublishedMCPBOperatorEdit(t, first)
+	second := packageOnce(t)
+	assertPublishedMCPBOperatorEdit(t, second)
+	assert.Equal(t, first.UserConfig["test_api_key"], second.UserConfig["test_api_key"])
+}
+
+func assertPublishedMCPBOperatorEdit(t *testing.T, got pipeline.MCPBManifest) {
+	t.Helper()
+	apiKey, ok := got.UserConfig["test_api_key"]
+	require.True(t, ok)
+	assert.False(t, apiKey.Required, "publish package must keep the operator required=false correction")
+	assert.True(t, apiKey.Sensitive)
+	assert.Equal(t, "Operator kept the token optional for ADC.", apiKey.Description)
+	_, hasAppData := got.Server.MCPConfig.Env["APPDATA"]
+	assert.False(t, hasAppData)
+	_, hasAppConfig := got.UserConfig["appdata"]
+	assert.False(t, hasAppConfig)
+	quota, ok := got.UserConfig["test_quota_project"]
+	require.True(t, ok)
+	assert.False(t, quota.Required)
+	assert.False(t, quota.Sensitive)
+	adc, ok := got.UserConfig["google_application_credentials"]
+	require.True(t, ok)
+	assert.False(t, adc.Required)
+	assert.False(t, adc.Sensitive)
 }
 
 func TestPublishPackageWritesMCPBManifestForMCPSurface(t *testing.T) {
@@ -3200,7 +3297,7 @@ func TestCheckModulePath(t *testing.T) {
 
 	t.Run("canonical prefix passes", func(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"),
-			[]byte("module github.com/mvanhorn/printing-press-library/library/ai/exa\n\ngo 1.26.11\n"), 0o644))
+			[]byte("module github.com/mvanhorn/printing-press-library/library/ai/exa\n\ngo 1.26.12\n"), 0o644))
 		res := checkModulePath(dir, "")
 		assert.True(t, res.Passed, res.Error)
 		assert.Equal(t, "module path", res.Name)
@@ -3209,7 +3306,7 @@ func TestCheckModulePath(t *testing.T) {
 	t.Run("canonical prefix passes when requested explicitly", func(t *testing.T) {
 		const canonical = "github.com/mvanhorn/printing-press-library/library/ai/exa"
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"),
-			[]byte("module "+canonical+"\n\ngo 1.26.11\n"), 0o644))
+			[]byte("module "+canonical+"\n\ngo 1.26.12\n"), 0o644))
 		res := checkModulePath(dir, canonical)
 		assert.True(t, res.Passed, res.Error)
 	})
@@ -3217,14 +3314,14 @@ func TestCheckModulePath(t *testing.T) {
 	t.Run("custom requested path passes when go.mod matches", func(t *testing.T) {
 		const custom = "github.com/acme/my-library/library/ai/exa"
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"),
-			[]byte("module "+custom+"\n\ngo 1.26.11\n"), 0o644))
+			[]byte("module "+custom+"\n\ngo 1.26.12\n"), 0o644))
 		res := checkModulePath(dir, custom)
 		assert.True(t, res.Passed, res.Error)
 	})
 
 	t.Run("declared path that differs from the requested path fails", func(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"),
-			[]byte("module github.com/acme/my-library/library/ai/exa\n\ngo 1.26.11\n"), 0o644))
+			[]byte("module github.com/acme/my-library/library/ai/exa\n\ngo 1.26.12\n"), 0o644))
 		res := checkModulePath(dir, "github.com/acme/my-library/library/ai/other")
 		assert.False(t, res.Passed)
 		assert.Contains(t, res.Error, "does not match the requested --module-path")
@@ -3232,7 +3329,7 @@ func TestCheckModulePath(t *testing.T) {
 
 	t.Run("bare CLI name fails", func(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"),
-			[]byte("module exa-pp-cli\n\ngo 1.26.11\n"), 0o644))
+			[]byte("module exa-pp-cli\n\ngo 1.26.12\n"), 0o644))
 		res := checkModulePath(dir, "")
 		assert.False(t, res.Passed)
 		assert.Contains(t, res.Error, "does not start with the canonical library prefix")
@@ -3240,7 +3337,7 @@ func TestCheckModulePath(t *testing.T) {
 
 	t.Run("bare CLI name fails even when requested explicitly", func(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"),
-			[]byte("module exa-pp-cli\n\ngo 1.26.11\n"), 0o644))
+			[]byte("module exa-pp-cli\n\ngo 1.26.12\n"), 0o644))
 		res := checkModulePath(dir, "exa-pp-cli")
 		assert.False(t, res.Passed)
 		assert.Contains(t, res.Error, "is a bare CLI name")
@@ -3254,7 +3351,7 @@ func TestCheckModulePath(t *testing.T) {
 
 	t.Run("no module line fails", func(t *testing.T) {
 		emptyDir := t.TempDir()
-		require.NoError(t, os.WriteFile(filepath.Join(emptyDir, "go.mod"), []byte("go 1.26.11\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(emptyDir, "go.mod"), []byte("go 1.26.12\n"), 0o644))
 		res := checkModulePath(emptyDir, "")
 		assert.False(t, res.Passed)
 		assert.Contains(t, res.Error, "declares no module line")
@@ -3267,7 +3364,7 @@ func TestPublishValidateModulePathCheckWired(t *testing.T) {
 	writePublishableTestCLI(t, cliDir)
 	// Force a bare module path to exercise the new check end-to-end.
 	require.NoError(t, os.WriteFile(filepath.Join(cliDir, "go.mod"),
-		[]byte("module test-pp-cli\n\ngo 1.26.11\n"), 0o644))
+		[]byte("module test-pp-cli\n\ngo 1.26.12\n"), 0o644))
 
 	cmd := newPublishCmd()
 	cmd.SetArgs([]string{"validate", "--dir", cliDir, "--json"})
@@ -3332,4 +3429,25 @@ func TestPublishPackageRejectsBareModulePathRequest(t *testing.T) {
 	err := cmd.Execute()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "is a bare CLI name")
+}
+
+func TestValidatePublishManifestContractRejectsValidateGateFailure(t *testing.T) {
+	dir := t.TempDir()
+	manifest := pipeline.CLIManifest{
+		SchemaVersion:        pipeline.CurrentCLIManifestSchemaVersion,
+		APIName:              "example",
+		CLIName:              "example-pp-cli",
+		RunID:                "20260101-000000",
+		PrintingPressVersion: "v0.0.0",
+		Creator:              &spec.Person{Handle: "octocat", Name: "Octo Cat"},
+		Printer:              "octocat",
+		PrinterName:          "Octo Cat",
+		ValidateGateFailure:  "govulncheck ./...",
+	}
+	issues := validatePublishManifestContract(dir, manifest)
+	assert.Contains(t, strings.Join(issues, "\n"), "validate_gate_failure is set (govulncheck ./...)")
+
+	manifest.ValidateGateFailure = ""
+	issues = validatePublishManifestContract(dir, manifest)
+	assert.NotContains(t, strings.Join(issues, "\n"), "validate_gate_failure")
 }

@@ -361,7 +361,7 @@ type DependentResource struct {
 
 	// Reconciliation metadata (deletion mark-and-sweep). See sync.go.tmpl.
 	ReconcileMode        string                // "per_parent" | "none"
-	ParentScopeColumn    string                // e.g. "projects_id" (= ParentResource + "_id")
+	ParentScopeColumn    string                // e.g. "projects_id" (= ParentFKColumnName(ParentResource))
 	GenericScopeJSONPath string                // e.g. "$.project" (json path to the parent UUID in the body)
 	CascadeJunctions     []CascadeJunctionSpec // filled by the novel-junction seam, not the profiler
 }
@@ -786,7 +786,7 @@ func Profile(s *spec.APISpec) *APIProfile {
 		dep := &p.DependentSyncResources[i]
 		if len(dep.PathParams) == 1 && dep.IDField != "" {
 			dep.ReconcileMode = ReconcileModePerParent
-			dep.ParentScopeColumn = dep.ParentResource + "_id"
+			dep.ParentScopeColumn = ParentFKColumnName(dep.ParentResource)
 			dep.GenericScopeJSONPath = genericScopeJSONPath(s, *dep)
 		} else {
 			dep.ReconcileMode = ReconcileModeNone
@@ -1020,6 +1020,14 @@ func (p *APIProfile) MembershipScopedParents() []MembershipScopedParent {
 	return out
 }
 
+// ParentFKColumnName is the typed child-table FK column for a parent
+// resource. The schema builder, dependent sync, and the store write-through
+// backfill all key on it, so a hyphenated parent ("agent-runners") must map to
+// the same "agent_runners_id" column everywhere.
+func ParentFKColumnName(parentResource string) string {
+	return strings.ReplaceAll(parentResource, "-", "_") + "_id"
+}
+
 // ChildScopeSource maps a typed child scope column to the body field it is
 // derived from (the singular parent reference). Drives deriveScopeColumns.
 type ChildScopeSource struct {
@@ -1035,7 +1043,7 @@ func (p *APIProfile) ChildScopeColumnSources() []ChildScopeSource {
 	for _, dep := range p.DependentSyncResources {
 		col := dep.ParentScopeColumn
 		if col == "" {
-			col = dep.ParentResource + "_id"
+			col = ParentFKColumnName(dep.ParentResource)
 		}
 		src := singularParentField(dep.ParentResource)
 		if src == "" {

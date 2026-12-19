@@ -46,6 +46,34 @@ func makeStateForStatus(domain string, now time.Time, jwtExp time.Time, carrierV
 	}
 }
 
+func TestStatusValidatesMetadataBeforeKeyLookup(t *testing.T) {
+	home := useTempHome(t)
+	stubKeyReader(t, "", nil)
+	for _, data := range []string{
+		`{"domain":"other.example","cookies_encrypted":"opaque"}`,
+		`{"domain":"ONE.example","cookies_encrypted":"opaque"}`,
+		`{"cookies_encrypted":"opaque"}`,
+		`{"domain":"one.example","jwt_expiry":"secret-marker","cookies_encrypted":"opaque"}`,
+	} {
+		writeCaptureFile(t, home, "one.example", data)
+		for _, command := range []string{"status", "cookies", "refresh"} {
+			out, stderr, err := runCmd([]string{command, "one.example"})
+			var exit *ExitError
+			if !errors.As(err, &exit) || exit.Code != ExitUnknownError || strings.Contains(out+stderr+err.Error(), "secret-marker") {
+				t.Errorf("%s: expected redacted failure, got %q %q %v", command, out, stderr, err)
+			}
+		}
+	}
+	if _, _, err := runCmd([]string{"status", "missing.example"}); err == nil {
+		t.Fatal("missing session accepted")
+	}
+	writeCaptureFile(t, home, "one.example", `{"domain":"one.example","cookies_encrypted":"opaque"}`)
+	stubKeyReader(t, "one.example", nil)
+	if _, _, err := runCmd([]string{"status", "one.example"}); !errors.Is(err, errTestDenied) {
+		t.Fatalf("expected denial, got %v", err)
+	}
+}
+
 func TestClassifyStatusTable(t *testing.T) {
 	now := time.Date(2026, 5, 12, 17, 54, 0, 0, time.UTC)
 	cases := []struct {

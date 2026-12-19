@@ -1,8 +1,8 @@
 module ble-session-appliance-pp-cli
 
-go 1.26.11
+go 1.26.12
 
-toolchain go1.26.11
+toolchain go1.26.12
 
 require (
 	github.com/mark3labs/mcp-go v0.57.0

@@ -457,6 +457,14 @@ func New(s *spec.APISpec, outputDir string) *Generator {
 		"bodyMap":                             bodyMap,
 		"bodyMapForEndpoint":                  bodyMapForEndpoint,
 		"bodyMapForEndpointVars":              bodyMapForEndpointVars,
+		"applyStdinBodyFlags":                 applyStdinBodyFlags,
+		"rawStdinBodyFlagGuard":               rawStdinBodyFlagGuard,
+		"endpointHasMergeableBodyFlags":       endpointHasMergeableBodyFlags,
+		"specMergesStdinObjectFlags":          specMergesStdinObjectFlags,
+		"specNeedsStdinBodyChild":             specNeedsStdinBodyChild,
+		"specMergesStdinJSONFlag":             specMergesStdinJSONFlag,
+		"specRefusesStdinBodyFlags":           specRefusesStdinBodyFlags,
+		"specDecodesStdinJSON":                specDecodesStdinJSON,
 		"assignJSONBodyMap":                   assignJSONBodyMap,
 		"declareJSONBodyMap":                  declareJSONBodyMap,
 		"bodyVarDecls":                        bodyVarDecls,
@@ -477,12 +485,8 @@ func New(s *spec.APISpec, outputDir string) *Generator {
 		"endpointHasRequestParams":            endpointHasRequestParams,
 		"endpointHasRequiredInput":            endpointHasRequiredInput,
 		"endpointSkipsErrorPathProbe":         endpointSkipsErrorPathProbe,
-		"endpointIsReadCommand": func(endpoint spec.Endpoint, opName string) bool {
-			return endpointIsReadCommandShared(endpoint, opName, sharedGETRPCPaths(g.Spec.Resources))
-		},
-		"codeOrchNeedsConfirm": func(endpoint spec.Endpoint, opName string) bool {
-			return codeOrchEndpointNeedsConfirm(endpoint, opName, sharedGETRPCPaths(g.Spec.Resources))
-		},
+		"endpointIsReadCommand":               endpointIsReadCommand,
+		"codeOrchNeedsConfirm":                codeOrchEndpointNeedsConfirm,
 		"codeOrchHasReadEndpoints": func() bool {
 			return codeOrchHasEndpointClass(g.Spec.Resources, false)
 		},
@@ -574,6 +578,7 @@ func New(s *spec.APISpec, outputDir string) *Generator {
 		"syncOwnedPartitionNames":                  syncOwnedPartitionNames,
 		"resourceIDBaseOverrideEntries":            resourceIDBaseOverrideEntries,
 		"resourceParentKeyColumnEntries":           resourceParentKeyColumnEntries,
+		"injectedParentIDKeyEntries":               injectedParentIDKeyEntries,
 		"criticalResourceEntries":                  criticalResourceEntries,
 		"isBackfillColumn":                         isStoreBackfillColumn,
 		"hasBackfillColumns":                       hasStoreBackfillColumns,
@@ -1062,9 +1067,8 @@ func promotedCommandsIncludeMutation(apiSpec *spec.APISpec, commands []PromotedC
 	if apiSpec == nil {
 		return false
 	}
-	shared := sharedGETRPCPaths(apiSpec.Resources)
 	for _, command := range commands {
-		if endpointIsReadCommandShared(command.Endpoint, command.EndpointName, shared) {
+		if endpointIsReadCommand(command.Endpoint, command.EndpointName) {
 			continue
 		}
 		if !isMutationMethod(command.Endpoint.Method) {
@@ -1082,9 +1086,8 @@ func specEmitsReadDryRunBranch(apiSpec *spec.APISpec, promoted []PromotedCommand
 	if apiSpec == nil {
 		return false
 	}
-	shared := sharedGETRPCPaths(apiSpec.Resources)
 	for _, command := range promoted {
-		if command.Endpoint.Method == "DELETE" && endpointIsReadCommandShared(command.Endpoint, command.EndpointName, shared) {
+		if command.Endpoint.Method == "DELETE" && endpointIsReadCommand(command.Endpoint, command.EndpointName) {
 			return true
 		}
 	}
@@ -1094,7 +1097,7 @@ func specEmitsReadDryRunBranch(apiSpec *spec.APISpec, promoted []PromotedCommand
 			if strings.EqualFold(strings.TrimSpace(endpoint.Method), "OPTIONS") || endpoint.Method == "DELETE" {
 				continue
 			}
-			if endpointIsReadCommandShared(endpoint, name, shared) {
+			if endpointIsReadCommand(endpoint, name) {
 				return true
 			}
 		}
@@ -2779,9 +2782,8 @@ func effectiveSubTier(api *spec.APISpec, parent spec.Resource, subResource spec.
 }
 
 func hasWriteCommands(resources map[string]spec.Resource) bool {
-	shared := sharedGETRPCPaths(resources)
 	for _, resource := range resources {
-		if resourceHasWriteCommandShared(resource, shared) {
+		if resourceHasWriteCommand(resource) {
 			return true
 		}
 	}
@@ -2797,14 +2799,14 @@ func hasCreateCommands(resources map[string]spec.Resource) bool {
 	return false
 }
 
-func resourceHasWriteCommandShared(resource spec.Resource, sharedGETPaths map[string]bool) bool {
+func resourceHasWriteCommand(resource spec.Resource) bool {
 	for name, endpoint := range resource.Endpoints {
-		if endpointIsWriteCommandShared(endpoint, name, sharedGETPaths) {
+		if endpointIsWriteCommand(endpoint, name) {
 			return true
 		}
 	}
 	for _, sub := range resource.SubResources {
-		if resourceHasWriteCommandShared(sub, sharedGETPaths) {
+		if resourceHasWriteCommand(sub) {
 			return true
 		}
 	}
@@ -2851,10 +2853,12 @@ var readOperationIDPrefixes = map[string]bool{
 	"fetch":    true,
 }
 
-// Conservative action tokens for GET-based endpoints. A leading token of
-// the operation id, or of an action-shaped last path segment, opts a GET
-// into the write path even on an ordinary REST path. RPC-over-GET without
-// a read signal fails closed independently of these tokens.
+// Conservative action tokens for GET-based endpoints. A multi-token
+// operation id (deployApplication, restart-job), a PascalCase action path,
+// or a bare verb after a path parameter opts a GET into the write path.
+// A one-word name on a collection path does not: "archive" is both a verb
+// and a resource noun. RPC-over-GET without a read signal fails closed
+// independently of these tokens.
 var mutationOperationIDPrefixes = map[string]bool{
 	"activate":   true,
 	"add":        true,
@@ -2946,14 +2950,12 @@ var readBodyParamNames = map[string]bool{
 // annotation remains the strongest override so an explicitly safe endpoint
 // cannot be made destructive by a broad fallback. Unknown GET RPCs fail
 // closed (write) unless a read token, mutation:false, or mcp:read-only
-// supplies a positive read signal. Conventional REST GETs stay readable.
+// supplies a positive read signal. Conventional REST GETs stay readable,
+// including two reads that share a path and a collection whose name is
+// also a verb.
 //
 // opName is the map key from Resource.Endpoints (the operation id).
 func endpointIsWriteCommand(endpoint spec.Endpoint, opName string) bool {
-	return endpointIsWriteCommandShared(endpoint, opName, nil)
-}
-
-func endpointIsWriteCommandShared(endpoint spec.Endpoint, opName string, sharedGETPaths map[string]bool) bool {
 	if v, ok := endpoint.Meta["mcp:read-only"]; ok && strings.EqualFold(strings.TrimSpace(v), "true") {
 		return false
 	}
@@ -2969,23 +2971,56 @@ func endpointIsWriteCommandShared(endpoint spec.Endpoint, opName string, sharedG
 		if !strings.EqualFold(strings.TrimSpace(endpoint.Method), "GET") {
 			return false
 		}
-		if mutationOperationIDPrefixes[leading] {
-			return true
-		}
-		// A one-word operation name ("list", "get") says nothing about the
-		// action, so an action-shaped path decides.
-		if len(tokens) <= 1 && mutationOperationIDPrefixes[actionPathLeadingToken(endpoint.Path)] {
+		if getIsActionMutation(endpoint, tokens, leading) {
 			return true
 		}
 		if readOperationIDPrefixes[leading] {
-			return leadingTokenHasWriteFragment(tokens)
+			// "list-bulk-update-history" names a noun. A conjunction
+			// (getOrCreate, getAndBulkDelete) makes a later token a verb,
+			// including when a modifier sits between them.
+			return leadingTokenHasConjoinedWriteFragment(tokens)
 		}
-		return getLooksLikeRPC(endpoint, sharedGETPaths)
+		return endpointLooksLikeRPC(endpoint)
 	}
 	if readOperationIDPrefixes[leading] {
 		return leadingTokenHasWriteFragment(tokens)
 	}
 	return !bodyIsAllFilterShape(endpoint.Body)
+}
+
+// getIsActionMutation reports whether a GET's name or path is an action
+// rather than a collection read. A multi-token mutation verb
+// (deployApplication, restart-job) is an action. A one-word verb is an
+// action too, unless the path is a collection of that same name
+// (/api/v1/archive): the word is the resource, not a command. A one-word
+// operation id says nothing, so a PascalCase RPC path or a bare verb after
+// an instance parameter still decides.
+func getIsActionMutation(endpoint spec.Endpoint, tokens []string, leading string) bool {
+	if len(tokens) > 1 && mutationOperationIDPrefixes[leading] {
+		return true
+	}
+	if len(tokens) == 1 && mutationOperationIDPrefixes[leading] && !pathIsCollectionNamed(endpoint.Path, leading) {
+		return true
+	}
+	return len(tokens) <= 1 && pathIsMutatingGETAction(endpoint.Path)
+}
+
+// pathIsCollectionNamed reports whether path is a collection whose last
+// segment is name, not an action on an instance (.../{id}/name).
+func pathIsCollectionNamed(path, name string) bool {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return false
+	}
+	segments := strings.Split(strings.TrimRight(canonicalRPCPath(path), "/"), "/")
+	last := strings.TrimSpace(segments[len(segments)-1])
+	if last == "" || !strings.EqualFold(last, name) {
+		return false
+	}
+	if len(segments) >= 2 && strings.HasPrefix(strings.TrimSpace(segments[len(segments)-2]), "{") {
+		return false
+	}
+	return true
 }
 
 // actionPathLeadingToken returns the lowercased leading token of the last
@@ -3024,11 +3059,51 @@ func leadingTokenHasWriteFragment(tokens []string) bool {
 	return false
 }
 
-func getLooksLikeRPC(endpoint spec.Endpoint, sharedGETPaths map[string]bool) bool {
-	if endpointLooksLikeRPC(endpoint) {
+// writeConjunctions join a read verb to a mutation verb (getOrCreate,
+// getAndBulkDelete). Tokens between the conjunction and the verb are
+// modifiers. A later "update" with no conjunction is part of a noun phrase.
+var writeConjunctions = map[string]bool{
+	"and":  true,
+	"or":   true,
+	"then": true,
+}
+
+func leadingTokenHasConjoinedWriteFragment(tokens []string) bool {
+	afterConjunction := false
+	for i := 1; i < len(tokens); i++ {
+		tok := strings.ToLower(tokens[i])
+		if writeConjunctions[tok] {
+			afterConjunction = true
+			continue
+		}
+		if afterConjunction && writeOperationIDFragments[tok] {
+			return true
+		}
+	}
+	return false
+}
+
+// pathIsMutatingGETAction reports whether the path itself names a GET
+// action. A collection whose last segment is a bare verb ("/api/v1/archive")
+// is not an action. A PascalCase RPC path and a verb after "{id}" are.
+func pathIsMutatingGETAction(path string) bool {
+	token := actionPathLeadingToken(path)
+	if token == "" || !mutationOperationIDPrefixes[token] {
+		return false
+	}
+	segments := strings.Split(strings.TrimRight(canonicalRPCPath(path), "/"), "/")
+	last := strings.TrimSpace(segments[len(segments)-1])
+	if last == "" {
+		return false
+	}
+	lastTokens := camelCaseTokens(last)
+	if len(lastTokens) > 1 && strings.IndexFunc(last, isPathWordSeparator) < 0 && unicode.IsUpper([]rune(last)[0]) {
 		return true
 	}
-	return sharedGETPaths[canonicalRPCPath(endpoint.Path)]
+	if len(segments) >= 2 && strings.HasPrefix(strings.TrimSpace(segments[len(segments)-2]), "{") {
+		return true
+	}
+	return false
 }
 
 func canonicalRPCPath(raw string) string {
@@ -3065,7 +3140,23 @@ func endpointLooksLikeRPC(endpoint spec.Endpoint) bool {
 	if i := strings.Index(raw, "?"); i >= 0 && queryHasRPCSelector(raw[i+1:]) {
 		return true
 	}
-	return slices.ContainsFunc(endpoint.Params, paramLooksLikeRPCSelector)
+	return slices.ContainsFunc(endpoint.Params, func(p spec.Param) bool {
+		if !paramLooksLikeRPCSelector(p) {
+			return false
+		}
+		// "operation" is a REST filter (which job's progress) much more
+		// often than a procedure selector. method/action/cmd/op/command
+		// and a ?operation= query on the path still fail closed.
+		return selectorParamName(p) != "operation"
+	})
+}
+
+func selectorParamName(p spec.Param) string {
+	name := strings.ToLower(strings.TrimSpace(p.Name))
+	if alias := strings.ToLower(strings.TrimSpace(p.URLName)); alias != "" {
+		name = alias
+	}
+	return name
 }
 
 func queryHasRPCSelector(rawQuery string) bool {
@@ -3092,39 +3183,7 @@ func paramLooksLikeRPCSelector(p spec.Param) bool {
 	if p.PathParam || in == "path" || in == "header" {
 		return false
 	}
-	name := strings.ToLower(strings.TrimSpace(p.Name))
-	if alias := strings.ToLower(strings.TrimSpace(p.URLName)); alias != "" {
-		name = alias
-	}
-	return rpcQuerySelectorNames[name]
-}
-
-func sharedGETRPCPaths(resources map[string]spec.Resource) map[string]bool {
-	counts := map[string]int{}
-	var walk func(spec.Resource)
-	walk = func(resource spec.Resource) {
-		for _, endpoint := range resource.Endpoints {
-			if !strings.EqualFold(strings.TrimSpace(endpoint.Method), "GET") {
-				continue
-			}
-			if path := canonicalRPCPath(endpoint.Path); path != "" {
-				counts[path]++
-			}
-		}
-		for _, sub := range resource.SubResources {
-			walk(sub)
-		}
-	}
-	for _, resource := range resources {
-		walk(resource)
-	}
-	shared := map[string]bool{}
-	for path, n := range counts {
-		if n > 1 {
-			shared[path] = true
-		}
-	}
-	return shared
+	return rpcQuerySelectorNames[selectorParamName(p)]
 }
 
 func endpointIsCreateCommand(endpoint spec.Endpoint, opName string) bool {
@@ -3148,10 +3207,6 @@ func endpointIsCreateCommand(endpoint spec.Endpoint, opName string) bool {
 // one update site.
 func endpointIsReadCommand(endpoint spec.Endpoint, opName string) bool {
 	return !endpointIsWriteCommand(endpoint, opName)
-}
-
-func endpointIsReadCommandShared(endpoint spec.Endpoint, opName string, sharedGETPaths map[string]bool) bool {
-	return !endpointIsWriteCommandShared(endpoint, opName, sharedGETPaths)
 }
 
 // camelCaseTokens splits "getOrCreate" → ["get", "Or", "Create"] and
@@ -3303,9 +3358,9 @@ func safeDisplayURL(value string) string {
 // evaluated independently, so this deliberately does NOT recurse into
 // r.SubResources — a read-only parent must not inherit a child's writability,
 // and vice versa.
-func resourceHasMutationShared(r spec.Resource, sharedGETPaths map[string]bool) bool {
+func resourceHasMutation(r spec.Resource) bool {
 	for name, endpoint := range r.Endpoints {
-		if endpointIsWriteCommandShared(endpoint, name, sharedGETPaths) {
+		if endpointIsWriteCommand(endpoint, name) {
 			return true
 		}
 	}
@@ -3330,8 +3385,6 @@ func (g *Generator) buildDomainContext() DomainContext {
 		for _, sr := range g.profile.SyncableResources {
 			syncSet[sr.Name] = true
 		}
-		sharedGETPaths := sharedGETRPCPaths(g.Spec.Resources)
-
 		// addResourceSummaries emits one ResourceSummary for the resource named
 		// `name` (dotted path for sub-resources, e.g. "projects.issues") and
 		// then recurses into its sub-resources. syncable/searchable are looked
@@ -3345,7 +3398,7 @@ func (g *Generator) buildDomainContext() DomainContext {
 				Description: naming.OneLine(r.Description),
 				Syncable:    syncSet[name],
 				Searchable:  len(g.profile.SearchableFields[name]) > 0,
-				Writable:    resourceHasMutationShared(r, sharedGETPaths),
+				Writable:    resourceHasMutation(r),
 			}
 			for eName := range r.Endpoints {
 				rs.Endpoints = append(rs.Endpoints, eName)
@@ -4985,7 +5038,7 @@ func (g *Generator) renderResourceCommands(promotedResourceNames map[string]bool
 				IsAsync:            isAsync,
 				Async:              asyncInfo,
 				PageSize:           g.paginationPageSizeForEndpoint(endpoint),
-				IsReadOnly:         endpointIsReadCommandShared(endpoint, eName, sharedGETRPCPaths(g.Spec.Resources)),
+				IsReadOnly:         endpointIsReadCommand(endpoint, eName),
 				RenamedPathAliases: renamedPathAliases(name, eName, resource),
 				APISpec:            g.Spec,
 			}
@@ -5054,7 +5107,7 @@ func (g *Generator) renderResourceCommands(promotedResourceNames map[string]bool
 					IsAsync:       isAsync,
 					Async:         asyncInfo,
 					PageSize:      g.paginationPageSizeForEndpoint(endpoint),
-					IsReadOnly:    endpointIsReadCommandShared(endpoint, eName, sharedGETRPCPaths(g.Spec.Resources)),
+					IsReadOnly:    endpointIsReadCommand(endpoint, eName),
 					APISpec:       g.Spec,
 				}
 				epPath := filepath.Join("internal", "cli", safeResourceFileStem(naming.rawStem+"_"+eName)+".go")
@@ -5844,6 +5897,51 @@ func resourceParentKeyColumnEntries(tables []TableDef, dependent []profiler.Depe
 		entries = append(entries, resourceParentKeyColumnEntry{
 			Name:   name,
 			Values: columns[name],
+		})
+	}
+	return entries
+}
+
+// injectedParentIDKeyEntries lists JSON and typed columns dependent sync
+// writes as a parent reference. Native *_id fields (external_id) are absent
+// so a string that collides with another row's legacy %v form stays put.
+func injectedParentIDKeyEntries(dependent []profiler.DependentResource) []resourceParentKeyColumnEntry {
+	columns := make(map[string][]string)
+	add := func(resource, column string) {
+		if resource == "" || column == "" || column == "id" || column == "bare_id" {
+			return
+		}
+		if slices.Contains(columns[resource], column) {
+			return
+		}
+		columns[resource] = append(columns[resource], column)
+	}
+	for _, dep := range dependent {
+		add(dep.Name, "parent_id")
+		if dep.ParentResource != "" {
+			add(dep.Name, parentFKColumnName(dep.ParentResource))
+		}
+		add(dep.Name, dep.ParentScopeColumn)
+		add(dep.Name, dep.ParentIDParam)
+		for _, param := range dep.PathParams {
+			add(dep.Name, param.Param)
+			add(dep.Name, param.Field)
+		}
+	}
+
+	names := make([]string, 0, len(columns))
+	for name := range columns {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	entries := make([]resourceParentKeyColumnEntry, 0, len(names))
+	for _, name := range names {
+		values := columns[name]
+		sort.Strings(values)
+		entries = append(entries, resourceParentKeyColumnEntry{
+			Name:   name,
+			Values: values,
 		})
 	}
 	return entries
@@ -6782,7 +6880,7 @@ func (g *Generator) renderPromotedCommandFiles(promotedCommands []PromotedComman
 			PageSize:          g.paginationPageSizeForEndpoint(pc.Endpoint),
 			Resource:          resource,
 			FuncPrefix:        pc.ResourceName,
-			IsReadOnly:        endpointIsReadCommandShared(pc.Endpoint, pc.EndpointName, sharedGETRPCPaths(g.Spec.Resources)),
+			IsReadOnly:        endpointIsReadCommand(pc.Endpoint, pc.EndpointName),
 			NovelChildren:     novelChildrenByParent[toKebab(pc.PromotedName)],
 			APISpec:           g.Spec,
 		}
@@ -9044,11 +9142,37 @@ func renderBodyMap(b *strings.Builder, body []spec.Param, depth int, indent, map
 }
 
 func renderBodyMapMode(b *strings.Builder, body []spec.Param, depth int, indent, mapVar, identPrefix, flagPrefix string, parentSupplied bool) {
+	renderBodyMapModeChanged(b, body, depth, indent, mapVar, identPrefix, flagPrefix, "", parentSupplied, false)
+}
+
+// changedOnly merges explicitly set flags onto an existing JSON object.
+// Unset flags, including non-zero defaults, must not add keys. Expanded
+// objects deep-merge; a JSON object flag stays one atomic value.
+func renderBodyMapModeChanged(b *strings.Builder, body []spec.Param, depth int, indent, mapVar, identPrefix, flagPrefix, keyPath string, parentSupplied, changedOnly bool) {
 	for _, p := range body {
 		id := paramIdent(p)
 		ident := identPrefix + toCamel(id)
 		flag := joinFlag(flagPrefix, publicFlagName(p))
 		if p.Type == "object" && len(p.Fields) > 0 && depth+1 < maxBodyFlagDepth {
+			childPath := p.BodyWireName()
+			if keyPath != "" {
+				childPath = keyPath + "." + childPath
+			}
+			if changedOnly {
+				activation := bodyFieldsChangedOnlyExpr(p.Fields, depth+1, flag, ident)
+				if activation == "" {
+					continue
+				}
+				childVar := "stdinChild" + ident
+				fmt.Fprintf(b, "%sif %s {\n", indent, activation)
+				fmt.Fprintf(b, "%s\t%s, stdinErr := stdinBodyChild(%s, %q, %q)\n", indent, childVar, mapVar, p.BodyWireName(), childPath)
+				fmt.Fprintf(b, "%s\tif stdinErr != nil {\n", indent)
+				fmt.Fprintf(b, "%s\t\treturn stdinErr\n", indent)
+				fmt.Fprintf(b, "%s\t}\n", indent)
+				renderBodyMapModeChanged(b, p.Fields, depth+1, indent+"\t", childVar, ident, flag, childPath, false, true)
+				fmt.Fprintf(b, "%s}\n", indent)
+				continue
+			}
 			if !p.Required && optionalObjectDefersUntilSupplied(p.Fields, depth+1) {
 				renderSuppliedOptionalObject(b, p, depth, indent, mapVar, identPrefix, flagPrefix)
 				continue
@@ -9070,34 +9194,46 @@ func renderBodyMapMode(b *strings.Builder, body []spec.Param, depth int, indent,
 		forceScalar := parentSupplied && bodyScalarRequiredDefault(p)
 		_, forceEmpty := emptyContainerBodyDefault(p)
 		forceEmpty = parentSupplied && forceEmpty
+		if changedOnly {
+			forceScalar = false
+			forceEmpty = false
+		}
+		leafPresence := bodyLeafPresenceExpr(p, ident, flag)
+		if changedOnly {
+			leafPresence = bodyFlagChangedExpr(p, flag)
+		}
 		if forceScalar && !bodyLeafDecodesJSON(p) {
-			fmt.Fprintf(b, "%s%s[%q] = body%s\n", indent, mapVar, p.BodyWireName(), ident)
+			writeBodyAssign(b, indent, mapVar, p.BodyWireName(), keyPath, flag, "body"+ident, changedOnly)
 			continue
 		}
 		if isStringCSVArrayParam(p) {
-			fmt.Fprintf(b, "%sif cmd.Flags().Changed(%q) {\n", indent, flag)
+			csvGuard := fmt.Sprintf("cmd.Flags().Changed(%q)", flag)
+			if changedOnly {
+				csvGuard = bodyFlagChangedExpr(p, flag)
+			}
+			fmt.Fprintf(b, "%sif %s {\n", indent, csvGuard)
 			if strings.EqualFold(strings.TrimSpace(p.ItemType), "object") {
-				fmt.Fprintf(b, "%s\t%s[%q] = %s\n", indent, mapVar, p.BodyWireName(), csvArrayValueExpr(p, "body"+ident))
+				writeBodyAssign(b, indent+"\t", mapVar, p.BodyWireName(), keyPath, flag, csvArrayValueExpr(p, "body"+ident), changedOnly)
 			} else {
 				fmt.Fprintf(b, "%s\tparsed%s, parseErr := %s\n", indent, ident, csvArrayValueExpr(p, "body"+ident))
 				fmt.Fprintf(b, "%s\tif parseErr != nil {\n", indent)
 				fmt.Fprintf(b, "%s\t\treturn fmt.Errorf(\"parsing --%s list: %%w\", parseErr)\n", indent, flag)
 				fmt.Fprintf(b, "%s\t}\n", indent)
-				fmt.Fprintf(b, "%s\t%s[%q] = parsed%s\n", indent, mapVar, p.BodyWireName(), ident)
+				writeBodyAssign(b, indent+"\t", mapVar, p.BodyWireName(), keyPath, flag, "parsed"+ident, changedOnly)
 			}
 			fmt.Fprintf(b, "%s}\n", indent)
 			continue
 		}
 		if isJSONOrScalarParam(p) {
-			renderBodyLeafBlock(b, indent, bodyLeafPresenceExpr(p, ident, flag), !forceScalar && !forceEmpty, func(in string) {
+			renderBodyLeafBlock(b, indent, leafPresence, !forceScalar && !forceEmpty, func(in string) {
 				fmt.Fprintf(b, "%sif looksLikeJSONComposite(body%s) {\n", in, ident)
 				fmt.Fprintf(b, "%s\tvar parsed%s any\n", in, ident)
 				fmt.Fprintf(b, "%s\tif err := json.Unmarshal([]byte(body%s), &parsed%s); err != nil {\n", in, ident, ident)
 				fmt.Fprintf(b, "%s\t\treturn fmt.Errorf(\"parsing --%s JSON: %%w\", err)\n", in, flag)
 				fmt.Fprintf(b, "%s\t}\n", in)
-				fmt.Fprintf(b, "%s\t%s[%q] = parsed%s\n", in, mapVar, p.BodyWireName(), ident)
+				writeBodyAssign(b, in+"\t", mapVar, p.BodyWireName(), keyPath, flag, "parsed"+ident, changedOnly)
 				fmt.Fprintf(b, "%s} else {\n", in)
-				fmt.Fprintf(b, "%s\t%s[%q] = body%s\n", in, mapVar, p.BodyWireName(), ident)
+				writeBodyAssign(b, in+"\t", mapVar, p.BodyWireName(), keyPath, flag, "body"+ident, changedOnly)
 				fmt.Fprintf(b, "%s}\n", in)
 			})
 			continue
@@ -9119,7 +9255,7 @@ func renderBodyMapMode(b *strings.Builder, body []spec.Param, depth int, indent,
 			if isEncodedJSONStringParam(p) {
 				rhs = "body" + ident
 			}
-			renderBodyLeafBlock(b, indent, bodyLeafPresenceExpr(p, ident, flag), !forceScalar && !forceEmpty, func(in string) {
+			renderBodyLeafBlock(b, indent, leafPresence, !forceScalar && !forceEmpty, func(in string) {
 				fmt.Fprintf(b, "%svar parsed%s any\n", in, ident)
 				fmt.Fprintf(b, "%sif err := json.Unmarshal([]byte(body%s), &parsed%s); err != nil {\n", in, ident, ident)
 				fmt.Fprintf(b, "%s\treturn fmt.Errorf(\"parsing --%s JSON: %%w\", err)\n", in, flag)
@@ -9139,7 +9275,7 @@ func renderBodyMapMode(b *strings.Builder, body []spec.Param, depth int, indent,
 						renderRequiredJSONObjectChecks(b, p.Fields, in, valueVar, flag, ident, "")
 					}
 				}
-				fmt.Fprintf(b, "%s%s[%q] = %s\n", in, mapVar, p.BodyWireName(), emitted)
+				writeBodyAssign(b, in, mapVar, p.BodyWireName(), keyPath, flag, emitted, changedOnly)
 			})
 			continue
 		}
@@ -9153,20 +9289,20 @@ func renderBodyMapMode(b *strings.Builder, body []spec.Param, depth int, indent,
 			// false" from "user did not touch the flag" and is correct
 			// for POST, PUT, and PATCH. Internal YAML specs use "boolean";
 			// the OpenAPI parser normalizes to "bool".
-			fmt.Fprintf(b, "%sif %s {\n", indent, bodyLeafPresenceExpr(p, ident, flag))
-			fmt.Fprintf(b, "%s\t%s[%q] = body%s\n", indent, mapVar, p.BodyWireName(), ident)
+			fmt.Fprintf(b, "%sif %s {\n", indent, leafPresence)
+			writeBodyAssign(b, indent+"\t", mapVar, p.BodyWireName(), keyPath, flag, "body"+ident, changedOnly)
 			fmt.Fprintf(b, "%s}\n", indent)
 			continue
 		}
-		fmt.Fprintf(b, "%sif %s {\n", indent, bodyLeafPresenceExpr(p, ident, flag))
+		fmt.Fprintf(b, "%sif %s {\n", indent, leafPresence)
 		if isStringBackedBoolParam(p) {
 			fmt.Fprintf(b, "%s\tparsed%s, err := strconv.ParseBool(body%s)\n", indent, ident, ident)
 			fmt.Fprintf(b, "%s\tif err != nil {\n", indent)
 			fmt.Fprintf(b, "%s\t\treturn fmt.Errorf(\"parsing --%s as bool: %%w\", err)\n", indent, flag)
 			fmt.Fprintf(b, "%s\t}\n", indent)
-			fmt.Fprintf(b, "%s\t%s[%q] = parsed%s\n", indent, mapVar, p.BodyWireName(), ident)
+			writeBodyAssign(b, indent+"\t", mapVar, p.BodyWireName(), keyPath, flag, "parsed"+ident, changedOnly)
 		} else {
-			fmt.Fprintf(b, "%s\t%s[%q] = body%s\n", indent, mapVar, p.BodyWireName(), ident)
+			writeBodyAssign(b, indent+"\t", mapVar, p.BodyWireName(), keyPath, flag, "body"+ident, changedOnly)
 		}
 		fmt.Fprintf(b, "%s}\n", indent)
 	}
