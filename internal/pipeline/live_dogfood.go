@@ -4567,6 +4567,10 @@ func writeLiveDogfoodAcceptanceAndMirror(opts LiveDogfoodOptions, path string, m
 		return err
 	}
 	if err := mirrorLiveDogfoodAcceptanceToRunstate(opts, path, marker); err != nil {
+		// A shadowed skip leaves the run's promotion gate on the old verdict.
+		if marker.Status == "skip" {
+			return fmt.Errorf("mirroring phase5 skip to runstate proofs: %w", err)
+		}
 		fmt.Fprintf(os.Stderr, "warning: could not mirror phase5 marker into runstate proofs: %v\n", err)
 	}
 	return nil
@@ -4609,6 +4613,11 @@ func writeLiveDogfoodMarkerFile(path string, marker Phase5GateMarker) error {
 	}
 	if err := os.WriteFile(path, data, 0o644); err != nil {
 		return fmt.Errorf("writing phase5 marker: %w", err)
+	}
+	// The gate reads acceptance first. Retire a prior failure only after
+	// writing its replacement, for both the requested path and its mirror.
+	if marker.Status == "skip" && filepath.Base(path) == Phase5SkipFilename {
+		return removeShadowedPhase5Acceptance(path)
 	}
 	return nil
 }

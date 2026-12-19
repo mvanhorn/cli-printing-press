@@ -62,8 +62,8 @@ var printingPressReceiptPhases = []string{
 // re-approval, the shipcheck hold and the dogfood hold jump straight to
 // promote-and-archive, a local code review that uncovers a scope change returns
 // to the absorb gate, and the promote gate backtracks to dogfood when an
-// acceptance marker is missing. Every other handoff stays on the canonical
-// linear order.
+// acceptance marker is missing. A recovered polish retry returns to the
+// promote gate before offering next steps again.
 //
 // A rework edge implies a return edge to its origin, unless the canonical next
 // already provides one, and the return is bound to the recorded origin: a phase
@@ -85,6 +85,7 @@ var printingPressAlternateNext = map[string][]string{
 	"17-local-code-review":     {"08-ecosystem-absorb-gate"},
 	"18-dogfood-testing":       {"20-promote-and-archive"},
 	"20-promote-and-archive":   {"18-dogfood-testing"},
+	"21-next-steps":            {"20-promote-and-archive"},
 }
 
 // printingPressReturnBoundPhases names the phases whose alternate handoffs are
@@ -97,10 +98,9 @@ var printingPressAlternateNext = map[string][]string{
 //
 // The other alternate edges mean something else and stay unbound: 08 and 09 into
 // the sniff gates order rework, 11 and 17 into 08 jump back to replay forward,
-// 12 into 20 and 18 into 20 are forward hold jumps, and 20 into 18 is a
-// missing-marker backtrack that validateHoldBacktrack refuses after a 12→20
-// hold. Binding 11/17/12 would demand, say, that the absorb gate entered from
-// the local code review complete back to that review.
+// 12 and 18 into 20 archive holds, and 21 into 20 retries promotion.
+// A 20 into 18 backtrack is for missing acceptance. validateHoldBacktrack
+// refuses it after a 12→20 hold.
 var printingPressReturnBoundPhases = []string{"06-browser-sniff-gate"}
 
 // PrintingPressReceiptPhases returns the canonical phase order the state machine
