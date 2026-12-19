@@ -12,7 +12,7 @@ After archiving, offer the user the next action. The menu shape is determined by
 
 ### Gate
 
-Use the most recent shipcheck verdict:
+After a successful retry promotion, use the new polish result. For other runs, use the latest shipcheck verdict.
 - if [Phase 5](18-dogfood-testing.md) reran shipcheck after a live-smoke fix, use that rerun verdict
 - otherwise use the [Phase 4](12-shipcheck.md) verdict
 - if [Phase 5.5](19-polish.md) polish downgraded the verdict (`ship_recommendation: hold`), use the downgraded verdict
@@ -172,12 +172,42 @@ printing_press_bin: <captured PRINTING_PRESS_BIN>"
 )
 ```
 
-Three reasons for this exact form, all mirroring [Phase 5.5](19-polish.md):
+This invocation mirrors [Phase 5.5](19-polish.md).
 
 1. **Pass `$CLI_WORK_DIR` (absolute path), not the slug.** Hold runs leave the CLI in the working directory because [Phase 5.6](20-promote-and-archive.md) did not promote — `$PRESS_LIBRARY/<slug>/` either does not exist or holds a stale prior run, and a slug-form invocation would polish that stale copy.
 2. **Use the Skill tool (forked context), not the `/printing-press-polish` slash command.** This matches [Phase 5.5](19-polish.md)'s invocation pattern — same shape, same expectations. Slash-command invocations auto-enable polish's standalone mode (Publish Offer fires); the Skill tool form defers to the parent unless `--standalone` is passed explicitly. Main SKILL owns the menu on this path.
 3. **Do not include `--standalone` in `args`.** The flag is what polish gates its Publish Offer on (see polish SKILL.md "Publish Offer"). On the hold path the CLI has not been promoted; firing the offer would open a public PR for an un-promoted, un-shipped working copy.
 4. **Pass `printing_press_bin`.** Use the absolute path captured by the parent setup preflight so this forked polish pass cannot downgrade the CLI by resolving an older global binary.
+
+Retry only for a new `ship_recommendation` of `ship` or `ship-with-gaps`. Otherwise show the hold menu again without looping polish.
+
+The hold released the build lock. Reacquire it **after** polish returns (polish refuses a fresh lock). If blocked, stop without forcing or releasing the lock.
+
+```bash
+"$PRINTING_PRESS_BIN" lock acquire --cli <api>-pp-cli --scope "$PRESS_SCOPE" || exit 1
+unset RETRY_PROOF
+```
+
+Run these checks on `$CLI_WORK_DIR` with `$PRINTING_PRESS_BIN`. Stay in this phase and skip the linked phases' handoffs and lock releases.
+
+1. If [shipcheck](12-shipcheck.md) held or polish changed sources, rerun shipcheck and require a shipping verdict.
+2. Run [Phase 5 Steps 1–4](18-dogfood-testing.md). Set `RETRY_PROOF` only to the **fresh** `$PROOFS_DIR/phase5-acceptance.json` from `dogfood --live --write-acceptance` or an eligible `$PROOFS_DIR/phase5-skip.json` from the runner or `dogfood --write-skip`. Never reuse a marker from before polish.
+
+On failure, report the unresolved step and leave `RETRY_PROOF` unset. On success, save the [polish result](19-polish.md). In either case check lock ownership again, since another scope can reclaim a stale lock during testing.
+
+```bash
+"$PRINTING_PRESS_BIN" lock status --cli <api>-pp-cli --json |
+  jq -e --arg scope "$PRESS_SCOPE" '.held and .scope == $scope' >/dev/null || exit 1
+if [ -z "${RETRY_PROOF:-}" ] ||
+   ! jq -e --arg run "$RUN_ID" '.run_id == $run and (.status == "pass" or .status == "skip")' "$RETRY_PROOF" >/dev/null ||
+   ! "$PRINTING_PRESS_BIN" phase-receipt complete --file "$PHASE_RECEIPT_LOG" --run-id "$RUN_ID" --phase "21-next-steps" --next "20-promote-and-archive" --evidence "$RETRY_PROOF" --note "polish retry <ship or ship-with-gaps>"; then
+  "$PRINTING_PRESS_BIN" lock release --cli <api>-pp-cli
+  echo "Still on hold. Check Phase 5 evidence and the retry handoff." >&2
+  exit 1
+fi
+```
+
+Follow the handoff to [Phase 5.6](20-promote-and-archive.md) with the recovered verdict and lock. It owns the reprint dry run, promotion and archive. Show the ship menu only after successful promotion.
 
 #### If "Add to blocked-API journal"
 
@@ -193,18 +223,6 @@ Pass the journal fields from the current run context:
 - `permanent`: `true` only when the API is fundamentally incompatible with a replayable printed CLI, such as a resident-browser-only product surface with no API or stable replayable HTTP path. Use `false` for machine gaps that could be fixed.
 
 If the current hold also warrants a retro, tell the user after the journal PR opens that a retro is still useful for the machine-level fix. Do not run retro automatically from this branch; the user chose the journal action.
-
-After polish returns, parse the result block and act on the new `ship_recommendation`:
-
-- **Polish landed on `ship` or `ship-with-gaps`** — the verdict transitioned out of hold. The working copy is still un-promoted; the library is stale. Run promote, then route to the ship-path menu (above):
-
-  ```bash
-  "$PRINTING_PRESS_BIN" lock promote --cli <api>-pp-cli --dir "$CLI_WORK_DIR"
-  ```
-
-  Then re-enter the ship-path menu using polish's new result block. Skip the [Phase 5.6](20-promote-and-archive.md) acceptance-gate JSON check — that gate was already satisfied when this run originally reached [Phase 5.6](20-promote-and-archive.md), and polish does not regenerate it.
-
-- **Polish still on `hold`** — re-show this hold-path menu so the user can pick again. Do not loop polish automatically; the user may want retro or to give up after a failed retry.
 
 #### If "Done for now"
 
@@ -253,8 +271,7 @@ Success is:
 - one or two fix loops, not a maze of re-entry phases
 - a CLI that is plausibly shippable today, not a perfect design memo
 
-After presenting and recording the user's next-step choice, close the disposable
-phase ledger:
+Close the disposable phase ledger only for a final choice that did not hand off to Phase 5.6.
 
 ```bash
 "$PRINTING_PRESS_BIN" phase-receipt complete --file "$PHASE_RECEIPT_LOG" --run-id "$RUN_ID" --phase "21-next-steps" --note "<chosen next step>"

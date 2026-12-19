@@ -336,6 +336,26 @@ func TestPhaseReceiptsAllowDogfoodHoldHandoff(t *testing.T) {
 	assert.Equal(t, "21-next-steps", archived.Next)
 }
 
+func TestPhaseReceiptsReturnRecoveredHoldToPromote(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "phase-receipts.jsonl")
+	orderReworkInto(t, path, "21-next-steps", phasePromoteAndArchive)
+
+	// A second visit to promotion must return to the menu before it can close.
+	archived, recorded, err := CompletePhase(receiptOptions(t, path, phasePromoteAndArchive), false)
+	require.NoError(t, err)
+	require.True(t, recorded)
+	require.Equal(t, "21-next-steps", archived.Next)
+
+	menu := receiptOptions(t, path, archived.Next)
+	_, _, err = EnterPhase(menu)
+	require.NoError(t, err)
+	done, _, err := CompletePhase(menu, false)
+	require.NoError(t, err)
+	assert.Equal(t, "done", done.Next)
+}
+
 func TestPhaseReceiptsRejectNextStepsHandoffToDogfood(t *testing.T) {
 	t.Parallel()
 

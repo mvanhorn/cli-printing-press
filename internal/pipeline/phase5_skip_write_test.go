@@ -917,19 +917,26 @@ func TestWritePhase5SkipMarkerReportsShadowedAcceptanceRemovalFailure(t *testing
 	t.Setenv("WIDGET_API_KEY", "")
 	manifest := phase5SkipManifest("api_key")
 	dir := writePhase5SkipTree(t, manifest, nil)
+	state := NewStateWithRun(manifest.APIName, dir, manifest.RunID, "test-scope")
+	require.NoError(t, state.Save())
 	skipPath := phase5SkipPath(dir, manifest.RunID)
-	acceptance := filepath.Join(filepath.Dir(skipPath), Phase5AcceptanceFilename)
-	require.NoError(t, os.MkdirAll(acceptance, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(acceptance, "keep"), []byte("x"), 0o644))
 
-	_, err := WritePhase5SkipMarker(Phase5SkipWriteOptions{
-		CLIDir: dir,
-		Path:   skipPath,
-		Reason: phase5SkipReasonAuthRequiredNoCredential,
-	})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "removing shadowed")
-	assert.Contains(t, err.Error(), Phase5AcceptanceFilename)
+	for name, proofs := range map[string]string{"requested": filepath.Dir(skipPath), "mirrored": state.ProofsDir()} {
+		t.Run(name, func(t *testing.T) {
+			acceptance := filepath.Join(proofs, Phase5AcceptanceFilename)
+			require.NoError(t, os.MkdirAll(acceptance, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(acceptance, "keep"), []byte("x"), 0o644))
+			t.Cleanup(func() { require.NoError(t, os.RemoveAll(acceptance)) })
+
+			_, err := WritePhase5SkipMarker(Phase5SkipWriteOptions{
+				CLIDir: dir,
+				Path:   skipPath,
+				Reason: phase5SkipReasonAuthRequiredNoCredential,
+			})
+			require.ErrorContains(t, err, "removing shadowed")
+			assert.ErrorContains(t, err, Phase5AcceptanceFilename)
+		})
+	}
 }
 
 func TestHandWrittenPhase5SkipWithoutFingerprintRejected(t *testing.T) {

@@ -103,12 +103,14 @@ func TestSkillSetupBlocksMatchWorkspaceContract(t *testing.T) {
 	}
 }
 
+const setupBinaryFloor = "4.36.3"
+
 func TestPrintingPressSetupContractRebuildsStaleRepoLocalBinary(t *testing.T) {
 	t.Parallel()
 
-	output, goLog := runPrintingPressSetupContract(t, "4.35.3", "4.35.4")
+	output, goLog := runPrintingPressSetupContract(t, "4.36.2", setupBinaryFloor)
 
-	assert.Contains(t, output, "[local-binary-stale] local build v4.35.3 is older than source v4.35.4")
+	assert.Contains(t, output, "[local-binary-stale] local build v4.36.2 is older than source v"+setupBinaryFloor)
 	assert.Contains(t, output, "[local-binary-rebuilt] rebuilt")
 	assert.Contains(t, output, "PRINTING_PRESS_BIN=")
 	assert.Contains(t, goLog, "build -o ./cli-printing-press ./cmd/cli-printing-press")
@@ -117,7 +119,7 @@ func TestPrintingPressSetupContractRebuildsStaleRepoLocalBinary(t *testing.T) {
 func TestPrintingPressSetupContractLeavesFreshRepoLocalBinaryAlone(t *testing.T) {
 	t.Parallel()
 
-	output, goLog := runPrintingPressSetupContract(t, "4.35.4", "4.35.4")
+	output, goLog := runPrintingPressSetupContract(t, setupBinaryFloor, setupBinaryFloor)
 
 	assert.NotContains(t, output, "[local-binary-stale]")
 	assert.NotContains(t, output, "[local-binary-rebuilt]")
@@ -128,7 +130,7 @@ func TestPrintingPressSetupContractLeavesFreshRepoLocalBinaryAlone(t *testing.T)
 func TestPrintingPressSetupContractEmitsSkillStaleWhenSkillBelowBinaryFloor(t *testing.T) {
 	t.Parallel()
 
-	output, _, err := runPrintingPressSetupContractWithSkillFloor(t, "4.35.4", "4.35.4", "9.0.0")
+	output, _, err := runPrintingPressSetupContractWithSkillFloor(t, setupBinaryFloor, setupBinaryFloor, "9.0.0")
 	require.Error(t, err, "skill-stale must fail the setup contract; err=%v output=%q", err, output)
 
 	assert.Contains(t, output, "[skill-stale] printing-press skill v")
@@ -141,7 +143,7 @@ func TestPrintingPressSetupContractEmitsSkillStaleWhenSkillBelowBinaryFloor(t *t
 func TestPrintingPressSetupContractOmitsSkillStaleWhenSkillMeetsBinaryFloor(t *testing.T) {
 	t.Parallel()
 
-	output, _, err := runPrintingPressSetupContractWithSkillFloor(t, "4.35.4", "4.35.4", "3.0.0")
+	output, _, err := runPrintingPressSetupContractWithSkillFloor(t, setupBinaryFloor, setupBinaryFloor, "3.0.0")
 	require.NoError(t, err, output)
 
 	assert.NotContains(t, output, "[skill-stale]")
@@ -152,12 +154,12 @@ func TestPrintingPressSetupContractOmitsSkillStaleWhenSkillMeetsBinaryFloor(t *t
 func TestPrintingPressSetupContractStopsBelowMinBinaryDespiteFreshCache(t *testing.T) {
 	t.Parallel()
 
-	output, netLog, err := runPrintingPressStandaloneContract(t, "4.35.1")
+	output, netLog, err := runPrintingPressStandaloneContract(t, "4.36.2")
 	require.Error(t, err, output)
 
-	assert.Contains(t, output, "[binary-below-min] cli-printing-press binary v4.35.1 is older than the minimum required v4.35.4")
-	assert.Contains(t, output, "PRESS_BINARY_INSTALLED=4.35.1")
-	assert.Contains(t, output, "PRESS_BINARY_REQUIRED=4.35.4")
+	assert.Contains(t, output, "[binary-below-min] cli-printing-press binary v4.36.2 is older than the minimum required v"+setupBinaryFloor)
+	assert.Contains(t, output, "PRESS_BINARY_INSTALLED=4.36.2")
+	assert.Contains(t, output, "PRESS_BINARY_REQUIRED="+setupBinaryFloor)
 	assert.NotContains(t, output, "[upgrade-available]")
 	assert.NotContains(t, output, "[upgrade-required]")
 	assert.NotContains(t, output, "[browser-tools-missing]")
@@ -168,7 +170,7 @@ func TestPrintingPressSetupContractStopsBelowMinBinaryDespiteFreshCache(t *testi
 func TestPrintingPressSetupContractAllowsCurrentBinaryWithoutNetwork(t *testing.T) {
 	t.Parallel()
 
-	output, netLog, err := runPrintingPressStandaloneContract(t, "4.35.4")
+	output, netLog, err := runPrintingPressStandaloneContract(t, setupBinaryFloor)
 	require.NoError(t, err, output)
 
 	assert.NotContains(t, output, "[binary-below-min]")
@@ -901,6 +903,21 @@ func TestPrintingPressSkillUsesRunstateForBuilds(t *testing.T) {
 
 	// Phase 6 should still reference $PRESS_LIBRARY (reads from promoted location, slug-keyed).
 	assert.Contains(t, skill, `$PRESS_LIBRARY/<api>`)
+}
+
+func TestPrintingPressSkillPolishRetryUsesPromotionGates(t *testing.T) {
+	t.Parallel()
+
+	steps := readContractFile(t, filepath.Join("..", "..", "skills", "printing-press", "phases", "21-next-steps.md"))
+	// An inline swap anywhere in this phase bypasses the reprint dry run.
+	assert.NotContains(t, steps, "lock promote ")
+	retry := substringBetween(t, steps, `#### If "Polish to retry"`, `#### If "Add to blocked-API journal"`)
+	gates := substringBetween(t, retry, `"$PRINTING_PRESS_BIN" lock acquire --cli <api>-pp-cli --scope "$PRESS_SCOPE"`, `--next "20-promote-and-archive"`)
+	assert.Contains(t, gates, "18-dogfood-testing.md")
+	assert.Contains(t, gates, "phase5-acceptance.json")
+	assert.Contains(t, gates, "phase5-skip.json")
+	assert.Contains(t, gates, "lock status --cli <api>-pp-cli --json")
+	assert.Contains(t, retry, `--evidence "$RETRY_PROOF"`)
 }
 
 func TestPrintingPressSkillReprintPromoteRoutingHandlesRebuiltNovels(t *testing.T) {
@@ -2052,10 +2069,10 @@ func runSkillSetupContract(t *testing.T, skill setupSkill, opts setupContractOpt
 	require.NoError(t, os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.com/press\n\ngo 1.20\n"), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(repo, "internal", "version", "version.go"), []byte(`package version
 
-var Version = "4.35.4" // x-release-please-version
+var Version = "`+setupBinaryFloor+`" // x-release-please-version
 `), 0o644))
-	writeExecutable(t, filepath.Join(repo, "cli-printing-press"), versionScript("4.35.4"))
-	writeExecutable(t, filepath.Join(fakeBin, "cli-printing-press"), versionScript("4.35.4"))
+	writeExecutable(t, filepath.Join(repo, "cli-printing-press"), versionScript(setupBinaryFloor))
+	writeExecutable(t, filepath.Join(fakeBin, "cli-printing-press"), versionScript(setupBinaryFloor))
 	writeExecutable(t, filepath.Join(fakeBin, "curl"), "#!/bin/sh\nexit 1\n")
 	writeExecutable(t, filepath.Join(fakeBin, "shasum"), "#!/bin/sh\ncat >/dev/null\necho \"0123456789abcdef  -\"\n")
 	writeExecutable(t, filepath.Join(fakeBin, "df"), `#!/bin/sh
