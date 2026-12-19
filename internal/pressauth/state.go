@@ -28,6 +28,8 @@ const stateDirName = ".press-auth"
 // aesKeySize is the AES-256 key length used for state encryption.
 const aesKeySize = 32
 
+var readKey = loadKey
+
 // nonceSize is the GCM nonce length in bytes. AES-GCM requires a fresh
 // nonce per encryption; we generate 12 random bytes via crypto/rand each
 // time Save is called.
@@ -83,6 +85,9 @@ func StateDir() (string, error) {
 // hostname never contains a path separator or "..", and the joined path
 // must still resolve directly under the state directory.
 func stateFilePath(domain string) (string, error) {
+	if domain == "" {
+		return "", errors.New("empty domain")
+	}
 	if strings.ContainsRune(domain, '/') || strings.ContainsRune(domain, os.PathSeparator) || strings.Contains(domain, "..") {
 		return "", fmt.Errorf("invalid domain %q: must not contain path separators or %q", domain, "..")
 	}
@@ -109,10 +114,11 @@ func Save(s *State) error {
 		return errors.New("state has no domain")
 	}
 
-	dir, err := StateDir()
+	path, err := stateFilePath(s.Domain)
 	if err != nil {
 		return err
 	}
+	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("creating state directory: %w", err)
 	}
@@ -146,21 +152,11 @@ func Save(s *State) error {
 		return fmt.Errorf("marshaling state: %w", err)
 	}
 
-	path, err := stateFilePath(s.Domain)
-	if err != nil {
-		return err
-	}
 	return writeFileAtomic(path, data, 0o600)
 }
 
-// Load reads the state file for domain, fetches the per-domain key from the
-// macOS keychain, and decrypts cookies into the returned State. Returns
-// ErrStateNotFound when no file exists so callers can map it to the
-// "not captured" recovery message.
-func Load(domain string) (*State, error) {
-	if domain == "" {
-		return nil, errors.New("empty domain")
-	}
+// Inventory needs the stored dates without unlocking any cookies.
+func readStateFile(domain string) (*stateFile, error) {
 	path, err := stateFilePath(domain)
 	if err != nil {
 		return nil, err
@@ -175,10 +171,26 @@ func Load(domain string) (*State, error) {
 
 	var wire stateFile
 	if err := json.Unmarshal(data, &wire); err != nil {
-		return nil, fmt.Errorf("parsing state file: %w", err)
+		// Timestamp parse errors can quote the offending field verbatim.
+		return nil, errors.New("invalid state file metadata")
 	}
+	// Refresh saves the decoded state under its embedded domain.
+	if wire.Domain != domain {
+		return nil, errors.New("state file domain does not match requested domain")
+	}
+	if wire.CookiesEncrypted == "" {
+		return nil, errors.New("state file has no encrypted cookies")
+	}
+	return &wire, nil
+}
 
-	key, err := loadKey(domain)
+// Load decrypts one capture. Missing files return ErrStateNotFound without a key lookup.
+func Load(domain string) (*State, error) {
+	wire, err := readStateFile(domain)
+	if err != nil {
+		return nil, err
+	}
+	key, err := readKey(domain)
 	if err != nil {
 		return nil, fmt.Errorf("loading encryption key: %w", err)
 	}
@@ -241,7 +253,7 @@ func validateKeySize(domain string, key []byte) error {
 }
 
 func getOrCreateKey(domain string) ([]byte, error) {
-	key, err := loadKey(domain)
+	key, err := readKey(domain)
 	if err == nil {
 		if err := validateKeySize(domain, key); err != nil {
 			return nil, err

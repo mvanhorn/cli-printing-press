@@ -19,13 +19,12 @@ func intentIsReadOnly(api *spec.APISpec, intent spec.Intent) bool {
 	if len(intent.Steps) == 0 {
 		return false
 	}
-	shared := sharedGETRPCPaths(api.Resources)
 	for _, step := range intent.Steps {
 		ep, ok := lookupEndpointForTemplate(api, step.Endpoint)
 		if !ok {
 			return false
 		}
-		if !endpointIsReadCommandShared(ep.Endpoint, intentStepOpName(step.Endpoint), shared) {
+		if !endpointIsReadCommand(ep.Endpoint, intentStepOpName(step.Endpoint)) {
 			return false
 		}
 	}
@@ -74,7 +73,6 @@ func intentDestructiveHint(api *spec.APISpec, intent spec.Intent) mcpHint {
 	if api == nil {
 		return mcpHint{}
 	}
-	shared := sharedGETRPCPaths(api.Resources)
 	sawWrite := false
 	allExplicitAdditive := true
 	for _, step := range intent.Steps {
@@ -84,7 +82,7 @@ func intentDestructiveHint(api *spec.APISpec, intent spec.Intent) mcpHint {
 			allExplicitAdditive = false
 			continue
 		}
-		if endpointIsReadCommandShared(ep.Endpoint, intentStepOpName(step.Endpoint), shared) {
+		if endpointIsReadCommand(ep.Endpoint, intentStepOpName(step.Endpoint)) {
 			continue
 		}
 		sawWrite = true
