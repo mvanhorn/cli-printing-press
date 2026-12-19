@@ -290,8 +290,8 @@ func TestIsMCPExecutionReadOnly(t *testing.T) {
 		return err
 	}
 	mainSrc := strings.Replace(string(mainData),
-		"\t\thttpSrv := newMCPHTTPServer(bindAddr, requireBearerAuthWithOrigins(token, allowedOrigins, inner))",
-		"\t\thttpSrv := &http.Server{\n\t\t\tAddr:              bindAddr,\n\t\t\tHandler:           requireBearerAuthWithOrigins(token, allowedOrigins, inner),\n\t\t\tReadHeaderTimeout: 10 * time.Second,\n\t\t\tReadTimeout:       30 * time.Second,\n\t\t\tWriteTimeout:      30 * time.Second,\n\t\t\tIdleTimeout:       120 * time.Second,\n\t\t}",
+		"\t\thttpSrv := newMCPHTTPServer(bindAddr, newMCPHTTPHandler(s, token, allowedOrigins, allowedHosts))",
+		"\t\thttpSrv := &http.Server{\n\t\t\tAddr:              bindAddr,\n\t\t\tHandler:           newMCPHTTPHandler(s, token, allowedOrigins, allowedHosts),\n\t\t\tReadHeaderTimeout: 10 * time.Second,\n\t\t\tReadTimeout:       30 * time.Second,\n\t\t\tWriteTimeout:      30 * time.Second,\n\t\t\tIdleTimeout:       120 * time.Second,\n\t\t}",
 		1)
 	if mainSrc == string(mainData) {
 		return errPlant("main.go HTTP timeouts")
@@ -568,7 +568,7 @@ func TestSyncPreservesAssignedHTTPTimeout(t *testing.T) {
 	mainPath := filepath.Join(cliDir, "cmd", "handmcp-pp-mcp", "main.go")
 	mainData, err := os.ReadFile(mainPath)
 	require.NoError(t, err)
-	const anchor = "httpSrv := newMCPHTTPServer(bindAddr, requireBearerAuthWithOrigins(token, allowedOrigins, inner))"
+	const anchor = "httpSrv := newMCPHTTPServer(bindAddr, newMCPHTTPHandler(s, token, allowedOrigins, allowedHosts))"
 	const assignment = anchor + "\n\thttpSrv.ReadTimeout = 30 * time.Second"
 	planted := strings.Replace(string(mainData), anchor, assignment, 1)
 	require.NotEqual(t, string(mainData), planted)
@@ -652,10 +652,23 @@ func requireBearerAuthWithLimits(expected string, next http.Handler, maxBytes in
 			want: false,
 		},
 		{
-			name: "origin helpers",
+			name: "origin helpers without host allowlist",
 			src: `package main
 func requireBearerAuthWithOrigins(expected string, allowed map[string]struct{}, next http.Handler) {}
 func requireBearerAuthWithLimits(expected string, allowed map[string]struct{}, next http.Handler, maxBytes int64, readTimeout time.Duration) {}
+`,
+			want: false,
+		},
+		{
+			name: "origin and host allowlist helpers",
+			src: `package main
+const httpAllowedHostsEnvVar = "X_MCP_HTTP_ALLOWED_HOSTS"
+func requireBearerAuthWithOrigins(expected string, allowed map[string]struct{}, next http.Handler) {}
+func requireBearerAuthWithLimits(expected string, allowed map[string]struct{}, next http.Handler, maxBytes int64, readTimeout time.Duration) {}
+func newMCPHTTPHandler(s *server.MCPServer, token string, allowedOrigins, allowedHosts map[string]struct{}) {}
+func httpHostPermitted(raw string, allowed map[string]struct{}) {}
+func parseAllowedHostList(raw string) {}
+func loadAllowedHTTPHosts() {}
 `,
 			want: true,
 		},
@@ -822,8 +835,13 @@ func plantPreOriginCustomizedHTTPEntrypoint(cliDir string) error {
 			"allowed-origin load",
 		},
 		{
-			"\t\thttpSrv := newMCPHTTPServer(bindAddr, requireBearerAuthWithOrigins(token, allowedOrigins, inner))",
-			"\t\thttpSrv := newMCPHTTPServer(bindAddr, requireBearerAuth(token, inner))\n\t\thttpSrv.ReadTimeout = 45 * time.Second",
+			"\t\tallowedHosts, err := loadAllowedHTTPHosts()\n\t\tif err != nil {\n\t\t\tfmt.Fprintf(os.Stderr, \"MCP server error: %v\\n\", err)\n\t\t\tos.Exit(1)\n\t\t}\n",
+			"",
+			"allowed-host load",
+		},
+		{
+			"\t\thttpSrv := newMCPHTTPServer(bindAddr, newMCPHTTPHandler(s, token, allowedOrigins, allowedHosts))",
+			"\t\tinner := server.NewStreamableHTTPServer(s)\n\t\thttpSrv := newMCPHTTPServer(bindAddr, requireBearerAuth(token, inner))\n\t\thttpSrv.ReadTimeout = 45 * time.Second",
 			"HTTP server call",
 		},
 		{
@@ -843,13 +861,17 @@ func plantPreOriginCustomizedHTTPEntrypoint(cliDir string) error {
 	if err != nil {
 		return err
 	}
+	src, err = dropLineContaining(src, "const httpAllowedHostsEnvVar = ")
+	if err != nil {
+		return err
+	}
 	const originMark = "\n// parseHTTPOrigin accepts"
 	at := strings.Index(src, originMark)
 	if at < 0 {
 		return errPlant("main.go origin helpers")
 	}
 	src = strings.TrimRight(src[:at], "\n") + "\n"
-	if strings.Contains(src, "requireBearerAuthWithOrigins") || strings.Contains(src, "net/netip") || strings.Contains(src, "mcpHTTPTokenMinLength") {
+	if strings.Contains(src, "requireBearerAuthWithOrigins") || strings.Contains(src, "net/netip") || strings.Contains(src, "mcpHTTPTokenMinLength") || strings.Contains(src, "allowedHosts") {
 		return errPlant("main.go leftover origin surface")
 	}
 	if err := os.WriteFile(mainPath, []byte(src), 0o644); err != nil {
@@ -920,6 +942,18 @@ func requireBearerAuthWithOrigins(expected string, allowed map[string]struct{}, 
 func requireBearerAuthWithLimits(expected string, allowed map[string]struct{}, next http.Handler, maxBytes int64, readTimeout time.Duration) http.Handler {
 	return next
 }
+
+const httpAllowedHostsEnvVar = "HANDMCP_MCP_HTTP_ALLOWED_HOSTS"
+
+func newMCPHTTPHandler(s any, token string, allowedOrigins, allowedHosts map[string]struct{}) http.Handler {
+	return nil
+}
+
+func httpHostPermitted(raw string, allowed map[string]struct{}) bool { return false }
+
+func parseAllowedHostList(raw string) (map[string]struct{}, error) { return nil, nil }
+
+func loadAllowedHTTPHosts() (map[string]struct{}, error) { return nil, nil }
 `
 
 const preOriginAuthOld = "func requireBearerAuth(expected string, next http.Handler) http.Handler {\n" +

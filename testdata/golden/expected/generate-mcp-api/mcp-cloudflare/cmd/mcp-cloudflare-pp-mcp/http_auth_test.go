@@ -730,6 +730,144 @@ func TestMCPHTTPInitializeAllowsLoopbackAndMissingOrigin(t *testing.T) {
 	}
 }
 
+func TestParseAllowedHostList(t *testing.T) {
+	t.Parallel()
+
+	allowed, err := parseAllowedHostList(" Box.Tailnet-Example.TS.NET. , api.example.com, ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"box.tailnet-example.ts.net", "api.example.com"} {
+		if _, ok := allowed[want]; !ok {
+			t.Fatalf("%q not canonicalized into %#v", want, allowed)
+		}
+	}
+	empty, err := parseAllowedHostList(" , ")
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("empty list = %#v err=%v", empty, err)
+	}
+	for _, bad := range []string{"*.ts.net", "https://box.ts.net", "box.ts.net:443", "box.ts.net/mcp", "user@box.ts.net", "[::1]", "bad_label.example"} {
+		if _, err := parseAllowedHostList(bad); err == nil || !strings.Contains(err.Error(), httpAllowedHostsEnvVar) || !strings.Contains(err.Error(), bad) {
+			t.Fatalf("entry %q err = %v", bad, err)
+		}
+	}
+}
+
+func TestLoadAllowedHTTPHostsReadsEnv(t *testing.T) {
+	t.Setenv(httpAllowedHostsEnvVar, "box.tailnet-example.ts.net")
+	allowed, err := loadAllowedHTTPHosts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := allowed["box.tailnet-example.ts.net"]; !ok {
+		t.Fatalf("env allowlist = %#v", allowed)
+	}
+	t.Setenv(httpAllowedHostsEnvVar, "box.tailnet-example.ts.net:443")
+	if _, err := loadAllowedHTTPHosts(); err == nil || !strings.Contains(err.Error(), httpAllowedHostsEnvVar) {
+		t.Fatalf("malformed env err = %v", err)
+	}
+}
+
+func TestHTTPHostPermitted(t *testing.T) {
+	t.Parallel()
+
+	allowed, err := parseAllowedHostList("box.tailnet-example.ts.net")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		host string
+		want bool
+	}{
+		{"box.tailnet-example.ts.net", true},
+		{"box.tailnet-example.ts.net:443", true},
+		{"BOX.TAILNET-EXAMPLE.TS.NET", true},
+		{"box.tailnet-example.ts.net.", true},
+		{"localhost:7777", true},
+		{"127.0.0.1:7777", true},
+		{"[::1]:7777", true},
+		{"[::ffff:127.0.0.1]:7777", true},
+		{"evil.example", false},
+		{"box.tailnet-example.ts.net.evil.example", false},
+		{"evil-box.tailnet-example.ts.net", false},
+		{"tailnet-example.ts.net", false},
+		{"localhost.evil.example", false},
+		{"user@box.tailnet-example.ts.net", false},
+		{"10.0.0.5:7777", false},
+		{"", false},
+	}
+	for _, c := range cases {
+		if got := httpHostPermitted(c.host, allowed); got != c.want {
+			t.Errorf("httpHostPermitted(%q) = %v, want %v", c.host, got, c.want)
+		}
+	}
+}
+
+// A reverse proxy on the same machine (Tailscale Funnel, cloudflared) reaches
+// the loopback listener with the public Host header.
+func TestMCPHTTPInitializeBehindReverseProxyHost(t *testing.T) {
+	t.Parallel()
+
+	const proxyHost = "box.tailnet-example.ts.net"
+	newServer := func(hosts map[string]struct{}) *httptest.Server {
+		handler := newMCPHTTPHandler(server.NewMCPServer("host-proof", "0.0.0-dev"), "secret", nil, hosts)
+		srv := httptest.NewServer(handler)
+		t.Cleanup(srv.Close)
+		return srv
+	}
+
+	sdkOnly := newServer(nil)
+	resp, payload := postMCPInitializeAsHost(t, sdkOnly.URL, proxyHost)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("no allowlist: proxied Host status = %d, want 403 from the SDK rebinding check; body %s", resp.StatusCode, payload)
+	}
+
+	allowed, err := parseAllowedHostList(proxyHost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxied := newServer(allowed)
+	resp, payload = postMCPInitializeAsHost(t, proxied.URL, proxyHost)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("allowlisted Host status = %d, want 200; body %s", resp.StatusCode, payload)
+	}
+	resp, payload = postMCPInitializeAsHost(t, proxied.URL, "evil.example")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden || strings.Contains(string(payload), "evil.example") {
+		t.Fatalf("foreign Host status = %d body %q, want 403 without reflecting the host", resp.StatusCode, payload)
+	}
+	resp, payload = postMCPInitializeAsHost(t, proxied.URL, "")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("loopback Host with allowlist status = %d, want 200; body %s", resp.StatusCode, payload)
+	}
+}
+
+// postMCPInitializeAsHost sends initialize with an overridden Host header;
+// an empty host keeps the loopback address from serverURL.
+func postMCPInitializeAsHost(t *testing.T, serverURL, host string) (*http.Response, []byte) {
+	t.Helper()
+	body := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}`
+	req, err := http.NewRequest(http.MethodPost, serverURL+"/mcp", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if host != "" {
+		req.Host = host
+	}
+	req.Header.Set("Authorization", "Bearer secret")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, _ := io.ReadAll(resp.Body)
+	return resp, payload
+}
+
 func postMCPInitialize(t *testing.T, serverURL, origin string) (*http.Response, []byte) {
 	t.Helper()
 	body := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}`
