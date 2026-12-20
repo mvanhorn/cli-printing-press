@@ -178,7 +178,7 @@ BROWSER_USE_VERSION=$(uv tool list 2>/dev/null | awk '$1=="browser-use"{sub(/^v/
 [ -n "$BROWSER_USE_VERSION" ] || BROWSER_USE_VERSION=$(pip show browser-use 2>/dev/null | awk 'tolower($1)=="version:"{print $2}')
 ```
 
-When `BROWSER_USE_COMPAT=false`, treat it as a branch to the fallback path, not a debugging task. Do not read browser-use source, try alternate invocations, or rewrite the documented commands for the 1.0 Python interface. If agent-browser passes its check below, set `SNIFF_BACKEND="agent-browser"` and continue with Step 2b. Otherwise use the compatibility prompt below, whose options already cover installing an in-range browser-use, another backend, and manual HAR.
+When `BROWSER_USE_COMPAT=false`, treat it as a branch to the fallback path, not a debugging task. Do not read browser-use source, try alternate invocations, or rewrite the documented commands for the 1.0 Python interface. If agent-browser passes its check below, set `SNIFF_BACKEND="agent-browser"`. For an authenticated browser-sniff, run Step 1d next on its agent-browser paths, then continue with Step 2b in that authenticated session; for an anonymous browser-sniff, continue straight to Step 2b. Otherwise use the compatibility prompt below, whose options already cover installing an in-range browser-use, another backend, and manual HAR.
 
 **For agent-browser** — check that the `network` subcommand exists (needed for HAR capture):
 
@@ -214,6 +214,8 @@ If the tool passes the version check, proceed to Step 1d (if authenticated brows
 #### Step 1d: Session Transfer (authenticated browser-sniff only)
 
 This step only runs when the user chose "authenticated browser-sniff" (from Phase 1.7's sniff-as-primary or sniff-as-enrichment prompts, or when `AUTH_SESSION_AVAILABLE=true` and the user confirmed).
+
+**When `SNIFF_BACKEND="agent-browser"`** (browser-use missing or failed the Step 1c probe), still run this step; only the browser-use commands change. For option 1 with Chrome running, stop after `agent-browser --state "$SESSION_STATE_FILE" open <url>` and skip the `browser-use --profile` restart. With Chrome not running, the profile option needs browser-use, so use the agent-browser headed login (option 2) instead. Run the session-active check below with `agent-browser eval` in place of `browser-use eval`. Then capture with Step 2b in that same authenticated agent-browser session.
 
 **Situation detection:**
 ```bash
@@ -750,22 +752,22 @@ If browser-use is not available or fails the Step 1c probe, use agent-browser wi
    - Skip: navigation links, footer links, social media buttons, cookie/consent banners
    - Fill forms with realistic sample data based on the domain (real-looking addresses, names, etc.)
 
-3. **Fill missing bodies** (for requests whose HAR entry has no body, or when the HAR was started without `--content all`):
+3. **Stop HAR recording** so the bodies the HAR already holds are on disk. Keep the agent-browser session open (do not run `agent-browser close`) until step 4 is done:
+   ```bash
+   agent-browser network har stop "$DISCOVERY_DIR/browser-sniff-capture.har"
+   ```
+
+4. **Fill missing bodies** from the saved HAR. Read `$DISCOVERY_DIR/browser-sniff-capture.har` and list the API entries (JSON content-type, not analytics domains) whose `response.content.text` is empty. If none are empty, skip this step and use the HAR as the capture. Otherwise, or when the HAR was started without `--content all`, look up those requests in the still-open session:
    ```bash
    agent-browser network requests --type xhr,fetch --json
    ```
-   For each API request (filter by JSON content-type, skip analytics domains):
+   For each request still missing a body:
    ```bash
    agent-browser network request <request-id> --json
    # Apply browser-sniff pacing between response body fetches
    # These are direct API calls and most likely to trigger rate limits
    ```
    Combine HAR metadata + response bodies into an enriched capture JSON at `$DISCOVERY_DIR/browser-sniff-capture.json`.
-
-4. **Stop HAR recording**:
-   ```bash
-   agent-browser network har stop "$DISCOVERY_DIR/browser-sniff-capture.har"
-   ```
 
 #### Step 2e: Claude chrome-MCP capture (failure-recovery fallback)
 
