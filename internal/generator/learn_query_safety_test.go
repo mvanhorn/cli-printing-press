@@ -110,7 +110,12 @@ func TestGenerateLearnQuerySafety_ShellSafeQueryGuidance(t *testing.T) {
 		require.NotContains(t, agents, s, "AGENTS.md must not instruct %q", s)
 	}
 
-	skill := readEmitted(t, outputDir, "SKILL.md")
+	skillMD := readEmitted(t, outputDir, "SKILL.md")
+	for _, s := range unsafe {
+		require.NotContains(t, skillMD, s, "SKILL.md must not instruct %q", s)
+	}
+
+	skill := readEmitted(t, outputDir, "references", "automatic-learning.md")
 	require.Contains(t, skill, "QUERY=$(cat /path/to/question.txt)")
 	require.Contains(t, skill, "NOTE=$(cat /path/to/note.txt)")
 	require.Contains(t, skill, "Command substitution on a file only ever yields data")
@@ -120,10 +125,10 @@ func TestGenerateLearnQuerySafety_ShellSafeQueryGuidance(t *testing.T) {
 		`--query "<exact recall query string>"`,
 		`--add-note "<your concrete correction>"`,
 	} {
-		require.NotContains(t, skill, s, "SKILL.md must not instruct %q", s)
+		require.NotContains(t, skill, s, "learn protocol must not instruct %q", s)
 	}
 	require.True(t, strings.Contains(skill, `recall "$QUERY" --agent`),
-		"SKILL.md must show the file-mediated recall invocation")
+		"learn protocol must show the file-mediated recall invocation")
 
 	mcp := readEmitted(t, outputDir, "internal", "mcp", "tools.go")
 	require.Contains(t, mcp, "learn.RecallFirstProtocol")

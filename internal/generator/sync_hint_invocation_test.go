@@ -130,7 +130,7 @@ func TestGeneratedHintsTrackEmptyDefaultSyncAndAuthNone(t *testing.T) {
 		filepath.Join("internal", "cli", "pm_orphans.go"),
 		filepath.Join("internal", "cli", "pm_load.go"),
 		filepath.Join("internal", "mcp", "tools.go"),
-		"SKILL.md",
+		filepath.Join("references", "automatic-learning.md"),
 	}
 	for _, rel := range hintFiles {
 		src := readGeneratedFile(t, outputDir, strings.Split(rel, string(filepath.Separator))...)

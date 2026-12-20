@@ -190,9 +190,10 @@ func TestGenerateProjectsCompile(t *testing.T) {
 		// +2: internal/cli/deliver_spacefast.go and its test, the always-emitted
 		// spacefast:<name> deliver sink.
 		// +1: internal/cli/pagecursor.go, the single-page cursor helper mcp-sync rewrites.
-		{name: "stytch", specPath: filepath.Join("..", "..", "testdata", "stytch.yaml"), expectedFiles: 199},
-		{name: "clerk", specPath: filepath.Join("..", "..", "testdata", "clerk.yaml"), expectedFiles: 203},
-		{name: "loops", specPath: filepath.Join("..", "..", "testdata", "loops.yaml"), expectedFiles: 200},
+		// +1: references/automatic-learning.md, the learn protocol SKILL.md points to.
+		{name: "stytch", specPath: filepath.Join("..", "..", "testdata", "stytch.yaml"), expectedFiles: 200},
+		{name: "clerk", specPath: filepath.Join("..", "..", "testdata", "clerk.yaml"), expectedFiles: 204},
+		{name: "loops", specPath: filepath.Join("..", "..", "testdata", "loops.yaml"), expectedFiles: 201},
 	}
 
 	for _, tt := range tests {
