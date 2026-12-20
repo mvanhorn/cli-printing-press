@@ -648,20 +648,31 @@ func (c *Client) Install(ctx context.Context, slug string) (*InstallResult, erro
 		localName += ".exe"
 	}
 	destPath := filepath.Join(binDir, localName)
-	tmpPath := destPath + ".tmp"
-	if err := os.WriteFile(tmpPath, binBytes, 0o755); err != nil {
-		return nil, err
+
+	// Best-effort focused SKILL.md download (network, outside the app lock).
+	var skillBytes []byte
+	if c.SkillBaseURL != "" {
+		skillURL := fmt.Sprintf("%s/pp-%s/SKILL.md", strings.TrimRight(c.SkillBaseURL, "/"), clean)
+		if b, err := c.downloadBytes(ctx, skillURL, 2<<20); err == nil && len(b) > 0 {
+			skillBytes = b
+		}
 	}
-	if err := os.Rename(tmpPath, destPath); err != nil {
-		_ = os.Remove(tmpPath)
+
+	lockPath, err := cartridge.LockfilePath()
+	if err != nil {
 		return nil, err
 	}
 
-	// Best-effort focused SKILL.md download.
+	// Hold a per-app lock while publishing the binary, its skill and its pin so
+	// concurrent installs of the same app cannot interleave: the binary on disk
+	// and the lockfile pin always come from the same install.
 	skillPath := ""
-	if c.SkillBaseURL != "" {
-		skillURL := fmt.Sprintf("%s/pp-%s/SKILL.md", strings.TrimRight(c.SkillBaseURL, "/"), clean)
-		if skillBytes, err := c.downloadBytes(ctx, skillURL, 2<<20); err == nil && len(skillBytes) > 0 {
+	installLock := filepath.Join(home, "locks", "install-"+clean+".lock")
+	err = cartridge.WithFileLock(installLock, 2*time.Minute, func() error {
+		if err := writeExecutableAtomic(binDir, destPath, binBytes); err != nil {
+			return err
+		}
+		if len(skillBytes) > 0 {
 			skillDir := filepath.Join(home, "skills", "pp-"+clean)
 			if os.MkdirAll(skillDir, 0o700) == nil {
 				target := filepath.Join(skillDir, "SKILL.md")
@@ -670,23 +681,19 @@ func (c *Client) Install(ctx context.Context, slug string) (*InstallResult, erro
 				}
 			}
 		}
-	}
-
-	lockPath, err := cartridge.LockfilePath()
-	if err != nil {
-		return nil, err
-	}
-	if err := cartridge.UpdateLockfile(lockPath, func(lf *cartridge.Lockfile) error {
-		lf.Pin(cartridge.LockEntry{
-			Kind:    "binary",
-			Name:    clean,
-			Version: version,
-			SHA256:  actualHash,
-			Path:    destPath,
-			Source:  assetURL,
+		return cartridge.UpdateLockfile(lockPath, func(lf *cartridge.Lockfile) error {
+			lf.Pin(cartridge.LockEntry{
+				Kind:    "binary",
+				Name:    clean,
+				Version: version,
+				SHA256:  actualHash,
+				Path:    destPath,
+				Source:  assetURL,
+			})
+			return nil
 		})
-		return nil
-	}); err != nil {
+	})
+	if err != nil {
 		return nil, err
 	}
 
@@ -699,6 +706,35 @@ func (c *Client) Install(ctx context.Context, slug string) (*InstallResult, erro
 		SkillPath: skillPath,
 		ZeroGo:    true,
 	}, nil
+}
+
+// writeExecutableAtomic writes data to a uniquely named temp file in dir and
+// renames it over destPath, so a concurrent writer never shares the temp path.
+func writeExecutableAtomic(dir, destPath string, data []byte) error {
+	f, err := os.CreateTemp(dir, "."+filepath.Base(destPath)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := f.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		cleanup()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0o755); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
 }
 
 // InstalledBinaryPath locates a previously installed prebuilt PPL binary under ~/.pp/bin/.

@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -338,4 +340,69 @@ func TestInstallUsesSlugBinaryNameWhenCLINameDiffers(t *testing.T) {
 	assert.Equal(t, sumHex, res.SHA256)
 	_, err = os.Stat(res.Path)
 	assert.NoError(t, err)
+}
+
+func TestConcurrentInstallsOfSameAppDoNotCollide(t *testing.T) {
+	isolatePP(t)
+
+	fakeBin := bytes.Repeat([]byte("#!/bin/sh\necho hello\n"), 64<<10)
+	sum := sha256.Sum256(fakeBin)
+	goodHash := hex.EncodeToString(sum[:])
+	asset := releaseAssetName("acme-pp-cli", runtime.GOOS, runtime.GOARCH)
+
+	cat := Catalog{
+		SchemaVersion: 2,
+		Entries: []Entry{{
+			Name:        "acme",
+			Category:    "developer-tools",
+			Description: "Acme CLI",
+			Release:     &ReleaseInfo{CLIName: "acme-pp-cli", Version: "2026.11.1"},
+		}},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/registry.json":
+			_ = json.NewEncoder(w).Encode(cat)
+		case "/releases/acme-current/checksums.txt":
+			_, _ = fmt.Fprintf(w, "%s  %s\n", goodHash, asset)
+		case "/releases/acme-current/" + asset:
+			_, _ = w.Write(fakeBin)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	const workers = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := range workers {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			client := &Client{
+				RegistryURL:    srv.URL + "/registry.json",
+				ReleaseBaseURL: srv.URL + "/releases",
+				CachePath:      filepath.Join(t.TempDir(), fmt.Sprintf("registry-%d.json", i)),
+			}
+			_, err := client.Install(context.Background(), "acme")
+			errs <- err
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+
+	binPath, ok := InstalledBinaryPath("acme")
+	require.True(t, ok)
+	got, err := os.ReadFile(binPath)
+	require.NoError(t, err)
+	gotSum := sha256.Sum256(got)
+	assert.Equal(t, goodHash, hex.EncodeToString(gotSum[:]))
+
+	leftovers, err := filepath.Glob(filepath.Join(filepath.Dir(binPath), "*.tmp"))
+	require.NoError(t, err)
+	assert.Empty(t, leftovers)
 }
