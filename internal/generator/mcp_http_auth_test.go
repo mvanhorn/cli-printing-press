@@ -53,7 +53,12 @@ func TestGeneratedHTTPMCPRequiresCallerAuthAndTLS(t *testing.T) {
 		"func bearerTokenMatches(",
 		`flag.String("tls-cert"`,
 		`flag.String("tls-key"`,
-		"requireBearerAuthWithOrigins(token, allowedOrigins, inner)",
+		`httpAllowedHostsEnvVar = "HTTP_AUTH_PROOF_MCP_HTTP_ALLOWED_HOSTS"`,
+		"func loadAllowedHTTPHosts()",
+		"func httpHostPermitted(",
+		"server.WithDisableLocalhostProtection(true)",
+		"requireAllowedHost(allowedHosts, requireBearerAuthWithOrigins(token, allowedOrigins, inner))",
+		"newMCPHTTPHandler(s, token, allowedOrigins, allowedHosts)",
 		"httpSrv.ListenAndServe()",
 		"httpSrv.ListenAndServeTLS(",
 	} {
@@ -68,6 +73,7 @@ func TestGeneratedHTTPMCPRequiresCallerAuthAndTLS(t *testing.T) {
 	require.Contains(t, testSrc, "TestMCPHTTPOriginGuard")
 	require.Contains(t, testSrc, "TestMCPHTTPInitializeRejectsForeignOrigin")
 	require.Contains(t, testSrc, "TestClassifyHTTPBindPinsNamedLoopback")
+	require.Contains(t, testSrc, "TestMCPHTTPInitializeBehindReverseProxyHost")
 	require.Contains(t, testSrc, "httptest.NewServer")
 
 	runGoCommandRequired(t, outputDir, "test", "./cmd/"+naming.MCP(apiSpec.Name))
@@ -106,6 +112,16 @@ func TestGeneratedHTTPMCPRequiresCallerAuthAndTLS(t *testing.T) {
 	out, err = badOrigin.CombinedOutput()
 	require.Error(t, err, "malformed origin allowlist must refuse: %s", out)
 	require.Contains(t, string(out), allowedOrigins)
+	require.NotContains(t, string(out), "serving MCP over streamable HTTP")
+
+	const allowedHosts = "HTTP_AUTH_PROOF_MCP_HTTP_ALLOWED_HOSTS"
+	badHostCtx, badHostCancel := context.WithTimeout(t.Context(), 5*time.Second)
+	t.Cleanup(badHostCancel)
+	badHost := exec.CommandContext(badHostCtx, binPath, "--transport", "http", "--addr", "127.0.0.1:0")
+	badHost.Env = mcpHTTPTestEnv(httpToken+"="+validToken, allowedHosts+"=https://box.example.ts.net")
+	out, err = badHost.CombinedOutput()
+	require.Error(t, err, "malformed host allowlist must refuse: %s", out)
+	require.Contains(t, string(out), allowedHosts)
 	require.NotContains(t, string(out), "serving MCP over streamable HTTP")
 
 	openCtx, openCancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -155,6 +171,7 @@ func TestGeneratedHTTPMCPStdioOnlyOmitsCallerAuthHelpers(t *testing.T) {
 	require.NotContains(t, mainSrc, "requireBearerAuth")
 	require.NotContains(t, mainSrc, "parseHTTPOrigin")
 	require.NotContains(t, mainSrc, "MCP_HTTP_ALLOWED_ORIGINS")
+	require.NotContains(t, mainSrc, "MCP_HTTP_ALLOWED_HOSTS")
 	_, err := os.Stat(filepath.Join(outputDir, "cmd", naming.MCP(apiSpec.Name), "http_auth_test.go"))
 	require.True(t, os.IsNotExist(err))
 }
