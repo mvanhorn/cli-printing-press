@@ -97,19 +97,6 @@ func WritePhase5SkipMarker(opts Phase5SkipWriteOptions) (Phase5GateMarker, error
 	if err := writeLiveDogfoodAcceptanceAndMirror(LiveDogfoodOptions{CLIDir: cliDir}, path, marker); err != nil {
 		return Phase5GateMarker{}, err
 	}
-	// The gate reads phase5-acceptance.json first and ignores a sibling skip,
-	// including a fail marker from an earlier live run.
-	if err := removeShadowedPhase5Acceptance(path); err != nil {
-		return Phase5GateMarker{}, err
-	}
-	if state, err := FindStateByWorkingDir(cliDir); err == nil && state != nil && strings.TrimSpace(state.RunID) != "" {
-		mirrored := filepath.Join(state.ProofsDir(), Phase5SkipFilename)
-		if !sameResolvedPath(path, mirrored) {
-			if err := removeShadowedPhase5Acceptance(mirrored); err != nil {
-				return Phase5GateMarker{}, err
-			}
-		}
-	}
 	return marker, nil
 }
 

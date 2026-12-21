@@ -879,6 +879,15 @@ exit 99
 `)
 
 	markerPath := filepath.Join(t.TempDir(), Phase5AcceptanceFilename)
+	// A held run can retry in this same proofs directory. A previous failure
+	// would take precedence over the runner's fresh skip at promotion.
+	writePhase5GateMarker(t, filepath.Dir(markerPath), Phase5AcceptanceFilename, Phase5GateMarker{
+		SchemaVersion: 1,
+		APIName:       "fixture",
+		RunID:         "run-cookie-no-session",
+		Status:        "fail",
+		Level:         "full",
+	})
 	report, err := RunLiveDogfood(LiveDogfoodOptions{
 		CLIDir:              dir,
 		BinaryName:          binaryName,
@@ -897,9 +906,7 @@ exit 99
 	}
 	assert.Equal(t, countedSkips, report.Skipped, "report skipped count must match persisted test evidence")
 
-	// The runner writes the skip marker, not the fail acceptance marker.
-	_, err = os.Stat(markerPath)
-	assert.True(t, os.IsNotExist(err), "no fail acceptance marker should be written for the cookie-auth skip")
+	require.NoFileExists(t, markerPath)
 	skipPath := filepath.Join(filepath.Dir(markerPath), Phase5SkipFilename)
 	data, err := os.ReadFile(skipPath)
 	require.NoError(t, err, "cookie-auth skip must write a phase5-skip.json marker")
