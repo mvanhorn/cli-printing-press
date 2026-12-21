@@ -152,8 +152,9 @@ func isMCPEntrypointMain(rel string) bool {
 }
 
 // preserveHTTPAuthTests puts the pre-sync HTTP tests back when the restored
-// entrypoint lacks the origin helpers the regenerated tests call. An
-// entrypoint that already defines those helpers keeps the regenerated tests.
+// entrypoint lacks the origin or Host-allowlist helpers the regenerated tests
+// call. An entrypoint that already defines those helpers keeps the
+// regenerated tests.
 func preserveHTTPAuthTests(cliDir string, snap *mcpRuntimeSnapshot, mainRel string, mainSrc []byte) error {
 	if snap == nil || !isMCPEntrypointMain(mainRel) || mcpEntrypointSupportsHTTPAuthTests(mainSrc) {
 		return nil
@@ -178,8 +179,20 @@ func mcpEntrypointSupportsHTTPAuthTests(mainSrc []byte) bool {
 	if err != nil {
 		return false
 	}
-	var origins, limits bool
+	var origins, limits, handler, hostCheck, hostList, hostLoad, hostConst bool
 	for _, decl := range file.Decls {
+		if gen, ok := decl.(*ast.GenDecl); ok && gen.Tok == token.CONST {
+			for _, spec := range gen.Specs {
+				if vs, ok := spec.(*ast.ValueSpec); ok {
+					for _, name := range vs.Names {
+						if name.Name == "httpAllowedHostsEnvVar" {
+							hostConst = true
+						}
+					}
+				}
+			}
+			continue
+		}
 		fn, ok := decl.(*ast.FuncDecl)
 		if !ok || fn.Recv != nil || fn.Type == nil {
 			continue
@@ -189,9 +202,17 @@ func mcpEntrypointSupportsHTTPAuthTests(mainSrc []byte) bool {
 			origins = funcParamCount(fn.Type.Params) == 3
 		case "requireBearerAuthWithLimits":
 			limits = funcParamCount(fn.Type.Params) == 5
+		case "newMCPHTTPHandler":
+			handler = funcParamCount(fn.Type.Params) == 4
+		case "httpHostPermitted":
+			hostCheck = funcParamCount(fn.Type.Params) == 2
+		case "parseAllowedHostList":
+			hostList = funcParamCount(fn.Type.Params) == 1
+		case "loadAllowedHTTPHosts":
+			hostLoad = funcParamCount(fn.Type.Params) == 0
 		}
 	}
-	return origins && limits
+	return origins && limits && handler && hostCheck && hostList && hostLoad && hostConst
 }
 
 func funcParamCount(list *ast.FieldList) int {
