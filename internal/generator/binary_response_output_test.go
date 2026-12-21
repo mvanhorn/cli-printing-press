@@ -139,9 +139,9 @@ func TestPromotedBinaryResponseOutputModes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("bare certificate failed: %v\nstdout=%s\nstderr=%s", err, stdout, stderr)
 		}
-		want := "{\"_pp_binary\":true,\"content_type\":\"application/pdf\",\"encoding\":\"base64\",\"bytes\":23,\"data\":\"JVBERi0xLjcKYmluYXJ5IGZpeHR1cmU=\"}"
+		want := "%PDF-1.7\nbinary fixture"
 		if string(stdout) != want {
-			t.Fatalf("bare output changed:\n got: %s\nwant: %s", stdout, want)
+			t.Fatalf("bare output should be the decoded bytes:\n got: %s\nwant: %s", stdout, want)
 		}
 	})
 
