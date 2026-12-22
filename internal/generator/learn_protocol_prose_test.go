@@ -9,7 +9,7 @@ import (
 )
 
 // TestGeneratedProseCarriesLearnProtocol pins the U14 prose contract on
-// the three generated docs: the SKILL.md protocol is candidate-aware
+// the generated docs: the learn protocol SKILL.md points to is candidate-aware
 // with an unconditional teach and PII discipline, AGENTS.md carries the
 // loop's own success definition (kill criteria), and README.md names
 // self-capture and the stats readout. Asserts rendered output, not
@@ -25,6 +25,11 @@ func TestGeneratedProseCarriesLearnProtocol(t *testing.T) {
 	require.NoError(t, gen.Generate())
 
 	skill := readGeneratedFile(t, outputDir, "SKILL.md")
+	assert.Contains(t, skill, "## Automatic learning")
+	assert.Contains(t, skill, "[references/automatic-learning.md](references/automatic-learning.md)",
+		"SKILL.md must point at the full learn protocol")
+
+	protocol := readGeneratedFile(t, outputDir, "references", "automatic-learning.md")
 	for _, want := range []string{
 		// Candidates branch: try-then-confirm, never a parallel protocol.
 		"candidates_present",
@@ -45,11 +50,11 @@ func TestGeneratedProseCarriesLearnProtocol(t *testing.T) {
 		// Self-measurement readout exists.
 		"learn-prose-pp-cli learnings stats",
 	} {
-		assert.Contains(t, skill, want, "SKILL.md learn protocol missing %q", want)
+		assert.Contains(t, protocol, want, "learn protocol reference missing %q", want)
 	}
 	// The old bookkeeping burdens are gone.
-	assert.NotContains(t, skill, ">5 calls", "SKILL.md must drop the >5 calls playbook gate")
-	assert.NotContains(t, skill, "more than 5 tool calls", "SKILL.md must drop the call-count playbook gate")
+	assert.NotContains(t, protocol, ">5 calls", "learn protocol must drop the >5 calls playbook gate")
+	assert.NotContains(t, protocol, "more than 5 tool calls", "learn protocol must drop the call-count playbook gate")
 
 	agents := readGeneratedFile(t, outputDir, "AGENTS.md")
 	for _, want := range []string{
@@ -98,6 +103,7 @@ func TestGeneratedProseOmitsLearnProtocolWhenDisabled(t *testing.T) {
 	assert.NotContains(t, skill, "## Automatic learning")
 	assert.NotContains(t, skill, "candidates_present")
 	assert.NotContains(t, skill, "Teaching is unconditional")
+	assert.NoFileExists(t, filepath.Join(outputDir, "references", "automatic-learning.md"))
 
 	agents := readGeneratedFile(t, outputDir, "AGENTS.md")
 	assert.NotContains(t, agents, "## Self-Learning Loop")
@@ -126,7 +132,7 @@ func TestGeneratedLearnProtocolOmitsSyncAdviceForExplicitStoreOnlyPlan(t *testin
 	require.False(t, gen.hasGeneratedSyncImplementation(), "explicit store-only plan must not gain generated sync")
 	require.NoFileExists(t, filepath.Join(outputDir, "internal", "cli", "sync.go"))
 
-	skill := readGeneratedFile(t, outputDir, "SKILL.md")
-	assert.NotContains(t, skill, "lookup_refresh_available",
-		"SKILL.md must not advise running a sync command that was not generated")
+	protocol := readGeneratedFile(t, outputDir, "references", "automatic-learning.md")
+	assert.NotContains(t, protocol, "lookup_refresh_available",
+		"learn protocol must not advise running a sync command that was not generated")
 }
