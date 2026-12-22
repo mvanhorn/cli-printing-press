@@ -3522,6 +3522,7 @@ func (g *Generator) prepareOutput() error {
 			filepath.Join("internal", "learn", "entities"),
 			filepath.Join("internal", "learn", "lookups"),
 			filepath.Join("internal", "learn", "patterns"),
+			"references",
 		)
 	}
 	if g.Spec.Streaming.Enabled() {
@@ -3698,6 +3699,11 @@ func (g *Generator) renderSingleFiles() error {
 		"NOTICE.tmpl":                              "NOTICE",
 	}
 	maps.Copy(singleFiles, cobratreeWalkerTemplateFiles())
+	if g.Spec.Learn.Enabled {
+		// SKILL.md keeps a short pointer; the full learn-loop protocol is
+		// read on demand from this reference file next to it.
+		singleFiles["skill_automatic_learning.md.tmpl"] = filepath.Join("references", "automatic-learning.md")
+	}
 	if g.emitsLegacyStoreAdoption() {
 		singleFiles["store_adopt_linux.go.tmpl"] = filepath.Join("internal", "cli", "store_adopt_linux.go")
 		singleFiles["store_adopt_darwin.go.tmpl"] = filepath.Join("internal", "cli", "store_adopt_darwin.go")
@@ -3726,7 +3732,7 @@ func (g *Generator) renderSingleFiles() error {
 		}
 		var data any
 		switch tmplName {
-		case "readme.md.tmpl", "agents.md.tmpl", "claude.md.tmpl", "skill.md.tmpl", "which.go.tmpl", "which_test.go.tmpl":
+		case "readme.md.tmpl", "agents.md.tmpl", "claude.md.tmpl", "skill.md.tmpl", "skill_automatic_learning.md.tmpl", "which.go.tmpl", "which_test.go.tmpl":
 			data = g.readmeData()
 		case "helpers.go.tmpl":
 			hFlags := computeHelperFlags(g.Spec)
@@ -7281,7 +7287,7 @@ func pruneUnusedClientImport(src []byte) []byte {
 
 func validateRenderedArtifact(outPath, content string) error {
 	switch filepath.Base(outPath) {
-	case "README.md", "SKILL.md":
+	case "README.md", "SKILL.md", "automatic-learning.md":
 	default:
 		return nil
 	}

@@ -193,8 +193,8 @@ func TestGenerateLearnZeroSyncableKeepsLearnStoreWithoutSyncBackedSurfaces(t *te
 
 	recallSrc := readGeneratedFile(t, outputDir, "internal", "learn", "recall.go")
 	require.NotContains(t, recallSrc, "run sync to refresh entity lookups")
-	skillSrc := readGeneratedFile(t, outputDir, "SKILL.md")
-	require.NotContains(t, skillSrc, "Run `learn-only-store-pp-cli sync` to refresh entity lookups")
+	learnRefSrc := readGeneratedFile(t, outputDir, "references", "automatic-learning.md")
+	require.NotContains(t, learnRefSrc, "Run `learn-only-store-pp-cli sync` to refresh entity lookups")
 
 	requireGeneratedCompiles(t, outputDir)
 }
