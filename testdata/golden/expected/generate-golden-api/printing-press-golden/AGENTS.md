@@ -48,6 +48,14 @@ devcli which "<capability>" --json
 devcli <command> --help
 ```
 
+Before composing a verification command, check `devcli --help` and the relevant subcommand help. MCP framework tools are not necessarily human CLI commands. To prove a SQLite schema directly, inspect the explicit isolated database path with a SQLite client; do not assume an MCP SQL tool has a CLI verb.
+
+When renaming a Cobra command, update its reachability test, typed MCP tool name, `tools-manifest.json`, and narrative references together. Run `go test ./...` after the rename.
+
+For paginator loop tests, make the first fixture page exactly the configured page size; assert that the second request occurred before expecting repeated-page detection. A short first page ends pagination normally.
+
+After correcting research or manuscript inputs and running `generate --force`, inspect preserved generated files such as `internal/cli/which.go` for stale commands before rerunning tests. Reconcile stale code or fail the regeneration with a specific file path.
+
 Add `--agent` to command invocations for JSON, compact output, non-interactive defaults, and no color:
 
 ```bash
