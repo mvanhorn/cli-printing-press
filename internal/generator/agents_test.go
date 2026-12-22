@@ -30,6 +30,8 @@ func TestGeneratedAgentsGuideRendersPortableAgentContract(t *testing.T) {
 	assert.Contains(t, content, "devcli <command> --help")
 	assert.Contains(t, content, "MCP framework tools are not necessarily human CLI commands")
 	assert.Contains(t, content, "When renaming a Cobra command, update its reachability test")
+	assert.Contains(t, content, "make the first fixture page exactly the configured page size")
+	assert.Contains(t, content, "inspect preserved generated files such as `internal/cli/which.go`")
 	assert.Contains(t, content, "devcli <command> --agent")
 	assert.Contains(t, content, "devcli <command> --dry-run --agent")
 	assert.Contains(t, content, `env HOME="$iso" USERPROFILE="$iso"`)
