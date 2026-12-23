@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -196,22 +197,8 @@ func TestValidateCmdCureTreeClearsRealGateFailure(t *testing.T) {
 
 func isolateValidateTestHome(t *testing.T) {
 	t.Helper()
-	origHome := os.Getenv("HOME")
-	origUserProfile := os.Getenv("USERPROFILE")
-	gopath := os.Getenv("GOPATH")
-	if gopath == "" {
-		base := origHome
-		if base == "" {
-			base = origUserProfile
-		}
-		if base != "" {
-			gopath = filepath.Join(base, "go")
-		}
-	}
-	modCache := os.Getenv("GOMODCACHE")
-	if modCache == "" && gopath != "" {
-		modCache = filepath.Join(gopath, "pkg", "mod")
-	}
+	gopath := goEnvValue(t, "GOPATH")
+	modCache := goEnvValue(t, "GOMODCACHE")
 
 	home := t.TempDir()
 	for _, dir := range []string{
@@ -245,6 +232,13 @@ func isolateValidateTestHome(t *testing.T) {
 	} {
 		t.Setenv(key, "")
 	}
+}
+
+func goEnvValue(t *testing.T, key string) string {
+	t.Helper()
+	out, err := exec.Command("go", "env", key).Output()
+	require.NoError(t, err)
+	return strings.TrimSpace(string(out))
 }
 
 func writeValidateFixture(t *testing.T, gate string) string {
