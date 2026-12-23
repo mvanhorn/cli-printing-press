@@ -3446,6 +3446,7 @@ func TestValidatePublishManifestContractRejectsValidateGateFailure(t *testing.T)
 	}
 	issues := validatePublishManifestContract(dir, manifest)
 	assert.Contains(t, strings.Join(issues, "\n"), "validate_gate_failure is set (govulncheck ./...)")
+	assert.Contains(t, strings.Join(issues, "\n"), "validate --dir")
 
 	manifest.ValidateGateFailure = ""
 	issues = validatePublishManifestContract(dir, manifest)

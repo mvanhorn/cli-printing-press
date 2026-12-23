@@ -28,6 +28,8 @@ During shipcheck, the verify and scorecard legs persist their summaries back int
 
 If a leg fails, re-run that one leg standalone (e.g., `cli-printing-press verify-skill --dir <CLI_WORK_DIR>`) for focused iteration; once it passes, re-run the full `shipcheck` umbrella to confirm no regression in the others.
 
+If scorecard or shipcheck holds on `validate_gate_failure`, cure the generate-time gate, then run `cli-printing-press validate --dir "$CLI_WORK_DIR"` before re-running shipcheck. Do not hand-edit `.printing-press.json`.
+
 Interpretation:
 - `dogfood` catches dead flags, dead helpers, invalid paths, example drift, broken data wiring, command tree/config field wiring bugs, stale static MCP surfaces, and novel features that were planned but not built
 - `verify` catches runtime breakage and runs the auto-fix loop for common failures

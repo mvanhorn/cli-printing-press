@@ -46,8 +46,22 @@ var (
 )
 
 func (g *Generator) Validate() error {
-	binPath := platform.ExecutablePath(filepath.Join(g.OutputDir, naming.ValidationBinary(g.Spec.Name)))
-	if err := artifacts.CleanupGeneratedCLI(g.OutputDir, artifacts.CleanupOptions{
+	return ValidateGeneratedCLI(g.OutputDir, naming.CLI(g.Spec.Name))
+}
+
+// ValidateGeneratedCLI re-runs the generate-time quality gates against an
+// existing printed CLI directory. cliName is the executable name, for example
+// "example-pp-cli".
+func ValidateGeneratedCLI(outputDir, cliName string) error {
+	cliName = strings.TrimSpace(cliName)
+	if outputDir == "" {
+		return fmt.Errorf("generated CLI directory is required")
+	}
+	if cliName == "" {
+		return fmt.Errorf("CLI name is required")
+	}
+	binPath := platform.ExecutablePath(filepath.Join(outputDir, cliName+"-validation"))
+	if err := artifacts.CleanupGeneratedCLI(outputDir, artifacts.CleanupOptions{
 		RemoveValidationBinaries: true,
 		RemoveRecursiveCopies:    true,
 		RemoveFinderMetadata:     true,
@@ -55,14 +69,14 @@ func (g *Generator) Validate() error {
 		return fmt.Errorf("pre-validating cleanup: %w", err)
 	}
 	defer func() {
-		_ = artifacts.CleanupGeneratedCLI(g.OutputDir, artifacts.CleanupOptions{
+		_ = artifacts.CleanupGeneratedCLI(outputDir, artifacts.CleanupOptions{
 			RemoveValidationBinaries: true,
 			RemoveRecursiveCopies:    true,
 			RemoveFinderMetadata:     true,
 		})
 	}()
 
-	for _, gate := range standardValidationGates(g.OutputDir, naming.CLI(g.Spec.Name), binPath) {
+	for _, gate := range standardValidationGates(outputDir, cliName, binPath) {
 		if gate.name == govulncheckGateName && !govulncheck.LiveDBEnabled() {
 			fmt.Fprintf(os.Stderr, "SKIP %s (set %s=1 to query the live vuln DB)\n", gate.name, govulncheck.LiveEnv)
 			continue
@@ -130,7 +144,12 @@ func standardValidationGates(outputDir, cliName, binPath string) []validationGat
 			name: govulncheckGateName,
 			run: func() error {
 				env := govulncheck.ToolchainEnv(outputDir)
-				_, err := runCommandWithEnv(outputDir, qualityGateTimeout, env, "go", govulncheck.GoRunArgs("./...")...)
+				output, err := runCommandWithEnv(outputDir, qualityGateTimeout, env, "go", govulncheck.GoRunArgs("./...")...)
+				if err != nil {
+					if diag := staleStdlibFloorDiagnostic(outputDir, govulncheckFailureText(output, err)); diag != "" {
+						return fmt.Errorf("%w\n%s", err, diag)
+					}
+				}
 				return err
 			},
 		},
