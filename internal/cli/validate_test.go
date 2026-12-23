@@ -131,6 +131,7 @@ func TestValidateCmdPersistsFailingGate(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(stdout), &payload))
 	assert.Equal(t, false, payload["passed"])
 	assert.Equal(t, "go test ./...", payload["validate_gate_failure"])
+	assert.Equal(t, "gate \"go test ./...\" failed: generated test failure", payload["error"])
 
 	manifest, readErr := pipeline.ReadCLIManifest(dir)
 	require.NoError(t, readErr)
@@ -144,6 +145,8 @@ func TestValidateCmdPersistsFailingGate(t *testing.T) {
 }
 
 func TestValidateCmdCureTreeClearsRealGateFailure(t *testing.T) {
+	isolateValidateTestHome(t)
+
 	dir := t.TempDir()
 	specPath := filepath.Join(dir, "spec.yaml")
 	outputDir := filepath.Join(dir, "validatecure")
@@ -189,6 +192,59 @@ func TestValidateCmdCureTreeClearsRealGateFailure(t *testing.T) {
 
 	issues := validatePublishManifestContract(outputDir, manifest)
 	assert.NotContains(t, strings.Join(issues, "\n"), "validate_gate_failure")
+}
+
+func isolateValidateTestHome(t *testing.T) {
+	t.Helper()
+	origHome := os.Getenv("HOME")
+	origUserProfile := os.Getenv("USERPROFILE")
+	gopath := os.Getenv("GOPATH")
+	if gopath == "" {
+		base := origHome
+		if base == "" {
+			base = origUserProfile
+		}
+		if base != "" {
+			gopath = filepath.Join(base, "go")
+		}
+	}
+	modCache := os.Getenv("GOMODCACHE")
+	if modCache == "" && gopath != "" {
+		modCache = filepath.Join(gopath, "pkg", "mod")
+	}
+
+	home := t.TempDir()
+	for _, dir := range []string{
+		filepath.Join(home, ".config"),
+		filepath.Join(home, ".local", "share"),
+		filepath.Join(home, ".local", "state"),
+		filepath.Join(home, ".cache"),
+	} {
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	// Downloaded modules are often read-only, so keep the cache off the decoy home.
+	if gopath != "" {
+		t.Setenv("GOPATH", gopath)
+	}
+	if modCache != "" {
+		t.Setenv("GOMODCACHE", modCache)
+	}
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(home, ".local", "state"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	t.Setenv("PRINTING_PRESS_HOME", filepath.Join(home, "printing-press"))
+	for _, key := range []string{
+		"PRINTING_PRESS_VERIFY",
+		"PRINTING_PRESS_DOGFOOD",
+		"PRINTING_PRESS_VERIFY_LIVE_HTTP",
+		"PRINTING_PRESS_SCOPE",
+		"PRINTING_PRESS_REPO_ROOT",
+	} {
+		t.Setenv(key, "")
+	}
 }
 
 func writeValidateFixture(t *testing.T, gate string) string {

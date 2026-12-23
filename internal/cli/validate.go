@@ -78,6 +78,9 @@ non-zero.`,
 				if gate != "" {
 					payload["validate_gate_failure"] = gate
 				}
+				if gateErr != nil {
+					payload["error"] = gateErr.Error()
+				}
 				enc := json.NewEncoder(os.Stdout)
 				enc.SetIndent("", "  ")
 				if encErr := enc.Encode(payload); encErr != nil {
