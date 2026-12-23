@@ -704,6 +704,42 @@ func PersistScorecardToManifest(manifestPath string, sc *Scorecard, researchDir 
 	return mergeCLIManifestFields(manifestPath, updates)
 }
 
+// PersistValidateGateFailure updates only validate_gate_failure in
+// dir/.printing-press.json. An empty gate clears the field. Other keys,
+// including unknown research-originated fields, stay in place.
+func PersistValidateGateFailure(dir, gate string) error {
+	path := filepath.Join(dir, CLIManifestFilename)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("reading CLI manifest: %w", err)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return fmt.Errorf("parsing CLI manifest: %w", err)
+	}
+	if raw == nil {
+		return fmt.Errorf("parsing CLI manifest: expected JSON object")
+	}
+	gate = strings.TrimSpace(gate)
+	if gate == "" {
+		delete(raw, "validate_gate_failure")
+	} else {
+		encoded, err := json.Marshal(gate)
+		if err != nil {
+			return fmt.Errorf("encoding validate_gate_failure: %w", err)
+		}
+		raw["validate_gate_failure"] = encoded
+	}
+	out, err := marshalCLIManifestObject(raw)
+	if err != nil {
+		return err
+	}
+	if err := writeFileAtomic(path, out, 0o644); err != nil {
+		return fmt.Errorf("writing CLI manifest: %w", err)
+	}
+	return nil
+}
+
 func PersistVerifyToManifest(manifestPath string, report *VerifyReport) (bool, error) {
 	if report == nil {
 		return false, fmt.Errorf("verify report is nil")

@@ -253,6 +253,7 @@ exit 0
 	err := gen.Validate()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `gate "govulncheck ./..." failed`)
+	assert.NotContains(t, err.Error(), "stale Go floor")
 
 	calls, err := os.ReadFile(callsPath)
 	require.NoError(t, err)
@@ -261,6 +262,65 @@ exit 0
 	assert.Contains(t, string(calls), "toolchain="+currentGoToolchainVersion()+"\n")
 	assert.NotContains(t, string(calls), "-show")
 	assert.NotContains(t, string(calls), "verbose")
+}
+
+func TestValidateGovulncheckStaleFloorDiagnostic(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake shell go binary is Unix-only")
+	}
+	outputDir := filepath.Join(t.TempDir(), "validate-pp-cli")
+	gen := New(minimalSpec("validate"), outputDir)
+	require.NoError(t, gen.Generate())
+
+	fakeBin := t.TempDir()
+	fakeGo := filepath.Join(fakeBin, "go")
+	floor := librarySafeGoDirective
+	next := nextGoPatch(t, floor)
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"run\" ]; then\n" +
+		"  cat >&2 <<'EOF'\n" +
+		stdlibGovulncheckOutput(floor, next) +
+		"EOF\n" +
+		"  exit 3\n" +
+		"fi\n" +
+		"exit 0\n"
+	require.NoError(t, os.WriteFile(fakeGo, []byte(script), 0o755))
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv(govulncheck.LiveEnv, "1")
+
+	err := gen.Validate()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `gate "govulncheck ./..." failed`)
+	assert.Contains(t, err.Error(), "stale Go floor (go "+floor+")")
+	assert.Contains(t, err.Error(), "cli-printing-press validate --dir")
+}
+
+func TestValidateGovulncheckThirdPartyFindingIsNotStaleFloor(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake shell go binary is Unix-only")
+	}
+	outputDir := filepath.Join(t.TempDir(), "validate-pp-cli")
+	gen := New(minimalSpec("validate"), outputDir)
+	require.NoError(t, gen.Generate())
+
+	fakeBin := t.TempDir()
+	fakeGo := filepath.Join(fakeBin, "go")
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"run\" ]; then\n" +
+		"  cat >&2 <<'EOF'\n" +
+		thirdPartyGovulncheckOutput() +
+		"EOF\n" +
+		"  exit 3\n" +
+		"fi\n" +
+		"exit 0\n"
+	require.NoError(t, os.WriteFile(fakeGo, []byte(script), 0o755))
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv(govulncheck.LiveEnv, "1")
+
+	err := gen.Validate()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `gate "govulncheck ./..." failed`)
+	assert.NotContains(t, err.Error(), "stale Go floor")
 }
 
 func TestValidateSkipsGovulncheckWithoutLiveEnv(t *testing.T) {

@@ -1080,7 +1080,7 @@ func validatePublishManifestContract(dir string, manifest pipeline.CLIManifest) 
 		issues = append(issues, fmt.Sprintf("schema_version must be %d (found %d)", pipeline.CurrentCLIManifestSchemaVersion, manifest.SchemaVersion))
 	}
 	if gate := strings.TrimSpace(manifest.ValidateGateFailure); gate != "" {
-		issues = append(issues, fmt.Sprintf("validate_gate_failure is set (%s); generate --validate must pass before publish", gate))
+		issues = append(issues, fmt.Sprintf("validate_gate_failure is set (%s); generate --validate or validate --dir must pass before publish", gate))
 	}
 
 	var creatorHandle, creatorName string
