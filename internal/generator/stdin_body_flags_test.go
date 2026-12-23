@@ -137,6 +137,18 @@ func TestGeneratedStdinBodyFlagsMergeAndRefuse(t *testing.T) {
 				},
 			},
 		},
+		"events": {
+			Description: "Events",
+			Endpoints: map[string]spec.Endpoint{
+				"create": {
+					Method:             "POST",
+					Path:               "/events",
+					Description:        "Create an event",
+					RequestContentType: "application/json",
+					BodyJSONFallback:   true,
+				},
+			},
+		},
 		"blobs": {
 			Description: "Blobs",
 			Endpoints: map[string]spec.Endpoint{
@@ -510,6 +522,22 @@ func TestStdinWrappedPutMergesInnerFlags(t *testing.T) {
 	}
 }
 
+func TestBodyJSONPreservesLargeIntegers(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		body string
+	}{
+		{[]string{"batches", "create"}, "[9007199254740993]"},
+		{[]string{"shapes", "create"}, "{\"id\":9007199254740993}"},
+		{[]string{"events"}, "{\"id\":9007199254740993}"},
+	} {
+		got := runStdin(t, "", append(tc.args, "--body-json", tc.body)...)
+		if got.err != nil || strings.TrimSpace(string(got.body)) != tc.body {
+			t.Errorf("%v: got body %s, want %s, err = %v", tc.args, got.body, tc.body, got.err)
+		}
+	}
+}
+
 func TestStdinBodyJSONFlagMergesAndConflicts(t *testing.T) {
 	got := runStdin(t, ` + "`" + `{"a":1}` + "`" + `, "shapes", "create", "--stdin", "--body-json", ` + "`" + `{"b":2,"a":1}` + "`" + `)
 	if got.err != nil {
@@ -740,7 +768,7 @@ func TestStdinBodyHelpers(t *testing.T) {
 }
 `
 	require.NoError(t, os.WriteFile(filepath.Join(outputDir, "internal", "cli", "stdin_body_flags_test.go"), []byte(behaviorTest), 0o644))
-	runGoCommandWithEnv(t, outputDir, clearedHarnessEnv(), "test", "./internal/cli", "-run", "TestStdin", "-count=1")
+	runGoCommandWithEnv(t, outputDir, clearedHarnessEnv(), "test", "./internal/cli", "-run", "TestStdin|TestBodyJSONPreservesLargeIntegers", "-count=1")
 	requireGeneratedCompiles(t, outputDir)
 }
 
