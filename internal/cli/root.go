@@ -73,6 +73,7 @@ func NewRootCommand(commandName string) *cobra.Command {
 	rootCmd.AddCommand(newScorecardCmd())
 	rootCmd.AddCommand(newDogfoodCmd())
 	rootCmd.AddCommand(newRegenMergeCmd())
+	rootCmd.AddCommand(newValidateCmd())
 	rootCmd.AddCommand(newValidateNarrativeCmd())
 	rootCmd.AddCommand(newVerifyCmd())
 	rootCmd.AddCommand(newVerifySkillCmd())

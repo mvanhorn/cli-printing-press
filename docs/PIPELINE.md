@@ -126,7 +126,7 @@ Freshness ownership:
 - Freshness metadata belongs in the existing JSON provenance envelope at `meta.freshness`. It describes current-cache freshness for the covered path only; it must not be described as full historical backfill or API-specific enrichment.
 
 Gates:
-- The [generator quality gates](../internal/generator/validate.go) all pass. They cover dependency resolution and version floors, fresh generated tests, default-mode `govulncheck`, `go vet`, builds, and the binary's `--help`, `version`, and `doctor` commands.
+- The [generator quality gates](../internal/generator/validate.go) all pass. They cover dependency resolution and version floors, fresh generated tests, default-mode `govulncheck`, `go vet`, builds, and the binary's `--help`, `version`, and `doctor` commands. After a cured gate failure, `cli-printing-press validate --dir <cli>` re-runs the same gates and refreshes `validate_gate_failure`.
 
 Artifacts:
 - Full CLI source tree in the output directory

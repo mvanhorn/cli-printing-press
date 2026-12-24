@@ -8,6 +8,8 @@
 
 ### Acceptance gate check
 
+On a [polish retry](21-next-steps.md) (`21→20`), use the recovered verdict and apply the same gates and reprint routing below. Confirm `lock status --cli <api>-pp-cli --json` still names `$PRESS_SCOPE` before writing to the library or releasing the lock. If retry evidence is missing, stale or invalid, release your lock and stop on hold before any library write. Do not backtrack to Phase 5 on a retry.
+
 This gate guards **promotion**, so it applies only when the shipcheck verdict is `ship` or `ship-with-gaps`. A shipcheck `hold` reaches this phase from [12-shipcheck](12-shipcheck.md) with no dogfood markers by design — it skips promotion entirely, archives manuscripts, and completes canonically to [21-next-steps](21-next-steps.md). A dogfood `fail` reaches this phase from [18-dogfood-testing](18-dogfood-testing.md) on the `18→20` hold handoff with a `status: "fail"` marker and does the same: archive, do not promote, and do not backtrack. A hold must NOT take the backtrack to [18-dogfood-testing](18-dogfood-testing.md) below. A shipcheck hold's missing markers are expected, and a dogfood hold already has its failure marker. The binary rejects `20→18` when this visit arrived on the `12→20` hold jump.
 
 For a ship-verdict run, verify the [Phase 5](18-dogfood-testing.md) JSON gate marker before promoting:
@@ -175,6 +177,8 @@ if [ "$NEEDS_REVIEW" -gt 0 ]; then
 fi
 ```
 
+If preserving files changes the source fingerprint, repeat [Phase 5 checks](18-dogfood-testing.md) on `--dir "$LIB_TARGET"` in this phase and sync the new pass or allowed skip as above. On failure, release your lock and report that the library was merged but not promoted.
+
 After `regen-merge` succeeds with no review-required verdicts, the live library directory is the new run. Do **not** then call `lock promote --dir "$CLI_WORK_DIR"` — that would atomically swap the working dir over the just-merged library and undo the preservation. Promote in place: point `lock promote --dir` at the library itself so the manifest write, run-pointer update, and lock release still run. Two extra steps are required compared to Path A:
 
 1. Copy the current run's PII-polish ledger into `$LIB_TARGET` before promote. `lock promote --dir` internally runs `validatePIIGateForPromote` against the target directory, which reads `$LIB_TARGET/.printing-press-pii-polish.json`. After `regen-merge --apply` the generator-emitted Go files have fresh line numbers, so the prior reprint's ledger (still sitting in `$LIB_TARGET` from the last atomic swap) has stale `{file, line, kind, span}` identity keys for those files and previously-accepted findings re-surface as pending — the gate fails before the swap and the lock stays held. Bringing the current run's ledger over fixes the identity match for generator-emitted files; hand-authored files with new findings still surface correctly as pending.
@@ -223,6 +227,11 @@ mkdir -p "$PRESS_MANUSCRIPTS/$API_SLUG/$RUN_ID/research" "$PRESS_MANUSCRIPTS/$AP
 cp -r "$RESEARCH_DIR/." "$PRESS_MANUSCRIPTS/$API_SLUG/$RUN_ID/research/" 2>/dev/null || true
 cp -f "$API_RUN_DIR/research.json" "$PRESS_MANUSCRIPTS/$API_SLUG/$RUN_ID/research.json" 2>/dev/null || true
 cp -r "$PROOFS_DIR/." "$PRESS_MANUSCRIPTS/$API_SLUG/$RUN_ID/proofs/" 2>/dev/null || true
+# The gate reads acceptance first. Retire it only after the new skip is archived.
+ARCHIVED_PROOFS="$PRESS_MANUSCRIPTS/$API_SLUG/$RUN_ID/proofs"
+if [ ! -f "$PROOFS_DIR/phase5-acceptance.json" ] && cmp -s "$PROOFS_DIR/phase5-skip.json" "$ARCHIVED_PROOFS/phase5-skip.json"; then
+  rm -f "$ARCHIVED_PROOFS/phase5-acceptance.json"
+fi
 
 # Archive discovery artifacts (browser-sniff captures, URL lists, traffic analysis, browser-sniff report).
 # This local archive keeps raw captures for later runs on this machine.
@@ -242,7 +251,7 @@ if [ -d "$DISCOVERY_DIR" ]; then
       jq 'del(.log.entries[].response.content.text)' "$har" > "${har}.stripped" 2>/dev/null && mv "${har}.stripped" "$har" || rm -f "${har}.stripped"
     fi
   done
-  cp -r "$DISCOVERY_DIR" "$PRESS_MANUSCRIPTS/$API_SLUG/$RUN_ID/discovery" 2>/dev/null || true
+  cp -r "$DISCOVERY_DIR/." "$PRESS_MANUSCRIPTS/$API_SLUG/$RUN_ID/discovery" 2>/dev/null || true
 fi
 
 # Wipe live-auth scratch dir now that the run is archived. The directory lives

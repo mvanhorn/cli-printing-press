@@ -446,6 +446,41 @@ func TestWriteManifestForGenerateEmitsPatchesIndex(t *testing.T) {
 	assert.True(t, os.IsNotExist(err), "fresh print must not emit the legacy single-array file")
 }
 
+func TestPersistValidateGateFailurePreservesOtherFields(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, CLIManifestFilename)
+	require.NoError(t, os.WriteFile(path, []byte(`{
+  "schema_version": 1,
+  "api_name": "example",
+  "cli_name": "example-pp-cli",
+  "run_id": "20260101-000000",
+  "validate_gate_failure": "govulncheck ./...",
+  "research_only_field": "keep-me"
+}
+`), 0o644))
+
+	require.NoError(t, PersistValidateGateFailure(dir, ""))
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), "validate_gate_failure")
+	assert.Contains(t, string(raw), `"research_only_field": "keep-me"`)
+	assert.Contains(t, string(raw), `"cli_name": "example-pp-cli"`)
+
+	require.NoError(t, PersistValidateGateFailure(dir, "go test ./..."))
+	got, err := ReadCLIManifest(dir)
+	require.NoError(t, err)
+	assert.Equal(t, "go test ./...", got.ValidateGateFailure)
+	raw, err = os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), `"research_only_field": "keep-me"`)
+}
+
+func TestPersistValidateGateFailureMissingManifest(t *testing.T) {
+	err := PersistValidateGateFailure(t.TempDir(), "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "reading CLI manifest")
+}
+
 func TestWriteManifestForGenerateRecordsAndClearsValidateGateFailure(t *testing.T) {
 	dir := t.TempDir()
 	params := GenerateManifestParams{

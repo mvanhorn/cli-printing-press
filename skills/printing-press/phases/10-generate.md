@@ -851,6 +851,8 @@ GraphQL-only APIs:
 
 After generation:
 
+If `generate --validate` fails a quality gate, `.printing-press.json` records `validate_gate_failure` and later `scorecard`, `shipcheck`, and `publish` hold on that field. After curing the tree (for example a `go.mod` floor or a test/lint break), run `cli-printing-press validate --dir "$CLI_WORK_DIR"` to re-run the same gates and refresh the field. Do not hand-edit `validate_gate_failure`. When govulncheck reports standard-library findings fixed in a newer Go patch than this binary stamps, upgrade the `cli-printing-press` binary rather than deriving the printed `go` directive from the host toolchain.
+
 **Verify the CLI description across every surface.** A single curated one-liner is
 rendered into five files: `internal/cli/root.go` (`Short:`), `SKILL.md` frontmatter
 (`description:`), `.goreleaser.yaml` (`brews:` description), `internal/cli/agent_context.go`

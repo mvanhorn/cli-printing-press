@@ -67,8 +67,10 @@ learn-loop-example/internal/learn/patterns/apply.go
 
 # Self-learning documentation surfaces. README.md and SKILL.md gain
 # user-facing sections; AGENTS.md (the printed CLI's agent guide) gains
-# the Self-Learning Loop section from U7.
+# the Self-Learning Loop section from U7. SKILL.md keeps a short pointer;
+# the full agent protocol lives in references/automatic-learning.md.
 learn-loop-example/SKILL.md
+learn-loop-example/references/automatic-learning.md
 learn-loop-example/README.md
 learn-loop-example/AGENTS.md
 learn-loop-example/CLAUDE.md
