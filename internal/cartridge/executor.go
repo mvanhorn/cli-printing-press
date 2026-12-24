@@ -399,9 +399,9 @@ func DefaultBrowserOpenCommand(rawURL string) (browserCmd, hint string) {
 	return "", fmt.Sprintf("sign in at %s in your browser", rawURL)
 }
 
-// redirectPolicy limits redirects to allowed hosts, drops credentials when the
-// host changes, and refuses HTTPS to plaintext downgrades, which would resend
-// the session cookie or bearer token in the clear.
+// redirectPolicy limits redirects to allowed hosts, drops credentials once a
+// redirect leaves the original host, and refuses HTTPS to plaintext downgrades,
+// which would resend the session cookie or bearer token in the clear.
 func redirectPolicy(c *Cartridge) func(next *http.Request, via []*http.Request) error {
 	return func(next *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
@@ -417,9 +417,21 @@ func redirectPolicy(c *Cartridge) func(next *http.Request, via []*http.Request) 
 		if prev.Scheme == "https" && next.URL.Scheme != "https" {
 			return fmt.Errorf("redirect from https to %s on host %q blocked", next.URL.Scheme, next.URL.Hostname())
 		}
-		if !strings.EqualFold(prev.Hostname(), next.URL.Hostname()) {
+		// net/http copies the original headers onto every hop, so check the whole
+		// chain rather than only the previous request.
+		origin := via[0].URL.Hostname()
+		leftOrigin := !strings.EqualFold(origin, next.URL.Hostname())
+		for _, r := range via[1:] {
+			leftOrigin = leftOrigin || !strings.EqualFold(origin, r.URL.Hostname())
+		}
+		if leftOrigin {
 			next.Header.Del("Cookie")
 			next.Header.Del("Authorization")
+			if c.Auth.Header != "" {
+				next.Header.Del(c.Auth.Header)
+			}
+			// Referer carries the previous URL, including any auth query parameter.
+			next.Header.Del("Referer")
 		}
 		return nil
 	}
