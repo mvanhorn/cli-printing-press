@@ -27,6 +27,7 @@ func TestSelectEmittedGoDirectiveIgnoresHostToolchain(t *testing.T) {
 		"go1.26.7",
 		"go1.26.9",
 		"go1.26.10",
+		"go1.26.11",
 		"go1.26",
 		"go1.27.0",
 		"devel go1.27-abc123",
@@ -44,9 +45,9 @@ func TestSelectEmittedGoDirectiveIgnoresHostToolchain(t *testing.T) {
 func TestLibrarySafeGoDirectiveShape(t *testing.T) {
 	t.Parallel()
 
-	assert.Equal(t, "1.26.11", librarySafeGoDirective)
+	assert.Equal(t, "1.26.12", librarySafeGoDirective)
 	assert.Regexp(t, `^\d+\.\d+\.\d+$`, librarySafeGoDirective)
-	assert.GreaterOrEqual(t, semver.Compare("v"+librarySafeGoDirective, "v1.26.11"), 0)
+	assert.GreaterOrEqual(t, semver.Compare("v"+librarySafeGoDirective, "v1.26.12"), 0)
 }
 
 func TestLibrarySafeGoDirectiveDoesNotExceedPressGoMod(t *testing.T) {
@@ -71,17 +72,19 @@ func TestGeneratedGoModUsesLibrarySafeFloor(t *testing.T) {
 	goMod := readGeneratedFile(t, outputDir, "go.mod")
 	assert.Contains(t, goMod, "\ngo "+librarySafeGoDirective+"\n")
 	assert.Contains(t, goMod, "\ntoolchain go"+librarySafeGoDirective+"\n")
-	assert.Contains(t, goMod, "\ngo 1.26.11\n")
-	assert.Contains(t, goMod, "\ntoolchain go1.26.11\n")
+	assert.Contains(t, goMod, "\ngo 1.26.12\n")
+	assert.Contains(t, goMod, "\ntoolchain go1.26.12\n")
 	assert.NotContains(t, goMod, "\ngo 1.26\n")
 	assert.NotContains(t, goMod, "\ngo 1.26.5\n")
 	assert.NotContains(t, goMod, "\ngo 1.26.7\n")
 	assert.NotContains(t, goMod, "\ngo 1.26.9\n")
 	assert.NotContains(t, goMod, "\ngo 1.26.10\n")
+	assert.NotContains(t, goMod, "\ngo 1.26.11\n")
 	assert.NotContains(t, goMod, "\ntoolchain go1.26.5\n")
 	assert.NotContains(t, goMod, "\ntoolchain go1.26.7\n")
 	assert.NotContains(t, goMod, "\ntoolchain go1.26.9\n")
 	assert.NotContains(t, goMod, "\ntoolchain go1.26.10\n")
+	assert.NotContains(t, goMod, "\ntoolchain go1.26.11\n")
 
 	if copied := goPatchFromRuntime(runtime.Version()); copied != "" && copied != librarySafeGoDirective {
 		assert.NotContains(t, goMod, "\ngo "+copied+"\n")

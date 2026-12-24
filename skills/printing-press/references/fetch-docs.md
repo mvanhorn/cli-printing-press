@@ -27,7 +27,7 @@ Default behavior:
 - fails loudly on any final HTTP status other than `200`
 - writes captures under `${TMPDIR:-/tmp}/printing-press-fetch-docs/`
 - prints `path=`, `status=`, `content_type=`, and `effective_url=`
-- reuses a successful capture for 24 hours unless `--force` or `--ttl=0` is set
+- reuses a successful capture for 24 hours unless `--force` or `--ttl=0` is set; raw and `--md` results are cached separately, so each call gets the representation it asked for; a `--md` call that falls back to the raw capture is not cached, so the next `--md` call retries conversion
 
 Use `--force` or `--ttl=0` when validating route quirks such as trailing-slash `404` vs non-trailing-slash `200`.
 

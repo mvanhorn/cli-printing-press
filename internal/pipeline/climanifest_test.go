@@ -446,6 +446,34 @@ func TestWriteManifestForGenerateEmitsPatchesIndex(t *testing.T) {
 	assert.True(t, os.IsNotExist(err), "fresh print must not emit the legacy single-array file")
 }
 
+func TestWriteManifestForGenerateRecordsAndClearsValidateGateFailure(t *testing.T) {
+	dir := t.TempDir()
+	params := GenerateManifestParams{
+		APIName:   "test-api",
+		SpecSrcs:  []string{"https://example.com/openapi.json"},
+		OutputDir: dir,
+		RunID:     "20260517-091036",
+	}
+	params.ValidateGateFailure = "govulncheck ./..."
+	require.NoError(t, WriteManifestForGenerate(params))
+
+	got, err := ReadCLIManifest(dir)
+	require.NoError(t, err)
+	assert.Equal(t, "govulncheck ./...", got.ValidateGateFailure)
+	raw, err := os.ReadFile(filepath.Join(dir, CLIManifestFilename))
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), `"validate_gate_failure": "govulncheck ./..."`)
+
+	params.ValidateGateFailure = ""
+	require.NoError(t, WriteManifestForGenerate(params))
+	raw, err = os.ReadFile(filepath.Join(dir, CLIManifestFilename))
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), "validate_gate_failure")
+	got, err = ReadCLIManifest(dir)
+	require.NoError(t, err)
+	assert.Empty(t, got.ValidateGateFailure)
+}
+
 func TestWriteManifestForGeneratePreservesPatchesIndexOnRegen(t *testing.T) {
 	dir := t.TempDir()
 	specContent := []byte(`{"openapi": "3.0.0", "info": {"title": "Test"}}`)

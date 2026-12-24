@@ -18,23 +18,16 @@ import (
 // so tests can match on it without duplicating the string.
 const listEmptyMessage = "no domains captured yet — run: press-auth login <domain> --login-url <url>"
 
-// listRow holds one row's worth of pre-rendered data so the text and JSON
-// paths share the same classification logic.
-type listRow struct {
-	Domain     string
-	CapturedAt time.Time
-	JWTExpiry  time.Time
-	Report     statusReport
-	Corrupt    bool
-}
+const statusCorrupt statusState = "corrupt"
 
 func newListCmd(gf *GlobalFlags) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "list",
 		Short: "List every captured domain with its capture time and JWT expiry",
-		Long: `Walks the state directory (default ~/.press-auth/) and prints one row
-per captured domain. Output includes the domain, when it was captured,
-and when its stored JWT expires.
+		Long: `Lists saved sessions in ~/.press-auth/ without accessing Keychain.
+The state estimate uses stored dates only. It cannot confirm that cookies
+decrypt or that the site still accepts them. Use press-auth status <domain>
+to check one saved session.
 
 Use --json for machine-readable output suitable for piping into other
 tools (e.g. a status dashboard).`,
@@ -52,14 +45,27 @@ tools (e.g. a status dashboard).`,
 // each entry, and emits text or JSON. Stderr carries warnings (corrupt
 // files) so they don't poison stdout consumers like a piped --json.
 func runList(out, errOut io.Writer, gf *GlobalFlags, now time.Time) error {
-	dir, err := StateDir()
+	domains, err := listStateFiles()
 	if err != nil {
 		return &ExitError{Code: ExitUnknownError, Err: err}
 	}
-
-	rows, walkErr := collectListRows(dir, now)
-	if walkErr != nil {
-		return &ExitError{Code: ExitUnknownError, Err: walkErr}
+	rows := make([]statusReport, 0, len(domains))
+	for _, domain := range domains {
+		wire, err := readStateFile(domain)
+		if errors.Is(err, ErrStateNotFound) {
+			// Removed since directory enumeration.
+			continue
+		}
+		if err != nil {
+			rows = append(rows, statusReport{
+				Domain:   domain,
+				State:    statusCorrupt,
+				Recovery: "Check the saved session metadata for this entry.",
+			})
+			continue
+		}
+		dates := &State{CapturedAt: wire.CapturedAt, JWTExpiry: wire.JWTExpiry}
+		rows = append(rows, classifyStatus(domain, dates, now))
 	}
 
 	if len(rows) == 0 {
@@ -71,9 +77,6 @@ func runList(out, errOut io.Writer, gf *GlobalFlags, now time.Time) error {
 		return nil
 	}
 
-	// Stable sort by domain so output is reproducible.
-	sort.Slice(rows, func(i, j int) bool { return rows[i].Domain < rows[j].Domain })
-
 	if gf != nil && gf.JSON {
 		emitListJSON(out, rows)
 		return nil
@@ -82,67 +85,12 @@ func runList(out, errOut io.Writer, gf *GlobalFlags, now time.Time) error {
 	return nil
 }
 
-// collectListRows walks the state directory and builds a row per .json
-// file. A missing directory returns an empty slice with nil error so the
-// caller can render the empty-state message identically. Read/decrypt
-// failures show up as corrupt rows; only fatal walk errors short-circuit.
-func collectListRows(dir string, now time.Time) ([]listRow, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("reading state directory: %w", err)
-	}
-
-	var rows []listRow
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		if !strings.HasSuffix(name, ".json") {
-			continue
-		}
-		domain := strings.TrimSuffix(name, ".json")
-
-		st, loadErr := Load(domain)
-		if loadErr != nil {
-			if errors.Is(loadErr, ErrStateNotFound) {
-				// Disappeared between ReadDir and Load — skip quietly.
-				continue
-			}
-			// Corrupt entry: surface the row with a recovery hint, never
-			// the underlying error (which could contain bytes we'd rather
-			// not log).
-			rows = append(rows, listRow{
-				Domain:  domain,
-				Corrupt: true,
-				Report: statusReport{
-					Domain:   domain,
-					State:    "corrupt",
-					Recovery: "press-auth forget " + domain + " --yes",
-					Now:      now,
-				},
-			})
-			continue
-		}
-		rows = append(rows, listRow{
-			Domain:     domain,
-			CapturedAt: st.CapturedAt,
-			JWTExpiry:  st.JWTExpiry,
-			Report:     classifyStatus(domain, st, now),
-		})
-	}
-	return rows, nil
-}
-
-func emitListText(out, errOut io.Writer, rows []listRow) {
+func emitListText(out, errOut io.Writer, rows []statusReport) {
 	// Surface corrupt entries up top so the user sees them before the
 	// table scrolls them off-screen.
 	for _, r := range rows {
-		if r.Corrupt {
-			fmt.Fprintf(errOut, "warning: state file for %q failed to decrypt — run: press-auth forget %s --yes\n", r.Domain, r.Domain)
+		if r.State == statusCorrupt {
+			fmt.Fprintf(errOut, "warning: cannot read session metadata for %q. %s\n", r.Domain, r.Recovery)
 		}
 	}
 
@@ -150,8 +98,8 @@ func emitListText(out, errOut io.Writer, rows []listRow) {
 	fmt.Fprintln(tw, "DOMAIN\tCAPTURED\tEXPIRY\tSTATE")
 	for _, r := range rows {
 		captured := formatListTime(r.CapturedAt)
-		expiry := formatListTime(r.JWTExpiry)
-		state := formatListState(r.Report)
+		expiry := formatListTime(r.Expiry)
+		state := formatListState(r)
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", r.Domain, captured, expiry, state)
 	}
 	_ = tw.Flush()
@@ -178,27 +126,15 @@ func formatListState(r statusReport) string {
 		return fmt.Sprintf("expired (%s ago)", humanDuration(r.Now.Sub(r.Expiry)))
 	case statusFreshNoExp:
 		return "fresh (no expiry)"
-	case statusInvalidJWT:
-		return "invalid-jwt"
-	case "corrupt":
-		return "corrupt"
 	default:
 		return string(r.State)
 	}
 }
 
-func emitListJSON(out io.Writer, rows []listRow) {
+func emitListJSON(out io.Writer, rows []statusReport) {
 	jsonRows := make([]statusJSON, 0, len(rows))
 	for _, r := range rows {
-		if r.Corrupt {
-			jsonRows = append(jsonRows, statusJSON{
-				Domain:   r.Domain,
-				State:    "corrupt",
-				Recovery: "press-auth forget " + r.Domain + " --yes",
-			})
-			continue
-		}
-		jsonRows = append(jsonRows, reportToJSON(r.Report))
+		jsonRows = append(jsonRows, reportToJSON(r))
 	}
 	enc := json.NewEncoder(out)
 	enc.SetEscapeHTML(false)

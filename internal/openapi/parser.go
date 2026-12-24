@@ -9387,6 +9387,27 @@ func detectPagination(params []spec.Param, op *openapi3.Operation) *spec.Paginat
 			}
 		}
 	}
+	// A start-after parameter may be a filter or require the last item's ID.
+	// Only pair it with a cursor supplied by the response itself.
+	startAfter := false
+	if pag.Type == "" {
+		for _, name := range []string{"start_after", "starting_after"} {
+			if p, ok := paramsByKey[name]; ok && !p.HasDateFormat() {
+				pag.CursorParam = p.WireName()
+				startAfter = true
+				break
+			}
+		}
+	}
+	detectPaginationResponseFields(successResponseSchema(op), "", &pag, startAfter)
+	if startAfter {
+		if pag.NextCursorPath == "" {
+			pag.CursorParam = ""
+		} else {
+			pag.Type = "cursor" // nextPage carries an opaque token here.
+		}
+	}
+
 	// `size` is also a common domain filter, so require pagination wording in
 	// its description before treating it as the page length.
 	if pag.LimitParam == "" && pag.CursorParam != "" {
@@ -9395,16 +9416,6 @@ func detectPagination(params []spec.Param, op *openapi3.Operation) *spec.Paginat
 		}
 	}
 
-	// Also check for has_more in response schemas
-	if op != nil && op.Responses != nil {
-		success := selectSuccessResponse(op.Responses)
-		if success != nil && success.Value != nil {
-			schemaRef := selectResponseSchema(success.Value)
-			if schemaRef != nil && schemaRef.Value != nil {
-				detectPaginationResponseFields(schemaRef.Value, "", &pag)
-			}
-		}
-	}
 	// Some APIs accept both an after filter and an opaque cursor. Prefer the
 	// cursor when the response explicitly supplies its next value.
 	if cursor, ok := paramsByKey["cursor"]; ok && pag.Type == "cursor" &&
@@ -9543,7 +9554,7 @@ func describesPageSize(description string) bool {
 	return false
 }
 
-func detectPaginationResponseFields(schema *openapi3.Schema, prefix string, pag *spec.Pagination) {
+func detectPaginationResponseFields(schema *openapi3.Schema, prefix string, pag *spec.Pagination, startAfter bool) {
 	if schema == nil {
 		return
 	}
@@ -9601,10 +9612,41 @@ func detectPaginationResponseFields(schema *openapi3.Schema, prefix string, pag 
 			}
 		}
 
-		if prefix != "" || !isPaginationWrapperField(lower) || propRef == nil || propRef.Value == nil {
+		// HubSpot CRM v3: paging.next.after. Inside a pagination wrapper, a
+		// "next" object carrying a property named like the request cursor
+		// param is where the next cursor lives.
+		if prefix != "" && lower == "next" && pag.NextCursorPath == "" && pag.CursorParam != "" {
+			if nextSchema := schemaRefValue(propRef); nextSchema != nil {
+				nextNames := make([]string, 0, len(nextSchema.Properties))
+				for name := range nextSchema.Properties {
+					nextNames = append(nextNames, name)
+				}
+				sort.Strings(nextNames)
+				for _, name := range nextNames {
+					if strings.EqualFold(name, pag.CursorParam) {
+						pag.NextCursorPath = path + "." + name
+						if pag.Type == "" {
+							pag.Type = "cursor"
+						}
+						break
+					}
+				}
+			}
+		}
+
+		if prefix != "" || propRef == nil || propRef.Value == nil {
 			continue
 		}
-		detectPaginationResponseFields(propRef.Value, path, pag)
+		if isPaginationWrapperField(lower) {
+			detectPaginationResponseFields(propRef.Value, path, pag, false)
+		} else if startAfter && lower == "page" && pag.NextCursorPath == "" {
+			// A page object without a next cursor must not supply has_more.
+			candidate := *pag
+			detectPaginationResponseFields(propRef.Value, path, &candidate, false)
+			if candidate.NextCursorPath != "" {
+				*pag = candidate
+			}
+		}
 	}
 }
 

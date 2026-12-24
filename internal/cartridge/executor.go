@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -290,6 +292,113 @@ func renderTemplate(tmpl string, params map[string]string, urlEscape bool) strin
 	return out
 }
 
+func renderJSONBodyTemplate(tmpl string, params map[string]string) (string, error) {
+	trimmedTmpl := strings.TrimSpace(tmpl)
+	if trimmedTmpl == "" {
+		return "", nil
+	}
+	// Single-placeholder JSON passthrough (e.g. "{body_json}").
+	if strings.HasPrefix(trimmedTmpl, "{") && strings.HasSuffix(trimmedTmpl, "}") && strings.Count(trimmedTmpl, "{") == 1 && strings.Count(trimmedTmpl, "}") == 1 {
+		key := trimmedTmpl[1 : len(trimmedTmpl)-1]
+		if !strings.ContainsAny(key, "{}\"\n\r\t: ") {
+			val := strings.TrimSpace(params[key])
+			if val == "" {
+				return "", nil
+			}
+			if !json.Valid([]byte(val)) {
+				return "", fmt.Errorf("body parameter %q must be valid JSON", key)
+			}
+			return val, nil
+		}
+	}
+
+	var b strings.Builder
+	b.Grow(len(tmpl))
+	inString := false
+	escaped := false
+	for i := 0; i < len(tmpl); {
+		ch := tmpl[i]
+		if escaped {
+			b.WriteByte(ch)
+			escaped = false
+			i++
+			continue
+		}
+		if inString && ch == '\\' {
+			b.WriteByte(ch)
+			escaped = true
+			i++
+			continue
+		}
+		if ch == '"' {
+			b.WriteByte(ch)
+			inString = !inString
+			i++
+			continue
+		}
+		if ch == '{' {
+			if end := strings.IndexByte(tmpl[i+1:], '}'); end >= 0 {
+				key := tmpl[i+1 : i+1+end]
+				if key != "" && !strings.ContainsAny(key, "{}\"\n\r\t ") {
+					if val, ok := params[key]; ok {
+						encoded, err := json.Marshal(val)
+						if err != nil {
+							return "", err
+						}
+						if inString {
+							b.Write(encoded[1 : len(encoded)-1])
+						} else {
+							trimmedVal := strings.TrimSpace(val)
+							if trimmedVal != "" && json.Valid([]byte(trimmedVal)) {
+								b.WriteString(trimmedVal)
+							} else {
+								b.Write(encoded)
+							}
+						}
+						i += end + 2
+						continue
+					}
+				}
+			}
+		}
+		b.WriteByte(ch)
+		i++
+	}
+
+	out := b.String()
+	trimmedOut := strings.TrimSpace(out)
+	if (strings.HasPrefix(trimmedTmpl, "{") || strings.HasPrefix(trimmedTmpl, "[")) && trimmedOut != "" && !json.Valid([]byte(trimmedOut)) {
+		return "", fmt.Errorf("rendered JSON request body is invalid")
+	}
+	return out, nil
+}
+
+func helperBinaryInstalled(name string) bool {
+	if _, err := exec.LookPath(name); err == nil {
+		return true
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return false
+	}
+	_, err = os.Stat(filepath.Join(home, ".local", "bin", name))
+	return err == nil
+}
+
+// DefaultBrowserOpenCommand picks an available browser helper command for
+// interactive sign-in handoffs, or returns a neutral hint when none is present.
+func DefaultBrowserOpenCommand(rawURL string) (browserCmd, hint string) {
+	if helperBinaryInstalled("ardia") {
+		return fmt.Sprintf("ARDIA_BACKGROUND=1 ardia browse open %s", rawURL),
+			fmt.Sprintf("sign in via Ardia/Chrome at %s", rawURL)
+	}
+	if helperBinaryInstalled("browse") {
+		return fmt.Sprintf("browse open %s", rawURL),
+			fmt.Sprintf("sign in via browse at %s", rawURL)
+	}
+	return "", fmt.Sprintf("sign in at %s in your browser", rawURL)
+}
+
 func executeHTTP(ctx context.Context, c *Cartridge, cmd CommandSpec, params map[string]string, opts RunOptions) (any, int, string, error) {
 	rawURL := renderTemplate(cmd.URL, params, true)
 	parsedURL, err := url.Parse(rawURL)
@@ -340,8 +449,14 @@ func executeHTTP(ctx context.Context, c *Cartridge, cmd CommandSpec, params map[
 		}
 		contentType = "application/json"
 	} else if strings.TrimSpace(cmd.Body) != "" {
-		bodyBytes = []byte(renderTemplate(cmd.Body, params, false))
-		contentType = "application/json"
+		renderedBody, err := renderJSONBodyTemplate(cmd.Body, params)
+		if err != nil {
+			return nil, 0, "", &ExecError{Code: ExitUsage, Class: ClassUsage, Message: err.Error()}
+		}
+		if renderedBody != "" {
+			bodyBytes = []byte(renderedBody)
+			contentType = "application/json"
+		}
 	}
 
 	if opts.DryRun {
@@ -391,14 +506,16 @@ func executeHTTP(ctx context.Context, c *Cartridge, cmd CommandSpec, params map[
 		if loginURL == "" {
 			loginURL = parsedURL.Scheme + "://" + parsedURL.Hostname()
 		}
+		browserCmd, browserHint := DefaultBrowserOpenCommand(loginURL)
 		return nil, 0, "", &ExecError{
 			Code:    ExitAuth,
 			Class:   ClassAuthError,
 			Message: authErr.Error(),
+			Hint:    fmt.Sprintf("%s, then run `pp auth sync %s`", browserHint, c.Name),
 			Handoff: &HandoffHint{
 				Action:     "sign_in",
 				URL:        loginURL,
-				BrowserCmd: fmt.Sprintf("ARDIA_BACKGROUND=1 ardia browse open %s", loginURL),
+				BrowserCmd: browserCmd,
 				Reason:     "active session or credential required for " + c.Name,
 				ResumeCmd:  fmt.Sprintf("pp auth sync %s", c.Name),
 			},
@@ -488,16 +605,17 @@ func executeHTTP(ctx context.Context, c *Cartridge, cmd CommandSpec, params map[
 		if loginURL == "" {
 			loginURL = parsedURL.Scheme + "://" + parsedURL.Hostname()
 		}
+		browserCmd, browserHint := DefaultBrowserOpenCommand(loginURL)
 		return nil, resp.StatusCode, authRes.Source, &ExecError{
 			Code:       ExitAuth,
 			HTTPStatus: resp.StatusCode,
 			Class:      ClassAuthError,
 			Message:    fmt.Sprintf("HTTP %d authentication/authorization failure from %s", resp.StatusCode, parsedURL.Hostname()),
-			Hint:       fmt.Sprintf("sign in via Ardia/Chrome or run `pp auth sync %s`", c.Name),
+			Hint:       fmt.Sprintf("%s, then run `pp auth sync %s`", browserHint, c.Name),
 			Handoff: &HandoffHint{
 				Action:     "sign_in",
 				URL:        loginURL,
-				BrowserCmd: fmt.Sprintf("ARDIA_BACKGROUND=1 ardia browse open %s", loginURL),
+				BrowserCmd: browserCmd,
 				Reason:     fmt.Sprintf("HTTP %d from %s - human sign-in, 2FA, or Passkey required", resp.StatusCode, parsedURL.Hostname()),
 				ResumeCmd:  fmt.Sprintf("pp auth sync %s", c.Name),
 			},
@@ -621,14 +739,98 @@ func executeLocalSQLite(ctx context.Context, cmd CommandSpec, params map[string]
 }
 
 func executeLocalFiles(cmd CommandSpec, params map[string]string, opts RunOptions) (any, error) {
-	pattern, err := expandTilde(renderTemplate(cmd.Glob, params, false))
-	if err != nil {
-		return nil, err
+	rootSpec, hasRoot := staticGlobRoot(cmd)
+	usesParams := strings.Contains(cmd.Glob, "{")
+	if strings.TrimSpace(cmd.Root) != "" || usesParams {
+		if !hasRoot {
+			return nil, &ExecError{Code: ExitUsage, Class: ClassUsage, Message: fmt.Sprintf("local-files glob %q requires root or static directory prefix", cmd.Glob)}
+		}
+		for k, v := range params {
+			if strings.Contains(cmd.Glob, "{"+k+"}") {
+				if err := validateRelativeGlobPattern(v); err != nil {
+					return nil, &ExecError{Code: ExitUsage, Class: ClassUsage, Message: fmt.Sprintf("invalid path parameter %q: %v", k, err)}
+				}
+			}
+		}
 	}
+
+	trimmedGlob := strings.TrimSpace(cmd.Glob)
+	renderedGlob := strings.TrimSpace(renderTemplate(trimmedGlob, params, false))
+	var expandedRoot string
+	var globBaseDir string
+	var relGlob string
+	var pattern string
+	var err error
+	if strings.TrimSpace(cmd.Root) != "" {
+		if err := validateRelativeGlobPattern(renderedGlob); err != nil {
+			return nil, &ExecError{Code: ExitUsage, Class: ClassUsage, Message: fmt.Sprintf("invalid glob %q: %v", renderedGlob, err)}
+		}
+		expandedRoot, err = expandTilde(rootSpec)
+		if err != nil {
+			return nil, err
+		}
+		globBaseDir = expandedRoot
+		relGlob = renderedGlob
+		pattern = filepath.Join(expandedRoot, renderedGlob)
+	} else if hasRoot {
+		expandedRoot, err = expandTilde(rootSpec)
+		if err != nil {
+			return nil, err
+		}
+		if rest, ok := strings.CutPrefix(renderedGlob, rootSpec); ok {
+			relGlob = strings.TrimLeft(rest, `/\`)
+			globBaseDir = expandedRoot
+			pattern = filepath.Join(expandedRoot, relGlob)
+		} else {
+			pattern, err = expandTilde(renderedGlob)
+			if err != nil {
+				return nil, err
+			}
+		}
+	} else if strings.HasPrefix(renderedGlob, "~/") || strings.HasPrefix(renderedGlob, `~\`) {
+		home, herr := expandTilde("~")
+		if herr != nil {
+			return nil, herr
+		}
+		globBaseDir = home
+		relGlob = renderedGlob[2:]
+		pattern = filepath.Join(home, relGlob)
+	} else {
+		pattern, err = expandTilde(renderedGlob)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	if opts.DryRun {
-		return map[string]any{"driver": DriverLocalFiles, "glob": pattern, "format": cmd.Format}, nil
+		dry := map[string]any{"driver": DriverLocalFiles, "glob": pattern, "format": cmd.Format}
+		if expandedRoot != "" {
+			dry["root"] = expandedRoot
+		}
+		return dry, nil
 	}
-	matches, err := filepath.Glob(pattern)
+
+	var absRoot string
+	if hasRoot {
+		resolvedRoot, err := filepath.EvalSymlinks(expandedRoot)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return []any{}, nil
+			}
+			return nil, &ExecError{Code: ExitUsage, Class: ClassUsage, Message: fmt.Sprintf("invalid root %q: %v", expandedRoot, err)}
+		}
+		absRoot, err = filepath.Abs(resolvedRoot)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var matches []string
+	if globBaseDir != "" {
+		matches, err = globUnderRoot(globBaseDir, relGlob)
+	} else {
+		matches, err = filepath.Glob(pattern)
+	}
 	if err != nil {
 		return nil, &ExecError{Code: ExitUsage, Class: ClassUsage, Message: fmt.Sprintf("invalid glob %q: %v", pattern, err)}
 	}
@@ -639,6 +841,20 @@ func executeLocalFiles(cmd CommandSpec, params map[string]string, opts RunOption
 		info, err := os.Stat(p)
 		if err != nil || info.IsDir() {
 			continue
+		}
+		if absRoot != "" {
+			resolvedMatch, err := filepath.EvalSymlinks(p)
+			if err != nil {
+				continue
+			}
+			absMatch, err := filepath.Abs(resolvedMatch)
+			if err != nil {
+				continue
+			}
+			rel, err := filepath.Rel(absRoot, absMatch)
+			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+				continue
+			}
 		}
 		raw, err := os.ReadFile(p)
 		if err != nil {
@@ -903,25 +1119,60 @@ func expandTilde(p string) (string, error) {
 	return p, nil
 }
 
+// globUnderRoot evaluates relPattern inside rootDir using os.DirFS so literal
+// glob metacharacters in rootDir (e.g. /home/dev[1]) are never parsed as
+// pattern syntax on Unix or Windows.
+func globUnderRoot(rootDir, relPattern string) ([]string, error) {
+	slashGlob := path.Clean(strings.ReplaceAll(strings.TrimSpace(relPattern), `\`, "/"))
+	if slashGlob == "." || slashGlob == "" {
+		return nil, nil
+	}
+	relMatches, err := fs.Glob(os.DirFS(rootDir), slashGlob)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(relMatches))
+	for _, rel := range relMatches {
+		out = append(out, filepath.Join(rootDir, filepath.FromSlash(rel)))
+	}
+	return out, nil
+}
+
 func expandLocalPath(raw string) (string, error) {
-	// Support comma-separated fallback candidate paths (e.g., Ardia -> Chrome).
+	// Support comma/pipe-separated fallback candidate paths (e.g., Ardia -> Chrome).
 	for candidate := range strings.SplitSeq(raw, "|") {
 		candidate = strings.TrimSpace(candidate)
 		if candidate == "" {
 			continue
 		}
-		expanded, err := expandTilde(candidate)
-		if err != nil {
-			continue
-		}
-		if strings.ContainsAny(expanded, "*?[") {
-			if matches, err := filepath.Glob(expanded); err == nil && len(matches) > 0 {
-				return matches[0], nil
+		if !strings.ContainsAny(candidate, "*?[") {
+			expanded, err := expandTilde(candidate)
+			if err != nil {
+				continue
+			}
+			if _, err := os.Stat(expanded); err == nil {
+				return expanded, nil
 			}
 			continue
 		}
-		if _, err := os.Stat(expanded); err == nil {
-			return expanded, nil
+		var matches []string
+		var err error
+		if strings.HasPrefix(candidate, "~/") || strings.HasPrefix(candidate, `~\`) {
+			home, herr := expandTilde("~")
+			if herr != nil {
+				continue
+			}
+			matches, err = globUnderRoot(home, candidate[2:])
+		} else {
+			expanded, eerr := expandTilde(candidate)
+			if eerr != nil {
+				continue
+			}
+			matches, err = filepath.Glob(expanded)
+		}
+		if err == nil && len(matches) > 0 {
+			slices.Sort(matches)
+			return matches[0], nil
 		}
 	}
 	first := strings.TrimSpace(strings.Split(raw, "|")[0])

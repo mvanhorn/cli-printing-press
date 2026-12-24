@@ -201,7 +201,8 @@ func MergeIntoFreshTree(snapshotDir, freshDir string, report *MergeReport, opts 
 	}
 
 	// Hidden-dir sweep skips .printing-press-patches; copy records back, then
-	// fail closed if a recorded file or call site did not survive the merge.
+	// fail closed if a recorded file or call site did not survive the merge,
+	// or a fresh print re-emitted a path listed in removed_files.
 	if err := pipeline.PreservePatchRecords(snapshotDir, freshDir); err != nil {
 		return fmt.Errorf("preserving patch records: %w", err)
 	}
