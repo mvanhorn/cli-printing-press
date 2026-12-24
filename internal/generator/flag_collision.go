@@ -64,12 +64,13 @@ func (g *Generator) dedupeFlagIdentifiers() error {
 // detected together.
 func dedupeEndpointIdentifiers(resKey, epName string, ep spec.Endpoint, asyncJobs map[string]AsyncJobInfo, usesBrowserHTTPTransport bool) (spec.Endpoint, error) {
 	flagIdents, flagNames := reservedFlagNamesForEndpoint(resKey, epName, ep, asyncJobs, usesBrowserHTTPTransport)
-	if err := validateAuthoredPublicFlags(resKey, epName, ep, flagNames); err != nil {
+	publicNames, err := validateAuthoredPublicFlags(resKey, epName, ep, flagNames)
+	if err != nil {
 		return ep, err
 	}
 
 	// Pass 1: query/path params populate the flag<Camel> namespace.
-	ep.Params = uniquifyIdentifiers(ep.Params, "flag", flagIdents, flagNames)
+	ep.Params = uniquifyIdentifiers(ep.Params, "flag", flagIdents, flagNames, publicNames)
 
 	// Pass 2: body fields populate the body<Camel> namespace, but their public
 	// input names share the namespace with every endpoint param. Positional path
@@ -90,14 +91,14 @@ func dedupeEndpointIdentifiers(resKey, epName string, ep spec.Endpoint, asyncJob
 	// sibling scalars. Multipart/form bodies skip the recursion because
 	// their emission keeps one var/flag per top-level param.
 	if bodyUsesFlatEmission(ep) {
-		ep.Body = uniquifyIdentifiers(ep.Body, "body", nil, bodyFlagNames)
+		ep.Body = uniquifyIdentifiers(ep.Body, "body", nil, bodyFlagNames, publicNames)
 	} else {
 		usedIdents := map[string]struct{}{}
 		usedFlags := map[string]struct{}{}
 		for k := range bodyFlagNames {
 			usedFlags[k] = struct{}{}
 		}
-		ep.Body = uniquifyBodyTree(ep.Body, "", "", usedIdents, usedFlags)
+		ep.Body = uniquifyBodyTree(ep.Body, "", "", usedIdents, usedFlags, publicNames)
 	}
 
 	return ep, nil
@@ -109,7 +110,7 @@ func dedupeEndpointIdentifiers(resKey, epName string, ep spec.Endpoint, asyncJob
 // levels so a nested leaf whose post-flatten Go identifier collides with a
 // sibling scalar at any level gets its IdentName suffixed via the existing
 // _2, _3, ... convention.
-func uniquifyBodyTree(body []spec.Param, identPrefix, flagPrefix string, usedIdents, usedFlags map[string]struct{}) []spec.Param {
+func uniquifyBodyTree(body []spec.Param, identPrefix, flagPrefix string, usedIdents, usedFlags map[string]struct{}, publicNames publicFlagUses) []spec.Param {
 	out := make([]spec.Param, len(body))
 	for i, p := range body {
 		if p.Type == "object" && len(p.Fields) > 0 {
@@ -133,7 +134,7 @@ func uniquifyBodyTree(body []spec.Param, identPrefix, flagPrefix string, usedIde
 			}
 			childIdent := identPrefix + toCamel(paramIdent(p))
 			childFlag := joinFlag(flagPrefix, publicFlagName(p))
-			p.Fields = uniquifyBodyTree(p.Fields, childIdent, childFlag, usedIdents, usedFlags)
+			p.Fields = uniquifyBodyTree(p.Fields, childIdent, childFlag, usedIdents, usedFlags, publicNames)
 			out[i] = p
 			continue
 		}
@@ -141,7 +142,7 @@ func uniquifyBodyTree(body []spec.Param, identPrefix, flagPrefix string, usedIde
 		flag := joinFlag(flagPrefix, publicFlagName(p))
 		_, identTaken := usedIdents[ident]
 		_, flagTaken := usedFlags[flag]
-		if !identTaken && !flagTaken {
+		if !identTaken && !flagTaken && flag != cobraHelpFlag {
 			usedIdents[ident] = struct{}{}
 			usedFlags[flag] = struct{}{}
 			out[i] = p
@@ -153,7 +154,7 @@ func uniquifyBodyTree(body []spec.Param, identPrefix, flagPrefix string, usedIde
 			candFlag := joinFlag(flagPrefix, flagName(candidate))
 			_, identTaken := usedIdents[candIdent]
 			_, flagTaken := usedFlags[candFlag]
-			if !identTaken && !flagTaken {
+			if !identTaken && !flagTaken && !publicNames.blocksSuffix(flag, candFlag) {
 				p.IdentName = candidate
 				usedIdents[candIdent] = struct{}{}
 				usedFlags[candFlag] = struct{}{}
@@ -214,7 +215,7 @@ func reservedFlagNamesForEndpoint(resKey, epName string, ep spec.Endpoint, async
 // fields; the prefix selects the Go-identifier namespace. The cobra flag-name
 // namespace is shared across both prefixes, so callers seed reservedFlags
 // with names already registered by an earlier pass.
-func uniquifyIdentifiers(params []spec.Param, identPrefix string, reservedIdents, reservedFlags map[string]struct{}) []spec.Param {
+func uniquifyIdentifiers(params []spec.Param, identPrefix string, reservedIdents, reservedFlags map[string]struct{}, publicNames publicFlagUses) []spec.Param {
 	if len(params) == 0 {
 		return params
 	}
@@ -236,7 +237,7 @@ func uniquifyIdentifiers(params []spec.Param, identPrefix string, reservedIdents
 		ident := identPrefix + toCamel(p.Name)
 		flag := publicFlagName(p)
 		if _, identTaken := usedIdents[ident]; !identTaken {
-			if _, flagTaken := usedFlags[flag]; !flagTaken {
+			if _, flagTaken := usedFlags[flag]; !flagTaken && flag != cobraHelpFlag {
 				usedIdents[ident] = struct{}{}
 				usedFlags[flag] = struct{}{}
 				out[i] = p
@@ -246,13 +247,13 @@ func uniquifyIdentifiers(params []spec.Param, identPrefix string, reservedIdents
 		for n := 2; ; n++ {
 			candidate := fmt.Sprintf("%s_%d", p.Name, n)
 			ident = identPrefix + toCamel(candidate)
-			flag = flagName(candidate)
+			candFlag := flagName(candidate)
 			_, identTaken := usedIdents[ident]
-			_, flagTaken := usedFlags[flag]
-			if !identTaken && !flagTaken {
+			_, flagTaken := usedFlags[candFlag]
+			if !identTaken && !flagTaken && !publicNames.blocksSuffix(flag, candFlag) {
 				p.IdentName = candidate
 				usedIdents[ident] = struct{}{}
-				usedFlags[flag] = struct{}{}
+				usedFlags[candFlag] = struct{}{}
 				out[i] = p
 				break
 			}
@@ -261,19 +262,31 @@ func uniquifyIdentifiers(params []spec.Param, identPrefix string, reservedIdents
 	return out
 }
 
-func validateAuthoredPublicFlags(resKey, epName string, ep spec.Endpoint, reservedFlags map[string]struct{}) error {
-	seen := map[string]publicFlagUse{}
-	for _, entry := range publicFlagEntries(ep.Params, "param") {
+// Cobra reads --help as a boolean before running a command. Positional
+// arguments and expanded object prefixes do not register a flag.
+const cobraHelpFlag = "help"
+
+// Keep explicit names and aliases available to the suffix search, even
+// when their owner comes later in the endpoint.
+func validateAuthoredPublicFlags(resKey, epName string, ep spec.Endpoint, reservedFlags map[string]struct{}) (publicFlagUses, error) {
+	seen := publicFlagUses{}
+	entries := publicFlagEntries(ep.Params, "param", true)
+	entries = append(entries, publicFlagEntries(ep.Body, "body", bodyUsesFlatEmission(ep))...)
+	for _, entry := range entries {
 		if err := validatePublicFlagEntry(resKey, epName, entry, reservedFlags, seen); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	for _, entry := range publicFlagEntries(ep.Body, "body") {
-		if err := validatePublicFlagEntry(resKey, epName, entry, reservedFlags, seen); err != nil {
-			return err
-		}
-	}
-	return nil
+	return seen, nil
+}
+
+type publicFlagUses map[string]publicFlagUse
+
+// Renaming help must not take --help-2 from a later field. Other
+// collisions keep their existing order unless a name is explicit.
+func (uses publicFlagUses) blocksSuffix(base, candidate string) bool {
+	use, found := uses[candidate]
+	return found && (base == cobraHelpFlag || use.explicit)
 }
 
 type publicFlagUse struct {
@@ -282,23 +295,27 @@ type publicFlagUse struct {
 }
 
 type publicFlagEntry struct {
+	isFlag   bool
 	name     string
 	label    string
 	explicit bool
 }
 
-func publicFlagEntries(params []spec.Param, kind string) []publicFlagEntry {
+func publicFlagEntries(params []spec.Param, kind string, flat bool) []publicFlagEntry {
 	entries := []publicFlagEntry{}
 	for _, p := range params {
+		isFlag := !p.Positional && !nestedBodyObject(p, flat)
 		public := publicFlagName(p)
 		nameExplicit := strings.TrimSpace(p.FlagName) != ""
 		entries = append(entries, publicFlagEntry{
+			isFlag:   isFlag,
 			name:     public,
 			label:    fmt.Sprintf("%s %q public name", kind, p.Name),
 			explicit: nameExplicit,
 		})
 		for _, alias := range p.Aliases {
 			entries = append(entries, publicFlagEntry{
+				isFlag:   isFlag,
 				name:     alias,
 				label:    fmt.Sprintf("%s %q alias", kind, p.Name),
 				explicit: true,
@@ -308,9 +325,9 @@ func publicFlagEntries(params []spec.Param, kind string) []publicFlagEntry {
 	return entries
 }
 
-func validatePublicFlagEntry(resKey, epName string, entry publicFlagEntry, reservedFlags map[string]struct{}, seen map[string]publicFlagUse) error {
+func validatePublicFlagEntry(resKey, epName string, entry publicFlagEntry, reservedFlags map[string]struct{}, seen publicFlagUses) error {
 	if entry.explicit {
-		if _, ok := reservedFlags[entry.name]; ok {
+		if _, ok := reservedFlags[entry.name]; ok || (entry.isFlag && entry.name == cobraHelpFlag) {
 			return fmt.Errorf("resource %q endpoint %q: %s %q collides with reserved flag --%s", resKey, epName, entry.label, entry.name, entry.name)
 		}
 	}

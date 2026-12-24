@@ -60,6 +60,84 @@ func TestGenerateDeduplicatesCamelCollidingParams(t *testing.T) {
 		"all three params must still be represented after dedup")
 }
 
+func TestGeneratedCobraHelpFlagCollision(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := minimalSpec("collide-help")
+	apiSpec.Auth = spec.AuthConfig{Type: "none"}
+	apiSpec.Resources["orders"] = spec.Resource{Endpoints: map[string]spec.Endpoint{
+		"list": {
+			Method: "GET", Path: "/orders",
+			Params: []spec.Param{{Name: "help", Type: "string"}},
+		},
+	}}
+	apiSpec.Resources["items"] = spec.Resource{Endpoints: map[string]spec.Endpoint{
+		"list": {Method: "GET", Path: "/items"},
+		"create": {
+			Method: "POST", Path: "/items",
+			Body: []spec.Param{{Name: "help", Type: "boolean"}},
+		},
+		"get": {
+			Method: "GET", Path: "/items/{id}",
+			Params: []spec.Param{{Name: "id", Type: "string", PathParam: true, Positional: true, Required: true, FlagName: "help"}},
+		},
+		"update": {
+			Method: "PATCH", Path: "/items",
+			Body: []spec.Param{{Name: "help", Type: "object", Fields: []spec.Param{{Name: "topic", Type: "string"}}}},
+		},
+		"replace": {
+			Method: "PUT", Path: "/items",
+			Body: []spec.Param{{Name: "guide", FlagName: "help", Type: "object", Fields: []spec.Param{{Name: "topic", Type: "string"}}}},
+		},
+		"find": {
+			Method: "GET", Path: "/items/find",
+			Params: []spec.Param{
+				{Name: "help", Type: "string"},
+				{Name: "topic", Type: "string", Aliases: []string{"help-2"}},
+			},
+		},
+		"send": {
+			Method: "POST", Path: "/items/send",
+			Body: []spec.Param{{Name: "help", Type: "string"}, {Name: "help-2", Type: "string"}},
+		},
+	}}
+
+	outputDir, binary := buildGeneratedBinary(t, apiSpec)
+	requireGeneratedCompiles(t, outputDir)
+	env := decoyCLIEnv(t)
+	for _, args := range [][]string{{"orders", "--help"}, {"items", "create", "-h"}} {
+		out, err := runGeneratedCLI(t, binary, env, args...)
+		require.NoError(t, err, out)
+		assert.Contains(t, out, "--help-2")
+	}
+
+	out, err := runGeneratedCLI(t, binary, env, "orders", "--dry-run")
+	require.NoError(t, err, out)
+	assert.NotContains(t, out, "help=")
+	out, err = runGeneratedCLI(t, binary, env, "orders", "--dry-run", "--help-2", "topic")
+	require.NoError(t, err, out)
+	assert.Contains(t, out, "help=topic")
+	body := dryRunRequestBody(t, binary, env, "items", "create", "--dry-run", "--help-2")
+	assert.Equal(t, true, body["help"])
+
+	out, err = runGeneratedCLI(t, binary, env, "items", "get", "42", "--dry-run")
+	require.NoError(t, err, out)
+	assert.Contains(t, out, "/items/42")
+	for command, key := range map[string]string{"update": "help", "replace": "guide"} {
+		body := dryRunRequestBody(t, binary, env, "items", command, "--dry-run", "--help-topic", "setup")
+		assert.Equal(t, map[string]any{"topic": "setup"}, body[key])
+	}
+
+	out, err = runGeneratedCLI(t, binary, env, "items", "find", "--dry-run", "--help-2", "setup", "--help-3", "guide")
+	require.NoError(t, err, out)
+	assert.Contains(t, out, "topic=setup")
+	assert.Contains(t, out, "help=guide")
+
+	body = dryRunRequestBody(t, binary, env, "items", "send", "--dry-run", "--help-2", "setup", "--help-3", "guide")
+	assert.Equal(t, "setup", body["help-2"])
+	assert.Equal(t, "guide", body["help"])
+}
+
 func TestGenerateRejectsAuthoredPublicFlagCollisions(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -97,6 +175,18 @@ func TestGenerateRejectsAuthoredPublicFlagCollisions(t *testing.T) {
 			},
 			method:  "POST",
 			wantErr: `body "address" public name "address" collides with param "s" public name`,
+		},
+		{
+			name:    "reserved help alias",
+			params:  []spec.Param{{Name: "topic", Type: "string", Aliases: []string{"help"}}},
+			method:  "GET",
+			wantErr: `collides with reserved flag --help`,
+		},
+		{
+			name:    "reserved help flag",
+			body:    []spec.Param{{Name: "guide", Type: "string", FlagName: "help"}},
+			method:  "POST",
+			wantErr: `collides with reserved flag --help`,
 		},
 		{
 			name: "reserved pagination flag",
