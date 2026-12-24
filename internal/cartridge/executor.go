@@ -399,6 +399,32 @@ func DefaultBrowserOpenCommand(rawURL string) (browserCmd, hint string) {
 	return "", fmt.Sprintf("sign in at %s in your browser", rawURL)
 }
 
+// redirectPolicy limits redirects to allowed hosts, drops credentials when the
+// host changes, and refuses HTTPS to plaintext downgrades, which would resend
+// the session cookie or bearer token in the clear.
+func redirectPolicy(c *Cartridge) func(next *http.Request, via []*http.Request) error {
+	return func(next *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("stopped after 5 redirects")
+		}
+		if !c.HostAllowed(next.URL.Hostname()) {
+			return fmt.Errorf("redirect to disallowed host %q blocked by trust.allowed_hosts", next.URL.Hostname())
+		}
+		if len(via) == 0 {
+			return nil
+		}
+		prev := via[len(via)-1].URL
+		if prev.Scheme == "https" && next.URL.Scheme != "https" {
+			return fmt.Errorf("redirect from https to %s on host %q blocked", next.URL.Scheme, next.URL.Hostname())
+		}
+		if !strings.EqualFold(prev.Hostname(), next.URL.Hostname()) {
+			next.Header.Del("Cookie")
+			next.Header.Del("Authorization")
+		}
+		return nil
+	}
+}
+
 func executeHTTP(ctx context.Context, c *Cartridge, cmd CommandSpec, params map[string]string, opts RunOptions) (any, int, string, error) {
 	rawURL := renderTemplate(cmd.URL, params, true)
 	parsedURL, err := url.Parse(rawURL)
@@ -526,20 +552,8 @@ func executeHTTP(ctx context.Context, c *Cartridge, cmd CommandSpec, params map[
 	client := opts.HTTPClient
 	if client == nil {
 		client = &http.Client{
-			Timeout: 20 * time.Second,
-			CheckRedirect: func(next *http.Request, via []*http.Request) error {
-				if len(via) >= 5 {
-					return errors.New("stopped after 5 redirects")
-				}
-				if !c.HostAllowed(next.URL.Hostname()) {
-					return fmt.Errorf("redirect to disallowed host %q blocked by trust.allowed_hosts", next.URL.Hostname())
-				}
-				if len(via) > 0 && !strings.EqualFold(via[len(via)-1].URL.Hostname(), next.URL.Hostname()) {
-					next.Header.Del("Cookie")
-					next.Header.Del("Authorization")
-				}
-				return nil
-			},
+			Timeout:       20 * time.Second,
+			CheckRedirect: redirectPolicy(c),
 		}
 	}
 
@@ -839,7 +853,8 @@ func executeLocalFiles(cmd CommandSpec, params map[string]string, opts RunOption
 	out := make([]any, 0, len(matches))
 	for _, p := range matches {
 		info, err := os.Stat(p)
-		if err != nil || info.IsDir() {
+		// Opening a FIFO with no writer blocks forever, so read regular files only.
+		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
 		if absRoot != "" {

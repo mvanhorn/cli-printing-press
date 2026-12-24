@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -211,6 +212,64 @@ func TestExecuteLocalSQLiteAndLocalFiles(t *testing.T) {
 	fRes, err := Execute(context.Background(), c, "files", RunOptions{Params: map[string]string{"query": "cartridges"}})
 	require.NoError(t, err)
 	assert.Equal(t, 1, fRes.RowCount)
+}
+
+func TestRedirectPolicyBlocksHTTPSDowngrade(t *testing.T) {
+	isolateEnv(t)
+	t.Setenv("PP_REDIRECT_TEST_TOKEN", "secret-token")
+
+	var plainHits atomic.Int32
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		plainHits.Add(1)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer plain.Close()
+
+	var finalAuth atomic.Value
+	secure := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/downgrade":
+			http.Redirect(w, r, plain.URL+"/final", http.StatusFound)
+		case "/same-scheme":
+			http.Redirect(w, r, "/final", http.StatusFound)
+		default:
+			finalAuth.Store(r.Header.Get("Authorization"))
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer secure.Close()
+
+	u, err := url.Parse(secure.URL)
+	require.NoError(t, err)
+	c := &Cartridge{
+		Schema:      SchemaVersionV1,
+		Name:        "redirect-demo",
+		Version:     "1.0.0",
+		Description: "Redirect policy",
+		Trust:       TrustPolicy{AllowedHosts: []string{u.Hostname()}, ReadOnly: true},
+		Auth: AuthConfig{
+			Strategy: AuthStrategyEnvBearer,
+			EnvVar:   "PP_REDIRECT_TEST_TOKEN",
+			Header:   "Authorization",
+			Prefix:   "Bearer ",
+		},
+		Commands: map[string]CommandSpec{
+			"downgrade":   {Description: "Redirects to http", Method: "GET", URL: secure.URL + "/downgrade"},
+			"same-scheme": {Description: "Redirects within https", Method: "GET", URL: secure.URL + "/same-scheme"},
+		},
+	}
+	require.NoError(t, c.Validate())
+	client := secure.Client()
+	client.CheckRedirect = redirectPolicy(c)
+
+	_, err = Execute(context.Background(), c, "downgrade", RunOptions{HTTPClient: client, SkipLockVerify: true})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "redirect from https to http")
+	assert.Zero(t, plainHits.Load(), "the plaintext endpoint must never be contacted")
+
+	_, err = Execute(context.Background(), c, "same-scheme", RunOptions{HTTPClient: client, SkipLockVerify: true})
+	require.NoError(t, err)
+	assert.Equal(t, "Bearer secret-token", finalAuth.Load())
 }
 
 func TestLockfileDetectsDrift(t *testing.T) {

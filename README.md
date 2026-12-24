@@ -36,7 +36,8 @@ pp onboard
 # 3. Check the fast path before opening a browser tab (<5ms across 616+ apps)
 pp route https://www.espn.com/nba/scoreboard
 
-# 4. Run an instant local Cartridge (~150ms, ~140 tokens, zero browser) or inside real Google Chrome (--via browse)
+# 4. Run an instant local Cartridge (~150ms, ~140 tokens, zero browser) or inside real Google Chrome
+#    (--via browse works on Cartridges only, not on Printing Press Library binaries)
 pp run espn scoreboard --compact --limit 5
 pp run espn scoreboard --via browse --compact --limit 5
 
@@ -50,6 +51,7 @@ pp record --backend auto https://example.com
 pp record --from-har ./capture.har --name my-app
 
 # 7. Query your unified local Personal Life Lake (~/.pp/lake.db, SQLite + FTS5, strictly read-only SQL)
+#    (`pp lake sync` and `run` ops in `pp batch` take Cartridges only)
 pp lake sync espn hackernews chrome-history
 pp lake search "nba"
 pp lake sql "SELECT source, title, url FROM lake_items ORDER BY synced_at DESC LIMIT 10"
