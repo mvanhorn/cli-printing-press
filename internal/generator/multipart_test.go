@@ -472,7 +472,8 @@ func TestGenerateBinaryResponseWritesRawBytes(t *testing.T) {
 
 	endpointSrc := readGeneratedFile(t, outputDir, "internal", "cli", "promoted_audio.go")
 	assert.Contains(t, endpointSrc, `binary response cannot be rendered as structured output`)
-	assert.Contains(t, endpointSrc, `cmd.OutOrStdout().Write(data)`)
+	assert.Contains(t, endpointSrc, `return writeBinaryStdout(cmd.OutOrStdout(), data)`)
+	assert.NotContains(t, endpointSrc, `cmd.OutOrStdout().Write(data)`)
 }
 
 // TestMCPMultipartFileParamConfinement locks the MCP multipart file-read

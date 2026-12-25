@@ -88,14 +88,14 @@ func shellOutToCLI(cliPath func() (string, error), commandPath []string, blocked
 			}
 			finalArgs = append(finalArgs, rawPositionals...)
 		}
+		if cmd != nil && !argsResolveTo(cmd, finalArgs) {
+			return boundedToolResultError("refusing positional arguments that select a different command; call that command's tool instead"), nil
+		}
+		if msg := localPathArgRefusal(finalArgs[len(prefixArgs):], flags); msg != "" {
+			return boundedToolResultError(msg), nil
+		}
 		workDir := ""
 		if readOnly {
-			if cmd != nil && !argsResolveTo(cmd, finalArgs) {
-				return boundedToolResultError("refusing positional arguments that select a different command; call that command's tool instead"), nil
-			}
-			if msg := localPathArgRefusal(finalArgs[len(prefixArgs):], flags); msg != "" {
-				return boundedToolResultError(msg), nil
-			}
 			dir, err := os.MkdirTemp("", "mcp-read-only-")
 			if err != nil {
 				return boundedToolResultError(fmt.Sprintf("creating child working directory: %v", err)), nil
@@ -126,12 +126,12 @@ func argsResolveTo(cmd *cobra.Command, args []string) bool {
 	return err != nil || found == cmd
 }
 
-// localPathArgRefusal refuses a read-only call when a flag value or positional
-// could name a path outside the child's empty working directory. A read-only
-// tool runs without a host prompt, so such a path would let it read anything
-// the server account can read, whether or not the flag is listed in
-// mcp:read-flags. The rule never touches the filesystem, so a refusal does not
-// reveal whether a path exists.
+// localPathArgRefusal refuses a mirrored call when a flag value or positional
+// could name a path outside the child's working directory (an empty temp dir
+// for read-only tools, the server's directory otherwise). Such a path would
+// let any tool read anything the server account can read, whether or not the
+// flag is listed in mcp:read-flags. The rule never touches the filesystem, so
+// a refusal does not reveal whether a path exists.
 func localPathArgRefusal(args []string, flags map[string]commandFlag) string {
 	for _, arg := range args {
 		label, value, items := "argument", arg, []string{arg}
@@ -145,7 +145,7 @@ func localPathArgRefusal(args []string, flags map[string]commandFlag) string {
 					if meta.boolKind {
 						continue
 					}
-					return fmt.Sprintf("refusing --%s without a value: read-only MCP tools accept a bare flag only when it is a boolean", name)
+					return fmt.Sprintf("refusing --%s without a value: MCP tools accept a bare flag only when it is a boolean", name)
 				}
 				flagValue = meta.noOptDefVal
 			}
@@ -153,7 +153,7 @@ func localPathArgRefusal(args []string, flags map[string]commandFlag) string {
 		}
 		for _, item := range items {
 			if leavesWorkDir(item) {
-				return fmt.Sprintf("refusing %s %q: read-only MCP tools do not accept absolute, home, or parent-relative paths", label, value)
+				return fmt.Sprintf("refusing %s %q: MCP tools do not accept absolute, home, or parent-relative paths", label, value)
 			}
 		}
 	}

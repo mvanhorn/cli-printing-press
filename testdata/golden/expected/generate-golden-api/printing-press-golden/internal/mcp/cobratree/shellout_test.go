@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2501,7 +2502,7 @@ func (c *countingFlagValue) String() string   { return "" }
 func (c *countingFlagValue) Set(string) error { *c++; return nil }
 func (c *countingFlagValue) Type() string     { return "counting" }
 
-func TestReadOnlyShellOutRefusesLocalPathValues(t *testing.T) {
+func TestShellOutRefusesLocalPathValues(t *testing.T) {
 	bin := writeArgvHelper(t)
 	secret := filepath.Join(t.TempDir(), "secret.txt")
 	if err := os.WriteFile(secret, []byte("token"), 0o600); err != nil {
@@ -2563,16 +2564,18 @@ func TestReadOnlyShellOutRefusesLocalPathValues(t *testing.T) {
 		{"structured positional", map[string]any{"target": secret}, "argument"},
 		{"raw args token", map[string]any{"args": "coins " + quotedSecret}, "argument"},
 	}
-	for _, tc := range refused {
-		t.Run(tc.name, func(t *testing.T) {
-			result := call(true, tc.args)
-			if !result.IsError {
-				t.Fatalf("read-only tool forwarded a local path: %s", toolResultText(result))
-			}
-			if got := toolResultText(result); !strings.Contains(got, "refusing "+tc.label) || !strings.Contains(got, "parent-relative paths") {
-				t.Fatalf("tool error = %q, want refusal naming %s", got, tc.label)
-			}
-		})
+	for _, readOnly := range []bool{true, false} {
+		for _, tc := range refused {
+			t.Run(fmt.Sprintf("%s readOnly=%v", tc.name, readOnly), func(t *testing.T) {
+				result := call(readOnly, tc.args)
+				if !result.IsError {
+					t.Fatalf("tool forwarded a local path: %s", toolResultText(result))
+				}
+				if got := toolResultText(result); !strings.Contains(got, "refusing "+tc.label) || !strings.Contains(got, "parent-relative paths") {
+					t.Fatalf("tool error = %q, want refusal naming %s", got, tc.label)
+				}
+			})
+		}
 	}
 
 	serverCwdEntry := "shellout.go"
@@ -2614,12 +2617,78 @@ func TestReadOnlyShellOutRefusesLocalPathValues(t *testing.T) {
 		t.Fatalf("resolving the command parsed flags in the server: Set ran %d times", customSets)
 	}
 
-	t.Run("non-read-only tool keeps forwarding paths", func(t *testing.T) {
-		result := call(false, map[string]any{"terms": secret})
-		if result.IsError {
-			t.Fatalf("non-read-only tool refused a path: %s", toolResultText(result))
+	for _, value := range accepted {
+		t.Run("non-read-only accepts "+value, func(t *testing.T) {
+			result := call(false, map[string]any{"terms": value})
+			if result.IsError {
+				t.Fatalf("non-read-only tool refused %q: %s", value, toolResultText(result))
+			}
+			got := decodeArgvResult(t, result)
+			want := []string{"market", "snapshot", "--terms=" + value}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("shellout argv = %#v, want %#v", got, want)
+			}
+		})
+	}
+	t.Run("non-read-only positional selecting subcommand", func(t *testing.T) {
+		result := call(false, map[string]any{"target": "detail"})
+		if got := toolResultText(result); !result.IsError || !strings.Contains(got, "select a different command") {
+			t.Fatalf("non-read-only tool let a positional select a subcommand: %s", got)
 		}
 	})
+}
+
+// A mutating command that reads a local data file (a positional or a config
+// flag) and can echo it back must not open files outside its working dir.
+func TestMutatingShellOutRefusesLocalDataFile(t *testing.T) {
+	bin := writeArgvHelper(t)
+	secret := filepath.Join(t.TempDir(), "private.csv")
+	if err := os.WriteFile(secret, []byte("month,revenue\nJan,1\n"), 0o600); err != nil {
+		t.Fatalf("write csv: %v", err)
+	}
+	root := &cobra.Command{Use: "root", TraverseChildren: true}
+	render := &cobra.Command{Use: "render [file]", Run: func(*cobra.Command, []string) {}}
+	render.Flags().Bool("print-config", false, "")
+	render.Flags().String("config", "", "")
+	render.Flags().String("x", "", "")
+	root.AddCommand(render)
+	positionals := []positionalArg{positionalArg{InputName: "file", Display: "[file]"}}
+	allowed := map[string]bool{"args": true, "file": true, "print-config": true, "config": true, "x": true}
+	handler := shellOutToCLI(func() (string, error) { return bin, nil }, []string{"render"}, map[string]bool{"args": true, "file": true}, allowed, positionals, false, nil, render)
+	call := func(args map[string]any) *mcplib.CallToolResult {
+		t.Helper()
+		result, err := handler(context.Background(), mcplib.CallToolRequest{Params: mcplib.CallToolParams{Arguments: args}})
+		if err != nil {
+			t.Fatalf("handler returned transport error: %v", err)
+		}
+		return result
+	}
+	sep := string(filepath.Separator)
+	for name, args := range map[string]map[string]any{
+		"structured absolute file":   {"file": secret, "print-config": true},
+		"raw args absolute file":     {"args": secret, "print-config": true},
+		"config flag absolute path":  {"config": secret, "print-config": true},
+		"structured home file":       {"file": "~" + sep + "private.csv"},
+		"raw args parent file":       {"args": ".." + sep + "private.csv"},
+		"config flag parent path":    {"config": ".." + sep + ".." + sep + "private.csv"},
+		"config flag home path":      {"config": "~" + sep + "private.csv"},
+		"structured parent escaping": {"file": "data" + sep + ".." + sep + ".." + sep + "private.csv"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			result := call(args)
+			if got := toolResultText(result); !result.IsError || !strings.Contains(got, "parent-relative paths") {
+				t.Fatalf("mutating tool forwarded a local file path: %s", got)
+			}
+		})
+	}
+	result := call(map[string]any{"file": "data.csv", "x": "month", "print-config": true})
+	if result.IsError {
+		t.Fatalf("mutating tool refused a non-escaping argument: %s", toolResultText(result))
+	}
+	want := []string{"render", "--print-config", "--x=month", "data.csv"}
+	if got := decodeArgvResult(t, result); !reflect.DeepEqual(got, want) {
+		t.Fatalf("render argv = %#v, want %#v", got, want)
+	}
 }
 
 func TestReadOnlyShellOutRunsChildInEmptyDirectory(t *testing.T) {
@@ -2662,7 +2731,7 @@ func main() {
 	}
 }
 
-func TestReadOnlyBareFlagChecksNoOptDefVal(t *testing.T) {
+func TestBareFlagChecksNoOptDefVal(t *testing.T) {
 	bin := writeArgvHelper(t)
 	secret := filepath.Join(t.TempDir(), "secret.txt")
 	root := &cobra.Command{Use: "root"}
@@ -2751,10 +2820,17 @@ func TestReadOnlyBareFlagChecksNoOptDefVal(t *testing.T) {
 		}
 	})
 
-	t.Run("non-read-only tool still forwards a bare flag", func(t *testing.T) {
+	t.Run("non-read-only tool refuses an optional value that leaves the work dir", func(t *testing.T) {
 		result := call(false, map[string]any{"ids": true})
+		if got := toolResultText(result); !result.IsError || !strings.Contains(got, "refusing --ids") {
+			t.Fatalf("tool error = %q, want refusal of --ids", got)
+		}
+	})
+
+	t.Run("non-read-only tool forwards a safe bare flag", func(t *testing.T) {
+		result := call(false, map[string]any{"format": true, "verbose": true})
 		if result.IsError {
-			t.Fatalf("non-read-only tool refused a bare flag: %s", toolResultText(result))
+			t.Fatalf("non-read-only tool refused a safe bare flag: %s", toolResultText(result))
 		}
 	})
 }
