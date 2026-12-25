@@ -265,7 +265,7 @@ Then ask the user via `AskUserQuestion` before continuing setup. The prompt fire
 - **question** (compose based on which are missing — pick the matching row):
   - Both missing: `"browser-use and agent-browser are not installed. These are the preferred Phase 1.7 browser-sniff backends — broadly useful for future runs and avoids mid-flight install prompts. (chrome-MCP is a narrow-case fallback, not a substitute.) Install now?"`
   - Only `browser-use` missing: `"browser-use is not installed. It is the preferred Phase 1.7 browser-sniff primary backend — broadly useful for future runs and avoids mid-flight install prompts. Install now?"`
-  - Only `agent-browser` missing: `"agent-browser is not installed. It is the secondary browser-sniff backend (used for cookie capture from running Chrome) — broadly useful for future runs and avoids mid-flight install prompts. Install now?"`
+  - Only `agent-browser` missing: `"agent-browser is not installed. It is the secondary browser-sniff backend (HAR capture with bodies, cookie export and session state) — broadly useful for future runs and avoids mid-flight install prompts. Install now?"`
 - **header:** `"Browser-sniff backends"`
 - **multiSelect:** `false`
 - **options:** compose based on which are missing — see below.
@@ -284,10 +284,12 @@ For `browser-use`:
 # Use `uv tool install` (not `uv pip install`). `uv pip install` targets the
 # active venv and won't put the binary in PATH outside it; `uv tool install`
 # creates an isolated env and symlinks the entry-point into `~/.local/bin`.
+# Stay in the range browser-sniff-capture.md Step 1c supports: 1.0+
+# removed the CLI subcommands (open, eval, ...) the capture flow uses.
 if command -v uv >/dev/null 2>&1; then
-  uv tool install browser-use
+  uv tool install 'browser-use>=0.12.3,<1.0'
 elif command -v pip >/dev/null 2>&1; then
-  pip install browser-use
+  pip install 'browser-use>=0.12.3,<1.0'
 else
   echo "Neither uv nor pip found. Install Python first: https://www.python.org/downloads/"
 fi

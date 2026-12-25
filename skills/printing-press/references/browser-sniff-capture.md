@@ -9,7 +9,7 @@
 
 ### Cardinal Rules
 
-1. **Prefer browser-use CLI mode for capture, but keep valid fallbacks.** Use browser-use CLI mode when available because it gives stable open/eval/scroll control and response interception without an LLM key. If browser-use is unavailable or incompatible, the valid fallback set is: `agent-browser` (when it can produce equivalent network capture artifacts), the Claude chrome-MCP (`mcp__claude-in-chrome__*` — drives the user's existing Chrome session via the browser extension; see Step 2e), computer-use as a visual-feedback aid for the manual-HAR flow (`mcp__computer-use__*` — read-only on browsers, used to take screenshots and guide the user; see Step 1d's manual-HAR expansion), or asking the user for a manual DevTools HAR. Do NOT substitute curl probing, JS bundle grepping, or agent-browser auto-connect alone for an approved browser capture. Detection of which fallbacks are actually available happens in Step 1; menu composition for failure-recovery selection is in Step 2c.5. Rule 5 (replayability) applies to all of these — fallback shape does not relax the success criterion.
+1. **Prefer browser-use CLI mode for capture, but keep valid fallbacks.** Use browser-use CLI mode when available because it gives stable open/eval/scroll control and response interception without an LLM key. The documented commands target browser-use `>=0.12.3,<1.0`; Step 1c probes for them before any capture. If browser-use is unavailable or incompatible, the valid fallback set is: `agent-browser` (when it can produce equivalent network capture artifacts), the Claude chrome-MCP (`mcp__claude-in-chrome__*` — drives the user's existing Chrome session via the browser extension; see Step 2e), computer-use as a visual-feedback aid for the manual-HAR flow (`mcp__computer-use__*` — read-only on browsers, used to take screenshots and guide the user; see Step 1d's manual-HAR expansion), or asking the user for a manual DevTools HAR. Do NOT substitute curl probing, JS bundle grepping, or agent-browser auto-connect alone for an approved browser capture. Detection of which fallbacks are actually available happens in Step 1; menu composition for failure-recovery selection is in Step 2c.5. Rule 5 (replayability) applies to all of these — fallback shape does not relax the success criterion.
 
 2. **Do NOT skip auth discovery when the session expires.** *(Only applies when `AUTH_SESSION_AVAILABLE=true` — the user confirmed they're logged in.)* If a Chrome profile loads but the session has expired (login page visible instead of account page), offer headed login as a fallback. Never proceed without auth just because the profile session was stale. For anonymous sniffs (no auth context), this rule does not apply.
 
@@ -119,10 +119,12 @@ If neither tool is installed, offer to install via `AskUserQuestion`. Do not ins
 # `uv pip install` targets the active venv and won't put the binary in PATH
 # outside it; `uv tool install` creates an isolated env and symlinks the
 # entry-point into `~/.local/bin`.
+# Install within the supported range (Step 1c): 1.0+ removed the CLI
+# subcommands this reference uses.
 if command -v uv >/dev/null 2>&1; then
-  uv tool install browser-use
+  uv tool install 'browser-use>=0.12.3,<1.0'
 elif command -v pip >/dev/null 2>&1; then
-  pip install browser-use
+  pip install 'browser-use>=0.12.3,<1.0'
 else
   echo "Neither uv nor pip found. Install Python first: https://www.python.org/downloads/"
   # Fall back to asking about agent-browser or manual HAR
@@ -161,20 +163,22 @@ After install, re-run detection. If `agent-browser` is now available and the use
 
 After detection (Step 1) or installation (Step 1b), verify the installed version supports the CLI commands the browser-sniff process needs.
 
-**For browser-use** — The CLI 2.0 commands (`open`, `eval`, `scroll`, `close`) all shipped in **v0.12.3**. Versions before that have an incomplete or experimental CLI that won't work for browser-sniff.
+**For browser-use**: supported range is `>=0.12.3,<1.0`. Every browser-use command in this reference (`open`, `eval`, `scroll`, `click`, `state`, `cookies`, `close`, `--profile`, `--session`) is the 0.x CLI surface. 0.12.3 is the first release that shipped all of them. browser-use 1.0.0 removed these subcommands and replaced the CLI with Python piped on stdin, so on 1.0 and later each one exits 2 with "The browser-use CLI changed in 1.0, and '<cmd>' was removed." Do not hard-pin a single version inside the range.
+
+Run the capability probe first. It reads `--help` only and launches no browser:
 
 ```bash
-# browser-use has no --version flag; get version from pip metadata
-BROWSER_USE_VERSION=$(pip show browser-use 2>/dev/null | grep -i '^Version:' | awk '{print $2}')
-MIN_BROWSER_USE="0.12.3"
-
-# Compare versions (lexicographic sort works for dotted semver)
-if printf '%s\n' "$MIN_BROWSER_USE" "$BROWSER_USE_VERSION" | sort -V | head -1 | grep -qx "$MIN_BROWSER_USE"; then
-  BROWSER_USE_COMPAT=true
-else
-  BROWSER_USE_COMPAT=false
-fi
+browser-use --help 2>&1 | grep -qE '^[[:space:]]+eval[[:space:]]' && BROWSER_USE_COMPAT=true || BROWSER_USE_COMPAT=false
 ```
+
+The probe is the gate; the version is for the report and the upgrade prompt. `pip show` misses `uv tool` installs, so check uv first:
+
+```bash
+BROWSER_USE_VERSION=$(uv tool list 2>/dev/null | awk '$1=="browser-use"{sub(/^v/,"",$2); print $2}')
+[ -n "$BROWSER_USE_VERSION" ] || BROWSER_USE_VERSION=$(pip show browser-use 2>/dev/null | awk 'tolower($1)=="version:"{print $2}')
+```
+
+When `BROWSER_USE_COMPAT=false`, treat it as a branch to the fallback path, not a debugging task. Do not read browser-use source, try alternate invocations, or rewrite the documented commands for the 1.0 Python interface. If agent-browser passes its check below, set `SNIFF_BACKEND="agent-browser"`. For an authenticated browser-sniff, run Step 1d next on its agent-browser paths, then continue with Step 2b in that authenticated session; for an anonymous browser-sniff, continue straight to Step 2b. Otherwise use the compatibility prompt below, whose options already cover installing an in-range browser-use, another backend, and manual HAR.
 
 **For agent-browser** — check that the `network` subcommand exists (needed for HAR capture):
 
@@ -189,19 +193,19 @@ fi
 
 **If the selected tool fails the compatibility check**, offer to upgrade via `AskUserQuestion`:
 
-> "Found **<tool>** v<version>, but browser-sniff requires v<min-version>+ for CLI capture commands. Would you like to upgrade?"
+> "Found **<tool>** v<version>, but browser-sniff needs <supported-range> for its CLI capture commands. Would you like to install a supported version?"
 >
 > Options:
-> 1. **Yes — upgrade <tool>** — runs the appropriate upgrade command (see below)
+> 1. **Yes, install a supported <tool>**: runs the matching command below
 > 2. **Try <other-tool> instead** — switch to the other backend (install it if needed)
 > 3. **Skip — I'll provide a HAR manually**
 
 **Upgrade commands:**
 
-- **browser-use**: `uv pip install --upgrade browser-use` (if `uv` available) or `pip install --upgrade browser-use`
+- **browser-use**: `uv tool install --force 'browser-use>=0.12.3,<1.0'` (if `uv` available) or `pip install 'browser-use>=0.12.3,<1.0'`. This moves a 1.0+ install back into the supported range and an older one up into it. A plain `--upgrade` now lands on 1.0+, which fails the probe.
 - **agent-browser**: `brew upgrade agent-browser` (if brew-installed) or `npm update -g agent-browser`
 
-After upgrade, re-check the version. If the upgrade resolves the issue, proceed to Step 2. If it doesn't, offer the next fallback (other tool or manual HAR).
+After the install, re-run the capability probe. If it passes, proceed to Step 2. If it doesn't, offer the next fallback (other tool or manual HAR).
 
 **Do NOT upgrade automatically.** Always ask permission first — upgrading packages can have side effects on the user's environment.
 
@@ -210,6 +214,8 @@ If the tool passes the version check, proceed to Step 1d (if authenticated brows
 #### Step 1d: Session Transfer (authenticated browser-sniff only)
 
 This step only runs when the user chose "authenticated browser-sniff" (from Phase 1.7's sniff-as-primary or sniff-as-enrichment prompts, or when `AUTH_SESSION_AVAILABLE=true` and the user confirmed).
+
+**When `SNIFF_BACKEND="agent-browser"`** (browser-use missing or failed the Step 1c probe), still run this step; only the browser-use commands change. For option 1 with Chrome running, stop after `agent-browser --state "$SESSION_STATE_FILE" open <url>` and skip the `browser-use --profile` restart. With Chrome not running, the profile option needs browser-use, so use the agent-browser headed login (option 2) instead. Run the session-active check below with `agent-browser eval` in place of `browser-use eval`. Then capture with Step 2b in that same authenticated agent-browser session.
 
 **Situation detection:**
 ```bash
@@ -269,7 +275,7 @@ If browser-use is not available, fall back to agent-browser headed login.
 
 If Chrome profile lock error occurs (Chrome is actually running): "Chrome's profile is locked. Quit Chrome first, or switch to option 2."
 
-**Session transfer vs capture are separate concerns.** Use agent-browser for session transfer only (grabbing cookies from a running Chrome). Always use browser-use for the actual capture (Steps 2a.*) because it has full DOM access via eval, scroll, click, and snapshot. Agent-browser's auto-connect mode cannot access the DOM or run eval — it can navigate and record HAR but cannot interact with pages.
+**Session transfer vs capture are separate concerns.** agent-browser covers more than session transfer: current builds record HAR with response bodies (`network har start --content all` / `network har stop <path>`), return per-request request and response bodies (`network request <id> --json`), export cookies (`cookies get --json`), and save and load session state (`state save` / `state load`). It also drives pages (`snapshot`, `click`, `eval`). Prefer browser-use for the capture itself (Steps 2a.*) when it passes the Step 1c probe, because its interceptor flow is the one this reference documents end to end. When browser-use is missing or fails the probe, agent-browser is a full capture backend (Step 2b), not a cookie-only helper.
 
 Recommended flow when Chrome IS running:
 1. Use agent-browser `--auto-connect state save` to grab cookies
@@ -725,13 +731,13 @@ browser-use close
 
 #### Step 2b: agent-browser capture (fallback)
 
-If browser-use is not available, use agent-browser with Claude driving the exploration. **Note:** agent-browser HAR does not include response bodies. Use the enriched capture workflow to get them.
+If browser-use is not available or fails the Step 1c probe, use agent-browser with Claude driving the exploration. Start the HAR with `--content all` so response bodies are embedded in it; the per-request enrichment below fills any body the HAR still lacks.
 
 1. **Browse and capture**:
    ```bash
    # agent-browser is headless by default; use --headed to show the browser window
    agent-browser open <target-url>
-   agent-browser network har start
+   agent-browser network har start --content all
    ```
 
 2. **Walk the user flow** using the snapshot-reason-act loop:
@@ -746,22 +752,22 @@ If browser-use is not available, use agent-browser with Claude driving the explo
    - Skip: navigation links, footer links, social media buttons, cookie/consent banners
    - Fill forms with realistic sample data based on the domain (real-looking addresses, names, etc.)
 
-3. **Capture response bodies** (agent-browser HAR omits them):
+3. **Stop HAR recording** so the bodies the HAR already holds are on disk. Keep the agent-browser session open (do not run `agent-browser close`) until step 4 is done:
+   ```bash
+   agent-browser network har stop "$DISCOVERY_DIR/browser-sniff-capture.har"
+   ```
+
+4. **Fill missing bodies** from the saved HAR. Read `$DISCOVERY_DIR/browser-sniff-capture.har` and list the API entries (JSON content-type, not analytics domains) whose `response.content.text` is empty. If none are empty, skip this step and use the HAR as the capture. Otherwise, or when the HAR was started without `--content all`, look up those requests in the still-open session:
    ```bash
    agent-browser network requests --type xhr,fetch --json
    ```
-   For each API request (filter by JSON content-type, skip analytics domains):
+   For each request still missing a body:
    ```bash
    agent-browser network request <request-id> --json
    # Apply browser-sniff pacing between response body fetches
    # These are direct API calls and most likely to trigger rate limits
    ```
    Combine HAR metadata + response bodies into an enriched capture JSON at `$DISCOVERY_DIR/browser-sniff-capture.json`.
-
-4. **Stop HAR recording**:
-   ```bash
-   agent-browser network har stop "$DISCOVERY_DIR/browser-sniff-capture.har"
-   ```
 
 #### Step 2e: Claude chrome-MCP capture (failure-recovery fallback)
 
