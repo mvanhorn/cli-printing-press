@@ -33,24 +33,25 @@ When `CODEX_MODE` is true, delegate code-writing tasks to Codex CLI. Claude stil
 
    a. **Read context** — Read the relevant source files from the generated CLI to extract actual code for the prompt. Use `head -50`, `grep -A 20`, or `cat` to get real code, not descriptions.
 
-   b. **Snapshot** — Create a clean restore point before Codex writes anything:
+   b. **Snapshot** — Copy the working directory before Codex writes anything. Do not use `git stash`: it takes earlier accepted tasks out of the tree and can touch stashes this run did not create.
    ```bash
-   cd "$PRESS_LIBRARY/<api>-pp-cli" && git add -A && git stash push -m "pre-codex-task"
+   cd "${API_RUN_DIR:?}" && r="codex-restore-${CLI_WORK_DIR##*/}" && [ ! -e "$r" ] && rm -rf "$r.tmp" && cp -pR "${CLI_WORK_DIR:?}/." "$r.tmp" && mv "$r.tmp" "$r" && cd "$CLI_WORK_DIR"
    ```
+   If the restore point (`codex-restore-` plus the folder name of `$CLI_WORK_DIR`) already exists, the last task on this CLI never finished: undo it with the step (g) command, including its failure rule, then snapshot again. Work done after the interruption is then in the kept `codex-failed-*` tree. If the snapshot still fails, skip steps (c) to (g) and implement this task directly.
 
-   c. **Assemble prompt** — Build a CODEX_PROMPT using the appropriate task type template (see below).
+   c. **Assemble prompt** — From `$CLI_WORK_DIR`, build a CODEX_PROMPT using the appropriate task type template (see below).
 
    d. **Delegate** — Remove any stale completion marker from a prior task, then pipe to Codex:
    ```bash
    # Model and reasoning effort inherit from ~/.codex/config.toml. Do not pin -m / -c here.
-   cd "$PRESS_LIBRARY/<api>-pp-cli" && rm -f _codex-result.json && echo "$CODEX_PROMPT" | codex exec \
+   cd "${CLI_WORK_DIR:?}" && rm -f _codex-result.json && echo "$CODEX_PROMPT" | codex exec \
      --yolo \
      -
    ```
 
    e. **Validate** — Check the completion marker first (self-describing on failure), then the build:
    ```bash
-   cd "$PRESS_LIBRARY/<api>-pp-cli"
+   cd "${CLI_WORK_DIR:?}"
    if [ ! -f _codex-result.json ] || [ "$(jq -r '.status // empty' _codex-result.json 2>/dev/null)" != "complete" ]; then
      echo "codex output marker missing — partial work may be present in $PWD; review before continuing" >&2
      false
@@ -58,20 +59,22 @@ When `CODEX_MODE` is true, delegate code-writing tasks to Codex CLI. Claude stil
      go build ./... && go vet ./...
    fi
    ```
-   Also verify `git diff --stat` shows a non-empty diff.
+   Also verify `diff -rq -x .git -x _codex-result.json "$API_RUN_DIR/codex-restore-${CLI_WORK_DIR##*/}" "$CLI_WORK_DIR"` lists a changed file.
 
    A missing or non-complete marker means Codex exited before finishing the prompt (sandbox abort, OOM, SIGINT, internal toolchain crash); the `if` branch prints the diagnostic itself so the agent does not have to second-guess which arm failed. Fall through to step (g) as a failure. Do NOT proceed to the next priority task with whatever Codex managed to write before bailing.
 
    f. **On success** — Discard the restore point and reset the failure counter:
    ```bash
-   git stash drop 2>/dev/null
+   mv "${API_RUN_DIR:?}/codex-restore-${CLI_WORK_DIR##*/}" "$API_RUN_DIR/codex-done-$(date +%s)-$$" && rm -rf "$API_RUN_DIR"/codex-done-*
    ```
-   Set `CODEX_CONSECUTIVE_FAILURES=0`.
+   Set `CODEX_CONSECUTIVE_FAILURES=0`. If only the `rm` fails, the task still counts as accepted: a leftover `codex-done-*` is not a restore point.
 
    g. **On failure** (build fails, vet fails, empty diff, or Codex error) — Revert and fall back:
    ```bash
-   git checkout -- . && git stash pop 2>/dev/null
+   cd "${API_RUN_DIR:?}" && r="codex-restore-${CLI_WORK_DIR##*/}" && [ -d "$r" ] && { [ ! -e "${CLI_WORK_DIR:?}" ] || mv "$CLI_WORK_DIR" "codex-failed-$(date +%s)-$$"; } && mv "$r" "$CLI_WORK_DIR" && cd "$CLI_WORK_DIR"
    ```
+   The failed tree is kept as `$API_RUN_DIR/codex-failed-*`. If the command fails, set `CODEX_MODE=false` and restore `$CLI_WORK_DIR` by hand from its restore point before continuing.
+
    Increment `CODEX_CONSECUTIVE_FAILURES`. Claude implements this task directly (standard non-codex path).
 
    h. **Circuit breaker** — If `CODEX_CONSECUTIVE_FAILURES` reaches 3:
@@ -227,13 +230,10 @@ When `CODEX_MODE` is true, delegate each bug fix to Codex. The shipcheck tools t
 
 2. **Read the code** — extract the actual broken code for context:
    ```bash
-   grep -n -A 10 "<broken pattern or function name>" "$PRESS_LIBRARY/<api>-pp-cli/<file>"
+   grep -n -A 10 "<broken pattern or function name>" "$CLI_WORK_DIR/<file>"
    ```
 
-3. **Snapshot** before Codex writes:
-   ```bash
-   cd "$PRESS_LIBRARY/<api>-pp-cli" && git add -A && git stash push -m "pre-codex-fix"
-   ```
+3. **Snapshot** before Codex writes, as in Phase 3 step (b), including its check for a leftover restore point. If it still fails, fix this bug directly.
 
 4. **Assemble and delegate** using the fix prompt template:
    ```
@@ -267,14 +267,14 @@ When `CODEX_MODE` is true, delegate each bug fix to Codex. The shipcheck tools t
 
    ```bash
    # Model and reasoning effort inherit from ~/.codex/config.toml. Do not pin -m / -c here.
-   cd "$PRESS_LIBRARY/<api>-pp-cli" && rm -f _codex-result.json && echo "$CODEX_PROMPT" | codex exec \
+   cd "${CLI_WORK_DIR:?}" && rm -f _codex-result.json && echo "$CODEX_PROMPT" | codex exec \
      --yolo \
      -
    ```
 
 5. **Validate** — same as Phase 3: check the completion marker first (self-describing on failure), then build and vet:
    ```bash
-   cd "$PRESS_LIBRARY/<api>-pp-cli"
+   cd "${CLI_WORK_DIR:?}"
    if [ ! -f _codex-result.json ] || [ "$(jq -r '.status // empty' _codex-result.json 2>/dev/null)" != "complete" ]; then
      echo "codex output marker missing — partial work may be present in $PWD; review before continuing" >&2
      false
@@ -282,10 +282,10 @@ When `CODEX_MODE` is true, delegate each bug fix to Codex. The shipcheck tools t
      go build ./... && go vet ./...
    fi
    ```
-   Also verify `git diff --stat` shows a non-empty diff. The `if` branch prints the diagnostic itself before exiting non-zero, so the agent does not have to second-guess which arm failed; fall through to step 7.
+   Also run the Phase 3 `diff` check. The `if` branch prints the diagnostic itself before exiting non-zero, so the agent does not have to second-guess which arm failed; fall through to step 7.
 
-6. **On success** — `git stash drop`, reset `CODEX_CONSECUTIVE_FAILURES=0`.
+6. **On success** — remove the restore point as in Phase 3 step (f), reset `CODEX_CONSECUTIVE_FAILURES=0`.
 
-7. **On failure** — `git checkout -- . && git stash pop`, increment `CODEX_CONSECUTIVE_FAILURES`, Claude fixes this bug directly.
+7. **On failure** — restore as in Phase 3 step (g), increment `CODEX_CONSECUTIVE_FAILURES`, Claude fixes this bug directly.
 
 8. **Circuit breaker** — shares the same counter from Phase 3. If already disabled, all fixes use Claude.
