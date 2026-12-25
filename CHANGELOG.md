@@ -1,5 +1,29 @@
 # Changelog
 
+## [4.36.3](https://github.com/mvanhorn/cli-printing-press/compare/v4.36.2...v4.36.3) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cli:** accept a reverse proxy's Host on HTTP MCP servers ([#5582](https://github.com/mvanhorn/cli-printing-press/issues/5582)) ([25d95d2](https://github.com/mvanhorn/cli-printing-press/commit/25d95d28b2d21398349737dea226ac7b4d95bf1b))
+* **cli:** accept removed_files on patch records ([#5567](https://github.com/mvanhorn/cli-printing-press/issues/5567)) ([ea2d1d5](https://github.com/mvanhorn/cli-printing-press/commit/ea2d1d592d772530d5b8d3773c861fad64961356))
+* **cli:** add validate --dir and stale-floor govulncheck diagnostic ([#5595](https://github.com/mvanhorn/cli-printing-press/issues/5595)) ([75c60ce](https://github.com/mvanhorn/cli-printing-press/commit/75c60ce394d65f872367017ab4772e172390b635))
+* **cli:** bump Go floor to 1.26.12 ([#5562](https://github.com/mvanhorn/cli-printing-press/issues/5562)) ([d104b2d](https://github.com/mvanhorn/cli-printing-press/commit/d104b2df86341c3513fde27073dc6b737db21b69)), refs [#5561](https://github.com/mvanhorn/cli-printing-press/issues/5561)
+* **cli:** detect start_after cursors with a page.nextPage response cursor ([#5576](https://github.com/mvanhorn/cli-printing-press/issues/5576)) ([817ee3e](https://github.com/mvanhorn/cli-printing-press/commit/817ee3e9e573d15c59f2cf01a24b7761490a25fd))
+* **cli:** exit 2 for invalid --data-source values ([#5545](https://github.com/mvanhorn/cli-printing-press/issues/5545)) ([ed9fcd7](https://github.com/mvanhorn/cli-printing-press/commit/ed9fcd76a22129a9329c420430534e40fd93ba6e))
+* **cli:** key the store scope backfill on the normalized parent FK column ([#5554](https://github.com/mvanhorn/cli-printing-press/issues/5554)) ([4a6407e](https://github.com/mvanhorn/cli-printing-press/commit/4a6407e6de4f01a26107dabe094dbfb10c29f06e))
+* **cli:** list press-auth sessions without accessing Keychain ([#5571](https://github.com/mvanhorn/cli-printing-press/issues/5571)) ([a78df97](https://github.com/mvanhorn/cli-printing-press/commit/a78df9707d7d33af8bc7f9bd47ac50e4c7b29d67))
+* **cli:** merge set body flags into --stdin JSON ([#5540](https://github.com/mvanhorn/cli-printing-press/issues/5540)) ([9e897da](https://github.com/mvanhorn/cli-printing-press/commit/9e897da5a1726a1f7c6178afbf4d1d211315f3e1))
+* **cli:** migrate pre-4.18 exponent numeric store ids ([#5557](https://github.com/mvanhorn/cli-printing-press/issues/5557)) ([3f12dc4](https://github.com/mvanhorn/cli-printing-press/commit/3f12dc41799565aa4847314c87dce017fe1d36c7))
+* **cli:** preserve large integers in generated --body-json requests ([#5601](https://github.com/mvanhorn/cli-printing-press/issues/5601)) ([ead1d51](https://github.com/mvanhorn/cli-printing-press/commit/ead1d51264d54ba1fb2e849b5a99afab8d849c72)), refs [#5597](https://github.com/mvanhorn/cli-printing-press/issues/5597)
+* **cli:** report a separate list total when count is the page size ([#5574](https://github.com/mvanhorn/cli-printing-press/issues/5574)) ([544e459](https://github.com/mvanhorn/cli-printing-press/commit/544e459504fb0b4f6a1efadb93e0ec4699812bed)), refs [#5573](https://github.com/mvanhorn/cli-printing-press/issues/5573)
+* **cli:** reserve --help for Cobra on generated endpoints ([#5602](https://github.com/mvanhorn/cli-printing-press/issues/5602)) ([c13333a](https://github.com/mvanhorn/cli-printing-press/commit/c13333ac098bdf8848d50220e4a7a43afa38733f)), refs [#5598](https://github.com/mvanhorn/cli-printing-press/issues/5598)
+* **cli:** sort group-by buckets deterministically on equal counts ([#5579](https://github.com/mvanhorn/cli-printing-press/issues/5579)) ([3d81eee](https://github.com/mvanhorn/cli-printing-press/commit/3d81eeeb5305e311a886e0f8cd16f7c7fb829bbc))
+* **cli:** warn when --base-dir catalog files differ from the staged package ([#5568](https://github.com/mvanhorn/cli-printing-press/issues/5568)) ([ea4f79f](https://github.com/mvanhorn/cli-printing-press/commit/ea4f79feb60d16ee7a8e0f01fa09fdfa8d87353c))
+* **skills:** keep accepted work and stashes in Codex delegation ([#5600](https://github.com/mvanhorn/cli-printing-press/issues/5600)) ([03f028b](https://github.com/mvanhorn/cli-printing-press/commit/03f028beb42374702032c72d07ad1895c6855e95))
+* **skills:** move SKILL.md's Automatic learning protocol to a reference file ([#5585](https://github.com/mvanhorn/cli-printing-press/issues/5585)) ([6ebefb0](https://github.com/mvanhorn/cli-printing-press/commit/6ebefb03ae067e7109c69aa97664c76035b8dc2e)), refs [#5004](https://github.com/mvanhorn/cli-printing-press/issues/5004)
+* **skills:** preserve hand-authored files when retrying a held reprint ([#5583](https://github.com/mvanhorn/cli-printing-press/issues/5583)) ([58d0ac1](https://github.com/mvanhorn/cli-printing-press/commit/58d0ac1ea00808112faca08c0b8c3e6fe1e6affd))
+
 ## [4.36.2](https://github.com/mvanhorn/cli-printing-press/compare/v4.36.1...v4.36.2) (2026-12-03)
 
 
