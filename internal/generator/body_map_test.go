@@ -793,7 +793,7 @@ func TestBodyJSONFallback_BodyMap(t *testing.T) {
 	wantSubstrings := []string{
 		`if flagBodyJSON != ""`,
 		`var parsedBodyJSON any`,
-		`json.Unmarshal([]byte(flagBodyJSON), &parsedBodyJSON)`,
+		`decodeStdinJSON([]byte(flagBodyJSON), &parsedBodyJSON)`,
 		`asMap, ok := parsedBodyJSON.(map[string]any)`,
 		`body = asMap`,
 		`--body-json must be a JSON object, got JSON %T`,
@@ -811,7 +811,7 @@ func TestBodyJSONFallback_BodyMap_ArrayBody(t *testing.T) {
 	wantSubstrings := []string{
 		`if flagBodyJSON != ""`,
 		`var parsedBodyJSON any`,
-		`json.Unmarshal([]byte(flagBodyJSON), &parsedBodyJSON)`,
+		`decodeStdinJSON([]byte(flagBodyJSON), &parsedBodyJSON)`,
 		`asArray, ok := parsedBodyJSON.([]any)`,
 		`body = asArray`,
 		`--body-json must be a JSON array, got JSON %T`,

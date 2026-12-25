@@ -9122,7 +9122,7 @@ func bodyJSONFallbackMap(endpoint spec.Endpoint, indent, bodyVar string) string 
 	var b strings.Builder
 	fmt.Fprintf(&b, "%sif flagBodyJSON != \"\" {\n", indent)
 	fmt.Fprintf(&b, "%s\tvar parsedBodyJSON any\n", indent)
-	fmt.Fprintf(&b, "%s\tif err := json.Unmarshal([]byte(flagBodyJSON), &parsedBodyJSON); err != nil {\n", indent)
+	fmt.Fprintf(&b, "%s\tif err := decodeStdinJSON([]byte(flagBodyJSON), &parsedBodyJSON); err != nil {\n", indent)
 	fmt.Fprintf(&b, "%s\t\treturn fmt.Errorf(\"parsing --body-json: %%w\", err)\n", indent)
 	fmt.Fprintf(&b, "%s\t}\n", indent)
 	if endpoint.BodyIsArray {
