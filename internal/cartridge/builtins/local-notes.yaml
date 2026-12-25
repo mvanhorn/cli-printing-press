@@ -1,0 +1,40 @@
+schema: pp-cartridge/v1
+name: local-notes
+version: "2.0.0"
+description: Index and search local Markdown notes or research briefs directly into your Personal Life Lake.
+category: productivity
+domains:
+  - local.notes
+trust:
+  read_only: true
+auth:
+  strategy: none
+commands:
+  search:
+    description: Search local Markdown documents under ~/Documents matching a relative glob pattern (defaults to *.md).
+    driver: local-files
+    root: "~/Documents"
+    glob: "{glob}"
+    format: markdown
+    params:
+      glob:
+        type: string
+        default: "*.md"
+        description: Relative file glob pattern under ~/Documents to scan
+      query:
+        type: string
+        default: ""
+        description: Optional case-insensitive text filter
+    compact_fields:
+      - name
+      - title
+      - modified
+      - path
+    sync_default: true
+    lake_projection:
+      entity: document
+      key: path
+      title: title
+      summary: excerpt
+      url: path
+      timestamp: modified
