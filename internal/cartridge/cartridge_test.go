@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -211,6 +214,188 @@ func TestExecuteLocalSQLiteAndLocalFiles(t *testing.T) {
 	fRes, err := Execute(context.Background(), c, "files", RunOptions{Params: map[string]string{"query": "cartridges"}})
 	require.NoError(t, err)
 	assert.Equal(t, 1, fRes.RowCount)
+}
+
+func TestRedirectPolicyBlocksHTTPSDowngrade(t *testing.T) {
+	isolateEnv(t)
+	t.Setenv("PP_REDIRECT_TEST_TOKEN", "secret-token")
+
+	var plainHits atomic.Int32
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		plainHits.Add(1)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer plain.Close()
+
+	var finalAuth atomic.Value
+	secure := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/downgrade":
+			http.Redirect(w, r, plain.URL+"/final", http.StatusFound)
+		case "/same-scheme":
+			http.Redirect(w, r, "/final", http.StatusFound)
+		default:
+			finalAuth.Store(r.Header.Get("Authorization"))
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer secure.Close()
+
+	u, err := url.Parse(secure.URL)
+	require.NoError(t, err)
+	c := &Cartridge{
+		Schema:      SchemaVersionV1,
+		Name:        "redirect-demo",
+		Version:     "1.0.0",
+		Description: "Redirect policy",
+		Trust:       TrustPolicy{AllowedHosts: []string{u.Hostname()}, ReadOnly: true},
+		Auth: AuthConfig{
+			Strategy: AuthStrategyEnvBearer,
+			EnvVar:   "PP_REDIRECT_TEST_TOKEN",
+			Header:   "Authorization",
+			Prefix:   "Bearer ",
+		},
+		Commands: map[string]CommandSpec{
+			"downgrade":   {Description: "Redirects to http", Method: "GET", URL: secure.URL + "/downgrade"},
+			"same-scheme": {Description: "Redirects within https", Method: "GET", URL: secure.URL + "/same-scheme"},
+		},
+	}
+	require.NoError(t, c.Validate())
+	client := secure.Client()
+	client.CheckRedirect = redirectPolicy(c)
+
+	_, err = Execute(context.Background(), c, "downgrade", RunOptions{HTTPClient: client, SkipLockVerify: true})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "redirect from https to http")
+	assert.Zero(t, plainHits.Load(), "the plaintext endpoint must never be contacted")
+
+	_, err = Execute(context.Background(), c, "same-scheme", RunOptions{HTTPClient: client, SkipLockVerify: true})
+	require.NoError(t, err)
+	assert.Equal(t, "Bearer secret-token", finalAuth.Load())
+}
+
+func TestRedirectPolicyDropsCredentialsAcrossHosts(t *testing.T) {
+	isolateEnv(t)
+	t.Setenv("PP_REDIRECT_TEST_TOKEN", "secret-token")
+
+	var mu sync.Mutex
+	var otherHostHits []http.Header
+	var otherURL, cdnURL string
+	record := func(r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		otherHostHits = append(otherHostHits, r.Header.Clone())
+	}
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		record(r)
+		if r.URL.Path == "/hop" {
+			http.Redirect(w, r, "/final", http.StatusFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer other.Close()
+
+	var sameHostKey atomic.Value
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cross":
+			http.Redirect(w, r, otherURL+"/hop", http.StatusFound)
+		case "/subdomain":
+			http.Redirect(w, r, cdnURL+"/hop", http.StatusFound)
+		case "/same":
+			http.Redirect(w, r, "/final", http.StatusFound)
+		default:
+			sameHostKey.Store(r.Header.Get("X-Api-Key"))
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer origin.Close()
+
+	originURL, err := url.Parse(origin.URL)
+	require.NoError(t, err)
+	otherParsed, err := url.Parse(other.URL)
+	require.NoError(t, err)
+	baseURL := "http://api.example.test:" + originURL.Port()
+	otherURL = "http://other.example.test:" + otherParsed.Port()
+	cdnURL = "http://cdn.api.example.test:" + otherParsed.Port()
+
+	// Resolve every test hostname to loopback so each hop has a distinct host.
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			_, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			return (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
+		},
+	}
+	defer transport.CloseIdleConnections()
+
+	run := func(t *testing.T, auth AuthConfig, path string) []http.Header {
+		t.Helper()
+		mu.Lock()
+		otherHostHits = nil
+		mu.Unlock()
+		c := &Cartridge{
+			Schema:      SchemaVersionV1,
+			Name:        "redirect-demo",
+			Version:     "1.0.0",
+			Description: "Redirect policy",
+			Trust: TrustPolicy{
+				AllowedHosts: []string{"api.example.test", "other.example.test", "cdn.api.example.test"},
+				ReadOnly:     true,
+			},
+			Auth: auth,
+			Commands: map[string]CommandSpec{
+				"fetch": {
+					Description: "Follows redirects",
+					Method:      "GET",
+					URL:         baseURL + path,
+				},
+			},
+		}
+		require.NoError(t, c.Validate())
+		client := &http.Client{Transport: transport, CheckRedirect: redirectPolicy(c)}
+		_, err := Execute(context.Background(), c, "fetch", RunOptions{HTTPClient: client, SkipLockVerify: true})
+		require.NoError(t, err)
+		mu.Lock()
+		defer mu.Unlock()
+		return otherHostHits
+	}
+
+	apiKey := AuthConfig{Strategy: AuthStrategyHeader, EnvVar: "PP_REDIRECT_TEST_TOKEN", Header: "X-Api-Key"}
+	bearer := AuthConfig{Strategy: AuthStrategyEnvBearer, EnvVar: "PP_REDIRECT_TEST_TOKEN", Header: "Authorization", Prefix: "Bearer "}
+	query := AuthConfig{Strategy: AuthStrategyHeader, EnvVar: "PP_REDIRECT_TEST_TOKEN", QueryParam: "api_key"}
+
+	for _, tc := range []struct {
+		name string
+		auth AuthConfig
+		path string
+	}{
+		{"custom header to another host", apiKey, "/cross"},
+		{"custom header to a subdomain", apiKey, "/subdomain"},
+		{"bearer token to another host", bearer, "/cross"},
+		{"bearer token to a subdomain", bearer, "/subdomain"},
+		{"query parameter to another host", query, "/cross"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hits := run(t, tc.auth, tc.path)
+			require.Len(t, hits, 2, "both hops on the other host must be reached")
+			for i, h := range hits {
+				for name, values := range h {
+					for _, v := range values {
+						assert.NotContains(t, v, "secret", "hop %d header %s", i+1, name)
+					}
+				}
+			}
+		})
+	}
+
+	t.Run("same host keeps the custom header", func(t *testing.T) {
+		assert.Empty(t, run(t, apiKey, "/same"))
+		assert.Equal(t, "secret-token", sameHostKey.Load())
+	})
 }
 
 func TestLockfileDetectsDrift(t *testing.T) {
