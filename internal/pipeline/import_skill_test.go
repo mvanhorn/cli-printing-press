@@ -36,6 +36,16 @@ func TestPrintingPressImportSkillBlocks(t *testing.T) {
 	setupBlock := bashBlock("\n## Setup")
 	importBlock := bashBlock("\n## Phase 3")
 
+	// The only host tools the blocks may use. Kept apart from the per-test stubs,
+	// because writing a stub over one of these symlinks would edit the real tool.
+	tools := t.TempDir()
+	for _, tool := range []string{
+		"awk", "basename", "bash", "cp", "date", "df", "dirname", "find", "mkdir",
+		"mktemp", "mv", "perl", "rm", "rmdir", "touch", "tr", "xargs",
+	} {
+		linkHostToolIfNeeded(t, tools, tool)
+	}
+
 	type fixture struct {
 		skillDir, libPath, apiSlug string
 		clone, pressHome, stubs    string
@@ -56,6 +66,7 @@ func TestPrintingPressImportSkillBlocks(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(src, "go.mod"), []byte("module github.com/mvanhorn/printing-press-library/"+f.libPath+"\n"), 0o644))
 		require.NoError(t, os.WriteFile(filepath.Join(src, ".manuscripts", "run-1", "research.json"), []byte("public\n"), 0o644))
 		writeExecutable(t, filepath.Join(f.stubs, "zip"), "#!/bin/sh\ntouch \"$2\"\n")
+		writeExecutable(t, filepath.Join(f.stubs, "go"), "#!/bin/sh\nexit 0\n")
 		t.Cleanup(func() {
 			zips, _ := filepath.Glob(filepath.Join("/tmp/printing-press", f.apiSlug+"-*.zip"))
 			for _, zip := range zips {
@@ -99,7 +110,7 @@ func TestPrintingPressImportSkillBlocks(t *testing.T) {
 			"PRINTING_PRESS_HOME=" + f.pressHome,
 			"PRINTING_PRESS_DISK_WARN_KB=0",
 			"PRINTING_PRESS_DISK_FAIL_KB=0",
-			"PATH=" + f.stubs + string(os.PathListSeparator) + os.Getenv("PATH"),
+			"PATH=" + f.stubs + string(os.PathListSeparator) + tools,
 		}
 		out, err := cmd.CombinedOutput()
 		return string(out), err
