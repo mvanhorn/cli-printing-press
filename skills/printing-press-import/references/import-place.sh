@@ -10,8 +10,8 @@
 #   ${PRINTING_PRESS_HOME:-$HOME/printing-press}/library/<api-slug>/             (CLI files)
 #   ${PRINTING_PRESS_HOME:-$HOME/printing-press}/manuscripts/<api-slug>/<run>/   (each run dir)
 #
-# Any pre-existing target dirs are removed first; back them up with
-# import-backup.sh before invoking this.
+# Pre-existing targets are replaced, and restored if placing fails. Back them up
+# with import-backup.sh before invoking this to keep them after a success.
 #
 # Usage:
 #   import-place.sh <staging-dir> <api-slug>
@@ -34,7 +34,34 @@ MAN_TARGET_ROOT="$PRESS_HOME/manuscripts/$API_SLUG"
 MAN_STAGE="$STAGING/.manuscripts"
 
 mkdir -p "$(dirname "$LIB_TARGET")"
-rm -rf "$LIB_TARGET"
+
+# Set whatever gets replaced aside until every move has succeeded. HOLD sits
+# under PRESS_HOME so that moving things back is a rename on the same filesystem.
+# Manuscripts are undone run by run: other runs may be archived meanwhile.
+HOLD=$(mktemp -d "$PRESS_HOME/.import-hold.XXXXXX")
+mkdir "$HOLD/placed-runs" "$HOLD/old-runs"
+restore() {
+  local entry
+  for entry in "$HOLD/placed-runs"/*/; do
+    [[ -d "$entry" ]] || continue
+    rm -rf "$MAN_TARGET_ROOT/$(basename "$entry")"
+  done
+  for entry in "$HOLD/old-runs"/*/; do
+    [[ -d "$entry" ]] || continue
+    mv "${entry%/}" "$MAN_TARGET_ROOT/$(basename "$entry")"
+  done
+  if [[ -d "$HOLD/library" ]]; then
+    rm -rf "$LIB_TARGET"
+    mv "$HOLD/library" "$LIB_TARGET"
+  fi
+  rmdir "$HOLD/placed-runs"/*/ 2>/dev/null || true
+  rmdir "$HOLD/placed-runs" "$HOLD/old-runs" "$HOLD"
+}
+trap restore EXIT
+
+if [[ -d "$LIB_TARGET" ]]; then
+  mv "$LIB_TARGET" "$HOLD/library"
+fi
 
 if [[ -d "$MAN_STAGE" ]]; then
   mkdir -p "$MAN_TARGET_ROOT"
@@ -42,7 +69,11 @@ if [[ -d "$MAN_STAGE" ]]; then
     [[ -d "$run_dir" ]] || continue
     run_name=$(basename "$run_dir")
     run_target="$MAN_TARGET_ROOT/$run_name"
-    rm -rf "$run_target"
+    if [[ -d "$run_target" ]]; then
+      mv "$run_target" "$HOLD/old-runs/$run_name"
+    fi
+    # Mark the run only once the old one is safe, since restore deletes marked runs.
+    mkdir "$HOLD/placed-runs/$run_name"
     mv "$run_dir" "$run_target"
   done
   rmdir "$MAN_STAGE" 2>/dev/null || true
@@ -50,6 +81,10 @@ fi
 
 # Now the staging dir contains only CLI files; move it into place.
 mv "$STAGING" "$LIB_TARGET"
+trap - EXIT
+rm -rf "$HOLD"
 
 echo "placed: $LIB_TARGET"
-[[ -d "$MAN_TARGET_ROOT" ]] && echo "manuscripts: $MAN_TARGET_ROOT"
+if [[ -d "$MAN_TARGET_ROOT" ]]; then
+  echo "manuscripts: $MAN_TARGET_ROOT"
+fi
