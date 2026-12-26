@@ -83,7 +83,7 @@ func TestPrintingPressImportSkillBlocks(t *testing.T) {
 	}
 	run := func(t *testing.T, shell, block string, f fixture) (string, error) {
 		t.Helper()
-		script := strings.NewReplacer("<skill-dir>", f.skillDir, "<lib-path>", f.libPath, "<api-slug>", f.apiSlug).Replace(block)
+		script := strings.NewReplacer("<skill-dir>", f.skillDir, "<lib-path>", f.libPath, "<api-slug>", f.apiSlug, "<clone-path>", f.clone).Replace(block)
 		cmd := exec.Command(shell, "-c", script)
 		cmd.Dir = t.TempDir()
 		cmd.Env = append(os.Environ(),
@@ -91,7 +91,6 @@ func TestPrintingPressImportSkillBlocks(t *testing.T) {
 			"PRINTING_PRESS_HOME="+f.pressHome,
 			"PRINTING_PRESS_DISK_WARN_KB=0",
 			"PRINTING_PRESS_DISK_FAIL_KB=0",
-			"CLONE_PATH="+f.clone,
 			"PATH="+f.stubs+string(os.PathListSeparator)+os.Getenv("PATH"),
 		)
 		out, err := cmd.CombinedOutput()
@@ -151,6 +150,14 @@ func TestPrintingPressImportSkillBlocks(t *testing.T) {
 			failures := map[string]func(t *testing.T, f *fixture){
 				"the slug is not filled in": func(t *testing.T, f *fixture) {
 					f.apiSlug = "<api-slug>"
+				},
+				"the slug is a dot path": func(t *testing.T, f *fixture) {
+					f.apiSlug = "."
+				},
+				"the clone path is not filled in": func(t *testing.T, f *fixture) {
+					f.clone = "<clone-path>"
+					// Falling back to GitHub would ignore a requested --from-clone.
+					writeExecutable(t, filepath.Join(f.stubs, "git"), "#!/bin/sh\necho 'placed: from GitHub'\nexit 1\n")
 				},
 				"fetch fails": func(t *testing.T, f *fixture) {
 					f.libPath = "library/other/absent"

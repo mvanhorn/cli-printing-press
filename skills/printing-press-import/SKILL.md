@@ -232,7 +232,7 @@ set -eu
 SCRIPTS_DIR="<skill-dir>/references"
 LIB_PATH="<lib-path>"   # .path of the registry entry
 API_SLUG="<api-slug>"   # .name of the registry entry
-CLONE_PATH="${CLONE_PATH:-}"   # the --from-clone path, if one was passed
+CLONE_PATH="<clone-path>"   # the --from-clone path, or empty to fetch from GitHub
 
 for _pp_script in fetch backup rewrite place; do
   if [ ! -f "$SCRIPTS_DIR/import-$_pp_script.sh" ]; then
@@ -241,7 +241,7 @@ for _pp_script in fetch backup rewrite place; do
   fi
 done
 case "$API_SLUG" in
-  ""|*[!a-z0-9._-]*) echo "[import-error] Invalid API_SLUG: '$API_SLUG'"; exit 1 ;;
+  ""|[!a-z0-9]*|*[!a-z0-9._-]*) echo "[import-error] Invalid API_SLUG: '$API_SLUG'"; exit 1 ;;
 esac
 
 STAGING=$(mktemp -d)
