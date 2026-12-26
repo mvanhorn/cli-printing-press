@@ -130,7 +130,7 @@ func TestPrintingPressSetupContractLeavesFreshRepoLocalBinaryAlone(t *testing.T)
 func TestPrintingPressSetupContractEmitsSkillStaleWhenSkillBelowBinaryFloor(t *testing.T) {
 	t.Parallel()
 
-	output, _, err := runPrintingPressSetupContractWithSkillFloor(t, setupBinaryFloor, setupBinaryFloor, "9.0.0")
+	output, _, err := runPrintingPressSetupContractWithSkillFloor(t, setupBinaryFloor, setupBinaryFloor, "9.0.0", "")
 	require.Error(t, err, "skill-stale must fail the setup contract; err=%v output=%q", err, output)
 
 	assert.Contains(t, output, "[skill-stale] printing-press skill v")
@@ -143,12 +143,48 @@ func TestPrintingPressSetupContractEmitsSkillStaleWhenSkillBelowBinaryFloor(t *t
 func TestPrintingPressSetupContractOmitsSkillStaleWhenSkillMeetsBinaryFloor(t *testing.T) {
 	t.Parallel()
 
-	output, _, err := runPrintingPressSetupContractWithSkillFloor(t, setupBinaryFloor, setupBinaryFloor, "3.0.0")
+	output, _, err := runPrintingPressSetupContractWithSkillFloor(t, setupBinaryFloor, setupBinaryFloor, "3.0.0", "")
 	require.NoError(t, err, output)
 
 	assert.NotContains(t, output, "[skill-stale]")
 	assert.NotContains(t, output, "[binary-below-min]")
 	assert.Contains(t, output, "PRINTING_PRESS_BIN=")
+}
+
+func TestPrintingPressSetupContractCodexModeNeedsExplicitToken(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		arguments string
+		enabled   bool
+	}{
+		{"Discord codex", true},
+		{"codex Discord", true},
+		{"Discord --codex", true},
+		{"--codex Discord", true},
+		{"Discord --codex wire the account on the Mac", true},
+		{"Discord CODEX", true},
+		{"codex", true},
+		{" codex ", true},
+		{"Discord codex\n", true},
+		{"Discord", false},
+		{"Discord wire the codex account on the Mac", false},
+		{"Discord\nwire codex (Mac) as the target\nthen ship", false},
+		{"Discord codex-cli wiring", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.arguments, func(t *testing.T) {
+			t.Parallel()
+
+			output, _, err := runPrintingPressSetupContractWithSkillFloor(t, setupBinaryFloor, setupBinaryFloor, "", tc.arguments)
+			require.NoError(t, err, output)
+			if tc.enabled {
+				assert.Contains(t, output, "Codex mode enabled")
+			} else {
+				assert.NotContains(t, output, "Codex mode enabled")
+			}
+		})
+	}
 }
 
 func TestPrintingPressSetupContractStopsBelowMinBinaryDespiteFreshCache(t *testing.T) {
@@ -1824,12 +1860,12 @@ func substringUntilNextHeader(t *testing.T, content, start, headerPrefix string)
 
 func runPrintingPressSetupContract(t *testing.T, localVersion, sourceVersion string) (output string, goLog string) {
 	t.Helper()
-	output, goLog, err := runPrintingPressSetupContractWithSkillFloor(t, localVersion, sourceVersion, "")
+	output, goLog, err := runPrintingPressSetupContractWithSkillFloor(t, localVersion, sourceVersion, "", "")
 	require.NoError(t, err, output)
 	return output, goLog
 }
 
-func runPrintingPressSetupContractWithSkillFloor(t *testing.T, localVersion, sourceVersion, minSkillVersion string) (output string, goLog string, err error) {
+func runPrintingPressSetupContractWithSkillFloor(t *testing.T, localVersion, sourceVersion, minSkillVersion, arguments string) (output string, goLog string, err error) {
 	t.Helper()
 
 	root := t.TempDir()
@@ -1876,6 +1912,9 @@ fi
 exit 0
 `)
 
+	// Codex mode stays off without an opt-in, so a codex binary only matters for that test
+	writeExecutable(t, filepath.Join(fakeBin, "codex"), "#!/bin/sh\nexit 0\n")
+
 	gitInit := exec.Command("git", "init")
 	gitInit.Dir = repo
 	gitInitOutput, err := gitInit.CombinedOutput()
@@ -1891,7 +1930,9 @@ exit 0
 	cmd := exec.Command("/bin/sh", scriptPath)
 	cmd.Dir = repo
 	cmd.Env = append(os.Environ(),
-		"ARGUMENTS=",
+		"ARGUMENTS="+arguments,
+		"CODEX_SANDBOX=",
+		"CODEX_SESSION_ID=",
 		"GO_LOG="+goLogPath,
 		"HOME="+home,
 		"PATH="+fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"),
