@@ -10,8 +10,8 @@
 #   ${PRINTING_PRESS_HOME:-$HOME/printing-press}/library/<api-slug>/             (CLI files)
 #   ${PRINTING_PRESS_HOME:-$HOME/printing-press}/manuscripts/<api-slug>/<run>/   (each run dir)
 #
-# Any pre-existing target dirs are removed first; back them up with
-# import-backup.sh before invoking this.
+# Pre-existing targets are replaced, and restored if placing fails. Back them up
+# with import-backup.sh before invoking this to keep them after a success.
 #
 # Usage:
 #   import-place.sh <staging-dir> <api-slug>
@@ -34,7 +34,32 @@ MAN_TARGET_ROOT="$PRESS_HOME/manuscripts/$API_SLUG"
 MAN_STAGE="$STAGING/.manuscripts"
 
 mkdir -p "$(dirname "$LIB_TARGET")"
-rm -rf "$LIB_TARGET"
+
+# Set the existing copy aside until every move has succeeded. HOLD sits under
+# PRESS_HOME so that moving things back is a rename on the same filesystem.
+HOLD=$(mktemp -d "$PRESS_HOME/.import-hold.XXXXXX")
+restore() {
+  if [[ -d "$HOLD/manuscripts" ]]; then
+    rm -rf "$MAN_TARGET_ROOT"
+    mv "$HOLD/manuscripts" "$MAN_TARGET_ROOT"
+  fi
+  if [[ -d "$HOLD/library" ]]; then
+    rm -rf "$LIB_TARGET"
+    mv "$HOLD/library" "$LIB_TARGET"
+  fi
+  rm -rf "$HOLD/manuscripts.partial"
+  rmdir "$HOLD"
+}
+trap restore EXIT
+
+if [[ -d "$MAN_TARGET_ROOT" ]]; then
+  # Rename after copying, so restore never sees a half-made copy.
+  cp -pR "$MAN_TARGET_ROOT" "$HOLD/manuscripts.partial"
+  mv "$HOLD/manuscripts.partial" "$HOLD/manuscripts"
+fi
+if [[ -d "$LIB_TARGET" ]]; then
+  mv "$LIB_TARGET" "$HOLD/library"
+fi
 
 if [[ -d "$MAN_STAGE" ]]; then
   mkdir -p "$MAN_TARGET_ROOT"
@@ -50,6 +75,10 @@ fi
 
 # Now the staging dir contains only CLI files; move it into place.
 mv "$STAGING" "$LIB_TARGET"
+trap - EXIT
+rm -rf "$HOLD"
 
 echo "placed: $LIB_TARGET"
-[[ -d "$MAN_TARGET_ROOT" ]] && echo "manuscripts: $MAN_TARGET_ROOT"
+if [[ -d "$MAN_TARGET_ROOT" ]]; then
+  echo "manuscripts: $MAN_TARGET_ROOT"
+fi

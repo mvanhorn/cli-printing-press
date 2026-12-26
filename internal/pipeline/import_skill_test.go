@@ -112,6 +112,14 @@ func TestPrintingPressImportSkillBlocks(t *testing.T) {
 				assert.Contains(t, readContractFile(t, filepath.Join(f.pressHome, "library", f.apiSlug, "go.mod")), "module "+f.apiSlug+"-pp-cli")
 			})
 
+			t.Run("succeeds for a CLI that has no manuscripts", func(t *testing.T) {
+				f := newFixture(t)
+				require.NoError(t, os.RemoveAll(filepath.Join(f.clone, f.libPath, ".manuscripts")))
+				out, err := run(t, shell, importBlock, f)
+				require.NoError(t, err, out)
+				assert.Contains(t, out, "placed:")
+			})
+
 			t.Run("backs up the local copy before replacing it", func(t *testing.T) {
 				f := newFixture(t)
 				addExistingCopy(t, f)
@@ -141,7 +149,7 @@ func TestPrintingPressImportSkillBlocks(t *testing.T) {
 			}
 
 			failures := map[string]func(t *testing.T, f *fixture){
-				"slug is not filled in": func(t *testing.T, f *fixture) {
+				"the slug is not filled in": func(t *testing.T, f *fixture) {
 					f.apiSlug = "<api-slug>"
 				},
 				"fetch fails": func(t *testing.T, f *fixture) {
@@ -161,7 +169,7 @@ func TestPrintingPressImportSkillBlocks(t *testing.T) {
 				},
 			}
 			for name, breakStep := range failures {
-				t.Run("keeps the local copy when the "+name, func(t *testing.T) {
+				t.Run("keeps the local copy when "+name, func(t *testing.T) {
 					f := newFixture(t)
 					addExistingCopy(t, f)
 					existing := f

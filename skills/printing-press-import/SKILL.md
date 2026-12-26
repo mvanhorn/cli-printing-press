@@ -45,11 +45,22 @@ library" or "from the repo", suggest running this skill first.
 
 ## Setup
 
+Every `<skill-dir>` below is a placeholder. Replace it with the absolute path of
+the folder you loaded this SKILL.md from before running the block.
+
 ```bash
+SCRIPTS_DIR="<skill-dir>/references"
+for _pp_script in fetch backup rewrite place; do
+  if [ ! -f "$SCRIPTS_DIR/import-$_pp_script.sh" ]; then
+    echo "[setup-error] Import scripts not found: $SCRIPTS_DIR/import-$_pp_script.sh"
+    echo "Set SCRIPTS_DIR to the references/ folder next to this SKILL.md, then re-run."
+    return 1 2>/dev/null || exit 1
+  fi
+done
+
 PRESS_HOME="${PRINTING_PRESS_HOME:-$HOME/printing-press}"
 PRESS_LIBRARY="$PRESS_HOME/library"
 PRESS_MANUSCRIPTS="$PRESS_HOME/manuscripts"
-SCRIPTS_DIR="$(dirname "${BASH_SOURCE[0]:-.}")/references"
 
 if ! command -v go >/dev/null 2>&1; then
   echo ""
@@ -212,19 +223,40 @@ the current internal state.
 
 ## Phase 3 — Import
 
+Run this block as a single command. Variables from earlier commands may be gone,
+so fill in the placeholders here. The subshell stops at the first failed step.
+
 ```bash
+(
+set -eu
+SCRIPTS_DIR="<skill-dir>/references"
+LIB_PATH="<lib-path>"   # .path of the registry entry
+API_SLUG="<api-slug>"   # .name of the registry entry
+CLONE_PATH="${CLONE_PATH:-}"   # the --from-clone path, if one was passed
+
+for _pp_script in fetch backup rewrite place; do
+  if [ ! -f "$SCRIPTS_DIR/import-$_pp_script.sh" ]; then
+    echo "[setup-error] Import scripts not found: $SCRIPTS_DIR/import-$_pp_script.sh"
+    exit 1
+  fi
+done
+case "$API_SLUG" in
+  ""|*[!a-z0-9._-]*) echo "[import-error] Invalid API_SLUG: '$API_SLUG'"; exit 1 ;;
+esac
+
 STAGING=$(mktemp -d)
 
 # Fetch (remote unless --from-clone was passed)
-if [[ -n "${CLONE_PATH:-}" ]]; then
+if [[ -n "$CLONE_PATH" ]]; then
   bash "$SCRIPTS_DIR/import-fetch.sh" "$LIB_PATH" "$STAGING" --clone "$CLONE_PATH"
 else
   bash "$SCRIPTS_DIR/import-fetch.sh" "$LIB_PATH" "$STAGING"
 fi
 
-# Backup if anything is being clobbered. Prints zip path on stdout.
-if [[ -d "$LIB_TARGET" || -d "$MAN_TARGET" ]]; then
-  BACKUP_ZIP=$(bash "$SCRIPTS_DIR/import-backup.sh" "$API_SLUG")
+# Back up anything being clobbered. Prints the zip path on stdout, or nothing
+# when there is no local copy.
+BACKUP_ZIP=$(bash "$SCRIPTS_DIR/import-backup.sh" "$API_SLUG")
+if [[ -n "$BACKUP_ZIP" ]]; then
   echo "Backed up to: $BACKUP_ZIP"
 fi
 
@@ -233,7 +265,10 @@ bash "$SCRIPTS_DIR/import-rewrite.sh" "$STAGING" "$API_SLUG"
 
 # Atomically move staging into place.
 bash "$SCRIPTS_DIR/import-place.sh" "$STAGING" "$API_SLUG"
+)
 ```
+
+If the block stops early, report the error and do not continue to Phase 4.
 
 ## Phase 4 — Verify internal consistency
 
