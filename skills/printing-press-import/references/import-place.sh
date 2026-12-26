@@ -35,28 +35,30 @@ MAN_STAGE="$STAGING/.manuscripts"
 
 mkdir -p "$(dirname "$LIB_TARGET")"
 
-# Set the existing copy aside until every move has succeeded. HOLD sits under
-# PRESS_HOME so that moving things back is a rename on the same filesystem.
+# Set whatever gets replaced aside until every move has succeeded. HOLD sits
+# under PRESS_HOME so that moving things back is a rename on the same filesystem.
+# Manuscripts are undone run by run: other runs may be archived meanwhile.
 HOLD=$(mktemp -d "$PRESS_HOME/.import-hold.XXXXXX")
+mkdir "$HOLD/placed-runs" "$HOLD/old-runs"
 restore() {
-  if [[ -d "$HOLD/manuscripts" ]]; then
-    rm -rf "$MAN_TARGET_ROOT"
-    mv "$HOLD/manuscripts" "$MAN_TARGET_ROOT"
-  fi
+  local entry
+  for entry in "$HOLD/placed-runs"/*/; do
+    [[ -d "$entry" ]] || continue
+    rm -rf "$MAN_TARGET_ROOT/$(basename "$entry")"
+  done
+  for entry in "$HOLD/old-runs"/*/; do
+    [[ -d "$entry" ]] || continue
+    mv "${entry%/}" "$MAN_TARGET_ROOT/$(basename "$entry")"
+  done
   if [[ -d "$HOLD/library" ]]; then
     rm -rf "$LIB_TARGET"
     mv "$HOLD/library" "$LIB_TARGET"
   fi
-  rm -rf "$HOLD/manuscripts.partial"
-  rmdir "$HOLD"
+  rmdir "$HOLD/placed-runs"/*/ 2>/dev/null || true
+  rmdir "$HOLD/placed-runs" "$HOLD/old-runs" "$HOLD"
 }
 trap restore EXIT
 
-if [[ -d "$MAN_TARGET_ROOT" ]]; then
-  # Rename after copying, so restore never sees a half-made copy.
-  cp -pR "$MAN_TARGET_ROOT" "$HOLD/manuscripts.partial"
-  mv "$HOLD/manuscripts.partial" "$HOLD/manuscripts"
-fi
 if [[ -d "$LIB_TARGET" ]]; then
   mv "$LIB_TARGET" "$HOLD/library"
 fi
@@ -67,7 +69,11 @@ if [[ -d "$MAN_STAGE" ]]; then
     [[ -d "$run_dir" ]] || continue
     run_name=$(basename "$run_dir")
     run_target="$MAN_TARGET_ROOT/$run_name"
-    rm -rf "$run_target"
+    if [[ -d "$run_target" ]]; then
+      mv "$run_target" "$HOLD/old-runs/$run_name"
+    fi
+    # Mark the run only once the old one is safe, since restore deletes marked runs.
+    mkdir "$HOLD/placed-runs/$run_name"
     mv "$run_dir" "$run_target"
   done
   rmdir "$MAN_STAGE" 2>/dev/null || true

@@ -86,13 +86,21 @@ func TestPrintingPressImportSkillBlocks(t *testing.T) {
 		script := strings.NewReplacer("<skill-dir>", f.skillDir, "<lib-path>", f.libPath, "<api-slug>", f.apiSlug, "<clone-path>", f.clone).Replace(block)
 		cmd := exec.Command(shell, "-c", script)
 		cmd.Dir = t.TempDir()
-		cmd.Env = append(os.Environ(),
-			"HOME="+t.TempDir(),
-			"PRINTING_PRESS_HOME="+f.pressHome,
+		home := t.TempDir()
+		// Built from scratch so no profile path, harness or auth setting leaks in.
+		cmd.Env = []string{
+			"HOME=" + home,
+			"USERPROFILE=" + home,
+			"XDG_CONFIG_HOME=" + filepath.Join(home, ".config"),
+			"XDG_DATA_HOME=" + filepath.Join(home, ".local", "share"),
+			"XDG_STATE_HOME=" + filepath.Join(home, ".local", "state"),
+			"XDG_CACHE_HOME=" + filepath.Join(home, ".cache"),
+			"TMPDIR=" + t.TempDir(),
+			"PRINTING_PRESS_HOME=" + f.pressHome,
 			"PRINTING_PRESS_DISK_WARN_KB=0",
 			"PRINTING_PRESS_DISK_FAIL_KB=0",
-			"PATH="+f.stubs+string(os.PathListSeparator)+os.Getenv("PATH"),
-		)
+			"PATH=" + f.stubs + string(os.PathListSeparator) + os.Getenv("PATH"),
+		}
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
@@ -175,6 +183,20 @@ func TestPrintingPressImportSkillBlocks(t *testing.T) {
 					writeExecutable(t, filepath.Join(f.stubs, "mv"), "#!/bin/sh\ncase \"$2\" in */library/fixture-import-*) case \"$1\" in *.import-hold*) ;; *) exit 1 ;; esac ;; esac\nexec /bin/mv \"$@\"\n")
 				},
 			}
+			t.Run("a failed placement undoes only its own manuscript runs", func(t *testing.T) {
+				f := newFixture(t)
+				addExistingCopy(t, f)
+				require.NoError(t, os.MkdirAll(filepath.Join(f.clone, f.libPath, ".manuscripts", "run-2"), 0o755))
+				manuscripts := filepath.Join(f.pressHome, "manuscripts", f.apiSlug)
+				// Another process archives a run just before the CLI move fails.
+				writeExecutable(t, filepath.Join(f.stubs, "mv"), "#!/bin/sh\ncase \"$2\" in */library/fixture-import-*) case \"$1\" in *.import-hold*) ;; *) mkdir '"+filepath.Join(manuscripts, "run-3")+"'; exit 1 ;; esac ;; esac\nexec /bin/mv \"$@\"\n")
+				out, err := run(t, shell, importBlock, f)
+				require.Error(t, err, out)
+				assertExistingCopyIntact(t, f)
+				assert.NoDirExists(t, filepath.Join(manuscripts, "run-2"))
+				assert.DirExists(t, filepath.Join(manuscripts, "run-3"))
+			})
+
 			for name, breakStep := range failures {
 				t.Run("keeps the local copy when "+name, func(t *testing.T) {
 					f := newFixture(t)
