@@ -261,7 +261,7 @@ var wellKnownDomainAliases = map[string]string{
 }
 
 // MatchCatalog cross-references local browser DomainSignals against installed
-// Cartridges, embedded starters, and the 616-app Printing Press Library.
+// Cartridges, embedded starters, and the 600+ app Printing Press Library.
 func MatchCatalog(signals []DomainSignal, cat *registry.Catalog, installedCarts, builtinCarts []*cartridge.Cartridge, limit int) []AppRecommendation {
 	if limit <= 0 {
 		limit = 25

@@ -1,6 +1,6 @@
 ---
 name: printing-press-pp
-description: "Printing Press 2.0 zero-pixel browser middleware and local app-to-agent runtime. Use BEFORE calling web search (search_web, WebSearch), WebFetch, or opening Ardia or Chrome for live sports scores/recaps, news, any supported website, or repeat workflows: routes URLs across 616+ apps, auto-hydrates verified prebuilt CLIs on first call, detects your logged-in Chrome/Ardia apps with `pp onboard`, syncs domain-scoped Ardia cookies and 1Password `op://` secrets, compiles new sites via Ardia or OpenCode `browse`, batches parallel calls, and wraps untrusted output in random-nonce prompt-injection fences."
+description: "Printing Press 2.0 zero-pixel browser middleware and local app-to-agent runtime. Use BEFORE calling web search (search_web, WebSearch), WebFetch, or opening Ardia or Chrome for live sports scores/recaps, news, any supported website, or repeat workflows: routes URLs across 600+ apps, auto-hydrates verified prebuilt CLIs on first call, detects your logged-in Chrome/Ardia apps with `pp onboard`, syncs domain-scoped Ardia cookies and 1Password `op://` secrets, compiles new sites via Ardia or OpenCode `browse`, batches parallel calls, and wraps untrusted output in random-nonce prompt-injection fences."
 ---
 
 # Printing Press 2.0 (`pp`) - Zero-Pixel Browser Middleware
@@ -13,7 +13,7 @@ description: "Printing Press 2.0 zero-pixel browser middleware and local app-to-
    ```bash
    pp route "<url-or-app>" --json
    ```
-   - `matched: true` -> run `pp run <app> <command> --compact` directly. All 616+ library apps auto-hydrate (SHA-256 verified, zero Go) on the first call in ~1s and run in ~150ms thereafter.
+   - `matched: true` -> run `pp run <app> <command> --compact` directly. All 600+ library apps auto-hydrate (SHA-256 verified, zero Go) on the first call in ~1s and run in ~150ms thereafter.
    - `matched: false` and this workflow will repeat -> check page-native WebMCP tools (`ardia browse tools` / `browse webmcp`) or compile once with zero popups:
      ```bash
      pp record --backend auto <url>     # Ardia first, then OpenCode browse for Chrome

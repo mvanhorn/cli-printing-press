@@ -973,23 +973,26 @@ func executeOSAutomation(ctx context.Context, cmd CommandSpec, params map[string
 	return map[string]any{"output": trimmed}, nil
 }
 
+// verifyCartridgeExecutionPin fails closed for any cartridge loaded from
+// CartridgesDir that has no matching lockfile pin. Builtins and files loaded
+// from elsewhere are checked only in strict mode.
 func verifyCartridgeExecutionPin(c *Cartridge, strict bool) error {
 	isBuiltin := strings.HasPrefix(c.Source, "builtin:")
 	if isBuiltin && !strict {
 		return nil
 	}
 	// Check whether this cartridge is installed under CartridgesDir or strict mode is requested.
-	shouldVerify := strict
-	if !shouldVerify && c.Source != "" && !isBuiltin {
+	mustPin := strict
+	if !mustPin && c.Source != "" && !isBuiltin {
 		if dir, err := CartridgesDir(); err == nil {
 			cleanDir := filepath.Clean(dir) + string(filepath.Separator)
 			cleanSrc := filepath.Clean(c.Source)
 			if strings.HasPrefix(cleanSrc, cleanDir) {
-				shouldVerify = true
+				mustPin = true
 			}
 		}
 	}
-	if !shouldVerify {
+	if !mustPin {
 		return nil
 	}
 	lockPath, err := LockfilePath()
@@ -1000,7 +1003,7 @@ func verifyCartridgeExecutionPin(c *Cartridge, strict bool) error {
 	if err != nil {
 		return fmt.Errorf("lockfile verification failed: %w", err)
 	}
-	return lf.VerifyCartridge(c, strict)
+	return lf.VerifyCartridge(c, true)
 }
 
 // ValidateReadOnlySQL enforces a single read-only SELECT or WITH statement after

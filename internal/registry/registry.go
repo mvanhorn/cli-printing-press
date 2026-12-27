@@ -288,7 +288,7 @@ type SavingsEstimate struct {
 }
 
 // Route resolves a URL or intent string against installed cartridges, built-in
-// cartridges, and the 616-app PPL registry in milliseconds.
+// cartridges, and the 600+ app PPL registry in milliseconds.
 func (c *Client) Route(ctx context.Context, input string) (*RouteDecision, error) {
 	trimmed := strings.TrimSpace(input)
 	if trimmed == "" {
@@ -789,7 +789,7 @@ func (c *Client) LookupEntry(ctx context.Context, slug string) (*Entry, error) {
 	return nil, fmt.Errorf("app %q not found in printing-press-library catalog", clean)
 }
 
-// EnsureInstalled enables zero-install auto-hydration for all 616+ library apps:
+// EnsureInstalled enables zero-install auto-hydration for all 600+ library apps:
 // if the binary is already installed, it verifies its SHA-256 pin and returns it;
 // otherwise it confirms exact slug membership in registry.json, downloads and
 // SHA-256-verifies the prebuilt binary, pins it in lock.json, and returns the path.

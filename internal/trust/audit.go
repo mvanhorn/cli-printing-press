@@ -5,11 +5,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/mvanhorn/cli-printing-press/v4/internal/cartridge"
@@ -81,6 +83,7 @@ func Audit(mcpConfigPaths []string) (*Report, error) {
 			if strings.Contains(err.Error(), "not pinned") {
 				sev = SeverityWarning
 				code = "unpinned_cartridge"
+				flagUnpinnedLocalDrivers(rep, c)
 			}
 			rep.add(Finding{
 				Severity: sev,
@@ -150,6 +153,30 @@ func DefaultMCPConfigPaths() []string {
 		filepath.Join(home, ".cursor", "mcp.json"),
 		filepath.Join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json"),
 		filepath.Join(home, ".config", "claude", "claude_desktop_config.json"),
+	}
+}
+
+// flagUnpinnedLocalDrivers names each command of an unpinned cartridge that
+// would run scripts or read files on this machine once pinned.
+func flagUnpinnedLocalDrivers(rep *Report, c *cartridge.Cartridge) {
+	for _, cmdName := range slices.Sorted(maps.Keys(c.Commands)) {
+		driver := cartridge.EffectiveDriver(c.Commands[cmdName])
+		var code, action string
+		switch driver {
+		case cartridge.DriverOSAutomation:
+			code, action = "unpinned_os_automation", "runs an osascript body"
+		case cartridge.DriverLocalFiles:
+			code, action = "unpinned_local_files", "reads local files"
+		default:
+			continue
+		}
+		rep.add(Finding{
+			Severity: SeverityWarning,
+			Code:     code,
+			Target:   c.Name + "." + cmdName,
+			Message:  fmt.Sprintf("%s command %s and its cartridge is not pinned", driver, action),
+			Fix:      fmt.Sprintf("review the command in %s before running `pp trust %s`", c.Source, c.Name),
+		})
 	}
 }
 

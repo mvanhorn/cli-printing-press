@@ -48,7 +48,7 @@ func NewRootCommand() *cobra.Command {
 	root := &cobra.Command{
 		Use:          "pp",
 		Short:        "Printing Press 2.0 — Turn any app or website into a 50ms local tool for your agent",
-		Long:         "Printing Press 2.0: Skip pixels on repeat work. Route URLs to 150ms local Cartridges and 616+ zero-Go prebuilt CLIs, compile new websites via Ardia/HAR in seconds, query your unified local Life Lake, audit MCP trust, and auto-heal drifted endpoints.",
+		Long:         "Printing Press 2.0: Skip pixels on repeat work. Route URLs to 150ms local Cartridges and 600+ zero-Go prebuilt CLIs, compile new websites via Ardia/HAR in seconds, query your unified local Life Lake, audit MCP trust, and auto-heal drifted endpoints.",
 		SilenceUsage: true,
 		Version:      version.Version,
 	}
@@ -149,7 +149,7 @@ func newSearchCmd() *cobra.Command {
 	var asJSON bool
 	cmd := &cobra.Command{
 		Use:   "search [query]",
-		Short: "Search starter Cartridges and all 616+ Printing Press Library apps",
+		Short: "Search starter Cartridges and all 600+ Printing Press Library apps",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			query := ""
@@ -872,7 +872,7 @@ func newLakeStatsCmd() *cobra.Command {
 func newMCPCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "mcp",
-		Short: "Run the single lean 5-tool stdio MCP server covering all 616+ apps and the Life Lake",
+		Short: "Run the single lean 5-tool stdio MCP server covering all 600+ apps and the Life Lake",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			reg, err := registry.NewClient()
 			if err != nil {
@@ -1129,7 +1129,7 @@ func installArdiaPlugin(pluginDir string) error {
   "manifest": 2,
   "name": "printing-press",
   "title": "Printing Press 2.0",
-  "description": "Skip pixels on repeat work: route URLs to 150ms local Printing Press Cartridges & 616+ CLIs, compile new sites from Ardia HAR traffic, and query your local Life Lake.",
+  "description": "Skip pixels on repeat work: route URLs to 150ms local Printing Press Cartridges & 600+ CLIs, compile new sites from Ardia HAR traffic, and query your local Life Lake.",
   "version": "2.0.0",
   "requires": "0.2.48",
   "icon": "bolt.fill",

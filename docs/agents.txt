@@ -8,7 +8,7 @@
 #
 # Zero Go compiler required. Installs one prebuilt `pp` binary, verifies its SHA-256
 # checksum, wires the single 5-tool MCP server into detected coding agents, detects
-# which of the 616+ supported apps you already use in Ardia/Chrome, and enables
+# which of the 600+ supported apps you already use in Ardia/Chrome, and enables
 # fast (~150ms) local access to your apps + Personal Life Lake.
 
 ## Part A - Install `pp` and wire your agents (zero Go required)
@@ -31,7 +31,7 @@
    pp setup --apply
    ```
 
-   This single stdio server exposes 5 progressive-discovery tools (`pp_route`, `pp_discover`, `pp_run`, `pp_lake_search`, `pp_lake_sql`) plus MCP `initialize` instructions so deferred-tool hosts like Claude Code auto-discover `pp_run` across all 616+ apps and your local Life Lake.
+   This single stdio server exposes 5 progressive-discovery tools (`pp_route`, `pp_discover`, `pp_run`, `pp_lake_search`, `pp_lake_sql`) plus MCP `initialize` instructions so deferred-tool hosts like Claude Code auto-discover `pp_run` across all 600+ apps and your local Life Lake.
 
    Manual config equivalent (for Claude Desktop, Cowork, Windsurf, or custom hosts):
 
@@ -46,7 +46,7 @@
    }
    ```
 
-3. Match your existing Ardia, Chrome, or Firefox domains against the 616+ supported apps (reads plaintext hostnames only, zero Keychain popups):
+3. Match your existing Ardia, Chrome, or Firefox domains against the 600+ supported apps (reads plaintext hostnames only, zero Keychain popups):
 
    ```bash
    pp onboard
@@ -73,7 +73,7 @@ Save these rules in your agent's persistent instructions:
 
 1. Before opening a browser tab (`ardia browse`, `browse`, or computer-use) for a known consumer site, SaaS app, or repeat lookup, check the fast path first:
    `pp route <url-or-app> --json`
-2. If `matched: true`, call `pp run <app> <cmd> --compact --json` (or MCP `pp_run`). All 616+ library binaries auto-hydrate (SHA-256 verified, zero Go) on first call and run in ~150ms thereafter. Pass `--via browse` / `via_browse: true` when a Cartridge needs Chrome's logged-in cookies.
+2. If `matched: true`, call `pp run <app> <cmd> --compact --json` (or MCP `pp_run`). All 600+ library binaries auto-hydrate (SHA-256 verified, zero Go) on first call and run in ~150ms thereafter. Pass `--via browse` / `via_browse: true` when a Cartridge needs Chrome's logged-in cookies.
 3. For multiple `route`, Cartridge `run`, or Life Lake (`lake_search`/`lake_sql`) operations in one turn, use `pp batch '[...]'` (for prebuilt library binaries such as `digg` or `instacart`, invoke `pp run <app> ...` directly).
 4. If `matched: false` and the user will repeat this workflow, compile it once from a real browser session:
    `pp record --backend auto <url>` (Ardia first, then Chrome via OpenCode `browse`) or `pp record --from-har <capture.har>`.

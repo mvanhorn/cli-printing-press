@@ -230,8 +230,10 @@ func EffectiveDriver(cmd CommandSpec) string {
 
 // IsMutating reports whether cmdName is declared as a mutating command either
 // on the command itself or in the cartridge-level trust.mutates list.
+// os-automation commands always count as mutating: an AppleScript/JXA body can
+// change anything and cannot be checked for read-only behavior.
 func (c *Cartridge) IsMutating(cmdName string) bool {
-	if cmd, ok := c.Commands[cmdName]; ok && cmd.Mutates {
+	if cmd, ok := c.Commands[cmdName]; ok && (cmd.Mutates || EffectiveDriver(cmd) == DriverOSAutomation) {
 		return true
 	}
 	return slices.Contains(c.Trust.Mutates, cmdName)

@@ -27,7 +27,7 @@ const (
 	maxBinaryOutputBytes = 512 * 1024
 )
 
-// Server exposes all 616+ Printing Press apps and the local Life Lake through
+// Server exposes all 600+ Printing Press apps and the local Life Lake through
 // exactly 5 lean progressive-discovery MCP tools (~650 tokens total).
 type Server struct {
 	Registry *registry.Client
@@ -106,7 +106,7 @@ func (s *Server) Handle(ctx context.Context, req rpcRequest) rpcResponse {
 					"name":    ServerName,
 					"version": ServerVersion,
 				},
-				"instructions": "Printing Press 2.0 (pp) gives fast (~150ms, direct API JSON) access to 616+ apps and websites, including live sports scores and game recaps (espn), tech news (hackernews, digg), GitHub (github-trending), weather, local browser history (chrome-history), commerce/delivery (instacart, amazon-orders, doordash), finance (monarch-money), travel (airbnb), and productivity tools (linear, notion, gmail). ALWAYS check pp_route, pp_discover, or pp_run BEFORE calling web search (search_web, WebSearch), WebFetch, or opening a browser for live scores, game results, news, orders, or supported apps - direct source JSON is faster and more accurate than web search. Pass via_browse=true on pp_run for sites that need Google Chrome logged-in cookies, and use pp_lake_search or pp_lake_sql for synced personal data.",
+				"instructions": "Printing Press 2.0 (pp) gives fast (~150ms, direct API JSON) access to 600+ apps and websites, including live sports scores and game recaps (espn), tech news (hackernews, digg), GitHub (github-trending), weather, local browser history (chrome-history), commerce/delivery (instacart, amazon-orders, doordash), finance (monarch-money), travel (airbnb), and productivity tools (linear, notion, gmail). ALWAYS check pp_route, pp_discover, or pp_run BEFORE calling web search (search_web, WebSearch), WebFetch, or opening a browser for live scores, game results, news, orders, or supported apps - direct source JSON is faster and more accurate than web search. Pass via_browse=true on pp_run for sites that need Google Chrome logged-in cookies, and use pp_lake_search or pp_lake_sql for synced personal data.",
 			},
 		}
 	case "ping":
@@ -144,7 +144,7 @@ func toolDefinitions() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "pp_route",
-			"description": "Check BEFORE web search (search_web, WebSearch), WebFetch, or opening a browser tab: resolves a URL, app, or question (sports scores, news, orders, etc.) to a 150ms local Printing Press Cartridge or prebuilt CLI (616+ apps) with estimated token/latency savings.",
+			"description": "Check BEFORE web search (search_web, WebSearch), WebFetch, or opening a browser tab: resolves a URL, app, or question (sports scores, news, orders, etc.) to a 150ms local Printing Press Cartridge or prebuilt CLI (600+ apps) with estimated token/latency savings.",
 			"annotations": readOnlyRemote,
 			"inputSchema": map[string]any{
 				"type": "object",
@@ -156,7 +156,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "pp_discover",
-			"description": "Search installed Cartridges, embedded starter tools, and the 616-app Printing Press Library (returns local commands, parameters, and catalog matches).",
+			"description": "Search installed Cartridges, embedded starter tools, and the 600+ app Printing Press Library (returns local commands, parameters, and catalog matches).",
 			"annotations": readOnlyRemote,
 			"inputSchema": map[string]any{
 				"type": "object",
@@ -169,7 +169,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "pp_run",
-			"description": "Execute a command on a local host-locked Printing Press Cartridge or verified installed prebuilt library CLI (~150ms, compact JSON). Mutating commands require confirm_mutation=true.",
+			"description": "Execute a command on a local host-locked Printing Press Cartridge or verified installed prebuilt library CLI (~150ms, compact JSON). Mutating Cartridge commands require confirm_mutation=true. Library CLI subcommands run as given, so get the user's confirmation before calling one that writes.",
 			"annotations": map[string]any{
 				"destructiveHint": true,
 				"openWorldHint":   true,

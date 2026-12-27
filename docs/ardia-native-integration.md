@@ -7,7 +7,7 @@ Status: Reference spec (working manifest v2 plugin already shipped in `integrati
 
 Ardia (`ardia browse`) already beats raw Chrome CDP on warm loads (396ms), zero debugging popups, zero focus steal, and prompt-injection nonce fences. Still, when an AI agent checks a site it uses repeatedly (Instacart, Amazon Orders, DoorDash, Linear, Monarch Money, ESPN), spinning up a DOM tab and taking accessibility snapshots costs ~3-4s and ~11,000-40,000 tokens per task.
 
-Printing Press 2.0 (`pp`) already ships 616+ prebuilt local CLIs + declarative Cartridges that run the exact same tasks over the site's JSON/GraphQL APIs in ~150ms and ~150-350 tokens with zero browser tab.
+Printing Press 2.0 (`pp`) already ships 600+ prebuilt local CLIs + declarative Cartridges that run the exact same tasks over the site's JSON/GraphQL APIs in ~150ms and ~150-350 tokens with zero browser tab.
 
 Three small hooks inside Ardia turn `ardia` + `pp` into an invisible zero-pixel fast path for every agent using Ardia.
 

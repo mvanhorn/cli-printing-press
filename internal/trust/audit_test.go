@@ -80,3 +80,54 @@ func TestAuditFlagsSpoofedLocalhostRemoteMCP(t *testing.T) {
 	assert.Contains(t, targets, "spoof-sub (spoofed-mcp.json)")
 	assert.Contains(t, targets, "spoof-path (spoofed-mcp.json)")
 }
+
+func TestAuditFlagsUnpinnedLocalDrivers(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	t.Setenv("USERPROFILE", tmp)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, ".config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(tmp, ".local", "share"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(tmp, ".local", "state"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(tmp, ".cache"))
+	t.Setenv("PP_HOME", filepath.Join(tmp, ".pp"))
+
+	raw := []byte(`schema: pp-cartridge/v1
+name: local-tools
+version: "1.0.0"
+description: Local drivers
+commands:
+  script:
+    driver: os-automation
+    os_script: return 1
+  notes:
+    driver: local-files
+    root: "~/Documents"
+    glob: "*.md"
+`)
+	dir, err := cartridge.CartridgesDir()
+	require.NoError(t, err)
+	path := filepath.Join(dir, "local-tools", "cartridge.yaml")
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+	require.NoError(t, os.WriteFile(path, raw, 0o600))
+
+	targets := func(rep *Report) map[string]string {
+		out := map[string]string{}
+		for _, f := range rep.Findings {
+			out[f.Code] = f.Target
+		}
+		return out
+	}
+	rep, err := Audit(nil)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{
+		"unpinned_cartridge":     "local-tools",
+		"unpinned_os_automation": "local-tools.script",
+		"unpinned_local_files":   "local-tools.notes",
+	}, targets(rep))
+
+	_, _, err = cartridge.InstallBytes(raw, "local-tools.yaml")
+	require.NoError(t, err)
+	rep, err = Audit(nil)
+	require.NoError(t, err)
+	assert.Empty(t, rep.Findings)
+}

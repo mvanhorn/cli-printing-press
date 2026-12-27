@@ -490,6 +490,49 @@ func TestExecuteBlocksTamperedInstalledCartridgeAndCorruptLockfile(t *testing.T)
 	assert.Contains(t, err.Error(), "lockfile verification failed")
 }
 
+func TestExecuteBlocksUnpinnedInstalledCartridge(t *testing.T) {
+	isolateEnv(t)
+
+	raw, ok := BuiltinRaw("espn")
+	require.True(t, ok)
+	dir, err := CartridgesDir()
+	require.NoError(t, err)
+	path := filepath.Join(dir, "espn", "cartridge.yaml")
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+	require.NoError(t, os.WriteFile(path, raw, 0o600))
+
+	unpinned, err := Resolve("espn")
+	require.NoError(t, err)
+	_, err = Execute(context.Background(), unpinned, "scoreboard", RunOptions{DryRun: true})
+	require.ErrorContains(t, err, "not pinned")
+
+	// Installing the same bytes pins them, and the cartridge runs again.
+	_, _, err = InstallBytes(raw, "espn.yaml")
+	require.NoError(t, err)
+	pinned, err := Resolve("espn")
+	require.NoError(t, err)
+	_, err = Execute(context.Background(), pinned, "scoreboard", RunOptions{DryRun: true})
+	require.NoError(t, err)
+}
+
+func TestOSAutomationRequiresConfirmation(t *testing.T) {
+	isolateEnv(t)
+
+	c := &Cartridge{
+		Schema: SchemaVersionV1,
+		Name:   "script-test",
+		Trust:  TrustPolicy{ReadOnly: true},
+		Commands: map[string]CommandSpec{
+			"run": {Driver: DriverOSAutomation, OSScript: "return 1"},
+		},
+	}
+	require.NoError(t, c.Validate())
+	assert.True(t, c.IsMutating("run"))
+
+	_, err := Execute(context.Background(), c, "run", RunOptions{})
+	require.ErrorContains(t, err, "requires --yes")
+}
+
 func TestValidateReadOnlySQLRejectsBypassVectors(t *testing.T) {
 	rejected := []string{
 		"",

@@ -8,7 +8,7 @@
 
 Skip pixels on repeat work. Stop paying AI agents 4-70 seconds and 12,000-50,000 tokens to click through websites you use every day.
 
-Printing Press 2.0 turns any website, API, or local app into a 150ms local tool for Claude Code, Claude Cowork, Ardia Browser, OpenClaw, Hermes, Codex, OpenAI Dots, and Cursor - with zero Go compiler required, zero remote MCP rug-pull risk, 616+ prebuilt apps ready in seconds, a unified local SQLite Life Lake, and surgical auto-healing when websites drift.
+Printing Press 2.0 turns any website, API, or local app into a 150ms local tool for Claude Code, Claude Cowork, Ardia Browser, OpenClaw, Hermes, Codex, OpenAI Dots, and Cursor - with zero Go compiler required, zero remote MCP rug-pull risk, 600+ prebuilt apps ready in seconds, a unified local SQLite Life Lake, and surgical auto-healing when websites drift.
 
 ## Printing Press 2.0 Quickstart (`pp` - Zero Go Required)
 
@@ -30,10 +30,10 @@ Then wire your agent once and skip the browser on repeat work:
 # 1. Wire the 5-tool local MCP server into Claude Code, Codex, Cursor, and Ardia in one command
 pp setup --apply
 
-# 2. Detect which of the 616+ apps you already use in Ardia or Chrome (plaintext hostnames only, zero Keychain popups)
+# 2. Detect which of the 600+ apps you already use in Ardia or Chrome (plaintext hostnames only, zero Keychain popups)
 pp onboard
 
-# 3. Check the fast path before opening a browser tab (<5ms across 616+ apps)
+# 3. Check the fast path before opening a browser tab (<5ms across 600+ apps)
 pp route https://www.espn.com/nba/scoreboard
 
 # 4. Run an instant local Cartridge (~150ms, ~140 tokens, zero browser) or inside real Google Chrome
@@ -41,7 +41,7 @@ pp route https://www.espn.com/nba/scoreboard
 pp run espn scoreboard --compact --limit 5
 pp run espn scoreboard --via browse --compact --limit 5
 
-# 5. Run or install any of the 616+ Printing Press Library apps (auto-hydrates on first call, zero Go, SHA-256 verified)
+# 5. Run or install any of the 600+ Printing Press Library apps (auto-hydrates on first call, zero Go, SHA-256 verified)
 pp search instacart
 pp run digg --help
 pp auth sync instacart --browser auto
