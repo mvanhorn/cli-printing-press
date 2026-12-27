@@ -11,77 +11,118 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// publishDivergenceGuard returns the update-path guard exactly as the publish
-// skill ships it, with its placeholders filled in.
-func publishDivergenceGuard(t *testing.T) string {
+// publishSkillBlock returns the publish skill's shell block that starts with
+// first, exactly as the skill ships it, with its placeholders filled in.
+func publishSkillBlock(t *testing.T, first string) string {
 	t.Helper()
 	skill := readContractFile(t, filepath.Join("..", "..", "skills", "printing-press-publish", "SKILL.md"))
-	start := strings.Index(skill, `UPDATE_BRANCH="feat/<api-slug>"`)
-	require.NotEqual(t, -1, start, "divergence guard not found")
-	block := skill[start:]
+	start := strings.Index(skill, "```bash\n"+first)
+	require.NotEqual(t, -1, start, "block starting with %q not found", first)
+	block := skill[start+len("```bash\n"):]
 	end := strings.Index(block, "\n```")
-	require.NotEqual(t, -1, end, "divergence guard fence not closed")
+	require.NotEqual(t, -1, end, "block starting with %q not closed", first)
 	return strings.NewReplacer("<api-slug>", "demo", "<category>", "tools").Replace(block[:end])
+}
+
+// isolatedShellEnv is the host environment without Git overrides, shell startup
+// files or the real home directory.
+func isolatedShellEnv(home string) []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		name, _, _ := strings.Cut(kv, "=")
+		switch {
+		case strings.HasPrefix(name, "GIT_"), strings.HasPrefix(name, "XDG_"),
+			name == "HOME", name == "USERPROFILE", name == "ZDOTDIR", name == "BASH_ENV", name == "ENV":
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env,
+		"HOME="+home, "USERPROFILE="+home, "ZDOTDIR="+home,
+		"XDG_CONFIG_HOME="+filepath.Join(home, ".config"), "XDG_CACHE_HOME="+filepath.Join(home, ".cache"),
+		"XDG_DATA_HOME="+filepath.Join(home, ".local", "share"), "XDG_STATE_HOME="+filepath.Join(home, ".local", "state"),
+		"GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_SYSTEM="+os.DevNull,
+		"GIT_AUTHOR_NAME=p", "GIT_AUTHOR_EMAIL=p@example.com",
+		"GIT_COMMITTER_NAME=p", "GIT_COMMITTER_EMAIL=p@example.com")
 }
 
 func TestPublishDivergenceGuard(t *testing.T) {
 	const (
 		dir       = "library/tools/demo/"
-		publisher = "publisher@example.com"
 		published = "one\ntwo\nthree\nfour\nfive\n"
+		fixed     = "one\ntwo\nfixed\nfour\nfive\n"
 	)
 	tests := []struct {
 		name string
 		// onMain is the CLI as origin/main already has it; nil means a new print.
 		onMain map[string]string
-		// committer is who committed the publish commit on the PR branch.
-		committer string
-		// review is a later commit on the PR branch; nil means none.
+		// unrecorded means the PR was published before the skill kept a record.
+		unrecorded bool
+		// review is work someone else pushed to the PR branch; nil means none.
 		review map[string]string
+		// amend means review rewrote the publish commit instead of following it.
+		amend bool
+		// earlier is an update pushed after review, before the one under test.
+		earlier map[string]string
 		// update is the newly packaged tree.
 		update map[string]string
 		holds  []string
 	}{
 		{
-			name:      "new print with only the skill's commit",
-			committer: publisher,
-			update:    map[string]string{"main.go": "rewritten\n", "extra.go": "new\n"},
+			name:   "new print with only the skill's commit",
+			update: map[string]string{"main.go": "rewritten\n", "extra.go": "new\n"},
 		},
 		{
-			name:      "review edit the update drops",
-			committer: publisher,
-			review:    map[string]string{"main.go": "one\ntwo\nfixed\nfour\nfive\n"},
-			update:    map[string]string{"main.go": published, "old.go": "old\n"},
-			holds:     []string{"main.go"},
+			name:   "existing CLI with only the skill's commit",
+			onMain: map[string]string{"main.go": "zero\n"},
+			update: map[string]string{"main.go": "rewritten\n", "old.go": "old\n"},
 		},
 		{
-			name:      "review edit the update keeps",
-			committer: publisher,
-			review:    map[string]string{"main.go": "one\ntwo\nfixed\nfour\nfive\n"},
-			update:    map[string]string{"main.go": "one\ntwo\nfixed\nfour\nfive\nsix\n", "old.go": "old\n"},
+			name:    "second update with only the skill's commits",
+			earlier: map[string]string{"main.go": "second\n"},
+			update:  map[string]string{"main.go": "third\n"},
 		},
 		{
-			name:      "review file the update drops",
-			committer: publisher,
-			review:    map[string]string{"review.go": "added in review\n"},
-			update:    map[string]string{"main.go": published, "old.go": "old\n"},
-			holds:     []string{"review.go"},
+			name:       "publish the skill has no record of",
+			unrecorded: true,
+			update:     map[string]string{"main.go": "rewritten\n", "old.go": "old\n"},
+			holds:      []string{"main.go"},
 		},
 		{
-			name:      "publish commit rewritten by someone else",
-			committer: "maintainer@example.com",
-			update:    map[string]string{"main.go": "rewritten\n", "old.go": "old\n"},
-			holds:     []string{"main.go"},
+			name:   "review edit the update drops",
+			review: map[string]string{"main.go": fixed},
+			update: map[string]string{"main.go": published, "old.go": "old\n"},
+			holds:  []string{"main.go"},
 		},
 		{
-			name:      "existing CLI with only the skill's commit",
-			onMain:    map[string]string{"main.go": "zero\n"},
-			committer: publisher,
-			update:    map[string]string{"main.go": "rewritten\n", "old.go": "old\n"},
+			name:   "review edit the update keeps",
+			review: map[string]string{"main.go": fixed},
+			update: map[string]string{"main.go": fixed + "six\n", "old.go": "old\n"},
+		},
+		{
+			name:   "review file the update drops",
+			review: map[string]string{"review.go": "added in review\n"},
+			update: map[string]string{"main.go": published, "old.go": "old\n"},
+			holds:  []string{"review.go"},
+		},
+		{
+			name:   "review edit amended into the publish commit",
+			review: map[string]string{"main.go": fixed},
+			amend:  true,
+			update: map[string]string{"main.go": published, "old.go": "old\n"},
+			holds:  []string{"main.go"},
+		},
+		{
+			name:    "review edit an earlier update kept and this one drops",
+			review:  map[string]string{"main.go": fixed},
+			earlier: map[string]string{"main.go": fixed, "old.go": "old\n"},
+			update:  map[string]string{"main.go": published, "old.go": "old\n"},
+			holds:   []string{"main.go"},
 		},
 	}
 
-	guard := publishDivergenceGuard(t)
+	guard := publishSkillBlock(t, `UPDATE_BRANCH="feat/<api-slug>"`)
+	record := publishSkillBlock(t, `PUBLISHED_REF="refs/printing-press-published/<api-slug>"`)
 	for _, shell := range []string{"bash", "zsh"} {
 		if _, err := exec.LookPath(shell); err != nil {
 			t.Logf("%s not installed; skipping it", shell)
@@ -89,20 +130,26 @@ func TestPublishDivergenceGuard(t *testing.T) {
 		}
 		for _, tt := range tests {
 			t.Run(shell+"/"+tt.name, func(t *testing.T) {
+				t.Parallel()
 				root := t.TempDir()
-				repo := filepath.Join(root, "repo")
-				env := append(os.Environ(),
-					"GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_SYSTEM="+os.DevNull,
-					"GIT_AUTHOR_NAME=p", "GIT_AUTHOR_EMAIL="+publisher, "GIT_COMMITTER_NAME=p")
-				git := func(email string, args ...string) {
-					t.Helper()
-					cmd := exec.Command("git", args...)
+				env := isolatedShellEnv(filepath.Join(root, "home"))
+				origin := filepath.Join(root, "origin.git")
+				others := filepath.Join(root, "others") // main and reviewers
+				clone := filepath.Join(root, "clone")   // the skill's managed clone
+
+				run := func(repo, prNumber, name string, args ...string) (string, error) {
+					cmd := exec.Command(name, args...)
 					cmd.Dir = repo
-					cmd.Env = append(env, "GIT_COMMITTER_EMAIL="+email)
+					cmd.Env = append(env, "EXISTING_PR_NUMBER="+prNumber)
 					out, err := cmd.CombinedOutput()
+					return string(out), err
+				}
+				git := func(repo string, args ...string) {
+					t.Helper()
+					out, err := run(repo, "", "git", args...)
 					require.NoError(t, err, "git %v: %s", args, out)
 				}
-				write := func(files map[string]string) {
+				write := func(repo string, files map[string]string) {
 					t.Helper()
 					for name, body := range files {
 						file := filepath.Join(repo, dir, name)
@@ -110,42 +157,78 @@ func TestPublishDivergenceGuard(t *testing.T) {
 						require.NoError(t, os.WriteFile(file, []byte(body), 0o644))
 					}
 				}
-				commit := func(email, subject string) {
+				// advanceMain lands an unrelated commit, as other publishes do.
+				advanceMain := func() {
 					t.Helper()
-					git(email, "add", "-A")
-					git(email, "commit", "-q", "--allow-empty", "-m", subject)
+					git(others, "checkout", "-q", "main")
+					git(others, "commit", "-q", "--allow-empty", "-m", "other work")
+					git(others, "push", "-q", "origin", "main")
+				}
+				// pack syncs the clone the way Step 5 does and packages files.
+				pack := func(files map[string]string) {
+					t.Helper()
+					git(clone, "fetch", "-q", "--depth", "1", "origin")
+					git(clone, "checkout", "-q", "main")
+					git(clone, "reset", "-q", "--hard", "origin/main")
+					require.NoError(t, os.RemoveAll(filepath.Join(clone, dir)))
+					write(clone, files)
+				}
+				publish := func(prNumber string) {
+					t.Helper()
+					git(clone, "checkout", "-q", "-B", "feat/demo")
+					git(clone, "add", "-A")
+					git(clone, "commit", "-q", "-m", "feat(demo): add demo")
+					git(clone, "push", "-q", "--force", "origin", "feat/demo")
+					out, err := run(clone, prNumber, shell, "-c", record)
+					require.NoError(t, err, "record block failed:\n%s", out)
 				}
 
-				require.NoError(t, os.MkdirAll(repo, 0o755))
-				git(publisher, "init", "-q", "-b", "main")
-				git(publisher, "config", "user.email", publisher)
-				write(tt.onMain)
-				commit(publisher, "base")
-				git(publisher, "checkout", "-q", "-b", "feat/demo")
-				write(map[string]string{"main.go": published, "old.go": "old\n"})
-				commit(tt.committer, "feat(demo): add demo")
+				require.NoError(t, os.MkdirAll(others, 0o755))
+				git(root, "init", "-q", "--bare", "-b", "main", origin)
+				git(others, "init", "-q", "-b", "main")
+				git(others, "remote", "add", "origin", origin)
+				write(others, tt.onMain)
+				git(others, "add", "-A")
+				git(others, "commit", "-q", "--allow-empty", "-m", "base")
+				advanceMain()
+				git(root, "clone", "-q", "--depth", "1", "file://"+filepath.ToSlash(origin), clone)
+
+				pack(map[string]string{"main.go": published, "old.go": "old\n"})
+				publish("")
+				if tt.unrecorded {
+					git(clone, "update-ref", "-d", "refs/printing-press-published/demo")
+				}
 				if tt.review != nil {
-					write(tt.review)
-					commit("maintainer@example.com", "fix(demo): review fix")
+					git(others, "fetch", "-q", "origin")
+					git(others, "checkout", "-q", "feat/demo")
+					write(others, tt.review)
+					git(others, "add", "-A")
+					if tt.amend {
+						git(others, "commit", "-q", "--amend", "--no-edit")
+					} else {
+						git(others, "commit", "-q", "-m", "fix(demo): review fix")
+					}
+					git(others, "push", "-q", "--force", "origin", "feat/demo")
 				}
-				git(publisher, "clone", "-q", "--bare", ".", filepath.Join(root, "origin.git"))
-				git(publisher, "remote", "add", "origin", filepath.Join(root, "origin.git"))
-				git(publisher, "checkout", "-q", "main")
-				require.NoError(t, os.RemoveAll(filepath.Join(repo, dir)))
-				write(tt.update)
+				advanceMain()
+				if tt.earlier != nil {
+					pack(tt.earlier)
+					out, err := run(clone, "7", shell, "-c", guard)
+					require.NoError(t, err, "guard held the earlier update:\n%s", out)
+					publish("7")
+					advanceMain()
+				}
+				pack(tt.update)
 
-				cmd := exec.Command(shell, "-c", guard)
-				cmd.Dir = repo
-				cmd.Env = append(env, "EXISTING_PR_NUMBER=7")
-				out, err := cmd.CombinedOutput()
+				out, err := run(clone, "7", shell, "-c", guard)
 				if len(tt.holds) == 0 {
 					require.NoError(t, err, "guard held a clean update:\n%s", out)
 					return
 				}
 				require.Error(t, err, "guard passed an update that drops branch work:\n%s", out)
-				assert.Contains(t, string(out), "HOLD: updating PR #7")
+				assert.Contains(t, out, "HOLD: updating PR #7")
 				for _, name := range tt.holds {
-					assert.Contains(t, string(out), "- "+dir+name)
+					assert.Contains(t, out, "- "+dir+name)
 				}
 			})
 		}

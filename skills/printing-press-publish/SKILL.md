@@ -1429,15 +1429,14 @@ git fetch origin "+main:refs/remotes/origin/main" "+$UPDATE_BRANCH:$UPDATE_BASE_
 # tree. This is informational for clean updates and mandatory context for holds.
 git diff --stat "$UPDATE_BASE_REF" -- "library/<category>/<api-slug>/"
 
-# Compare against this skill's own last publish when the PR branch starts with
-# it, so files the skill wrote itself do not count as branch-only work. The
-# committer check keeps the fallback for a publish commit someone else amended.
+# Compare against the commit this skill last pushed for this CLI, recorded after
+# each push below, so files the skill wrote itself do not count as branch-only
+# work. An amended or rebased publish is no longer that commit, and a PR
+# published before the record existed has none: both use origin/main.
+PUBLISHED_REF="refs/printing-press-published/<api-slug>"
 PUBLISH_BASE=origin/main
-OWN_PUBLISH=$(git log --reverse --format='%H' "origin/main..$UPDATE_BASE_REF" | sed -n 1p)
-if [ -n "$OWN_PUBLISH" ] &&
-  [ "$(git log -1 --format='%s' "$OWN_PUBLISH")" = "feat(<api-slug>): add <api-slug>" ] &&
-  [ "$(git log -1 --format='%ce' "$OWN_PUBLISH")" = "$(git config user.email)" ]; then
-  PUBLISH_BASE=$OWN_PUBLISH
+if git merge-base --is-ancestor "$PUBLISHED_REF" "$UPDATE_BASE_REF" 2>/dev/null; then
+  PUBLISH_BASE=$PUBLISHED_REF
 fi
 
 # Branch-only paths are files that exist on the current PR branch but are absent
@@ -1606,6 +1605,23 @@ git push --force-with-lease -u origin feat/<api-slug>
 
 ```bash
 git push -u origin feat/<api-slug>
+```
+
+### Record the published commit
+
+After any of the pushes above, record the commit for the next update's divergence guard:
+
+```bash
+PUBLISHED_REF="refs/printing-press-published/<api-slug>"
+UPDATE_BASE_REF="refs/printing-press-update-base/<api-slug>"
+if [ -z "$EXISTING_PR_NUMBER" ] ||
+  [ "$(git rev-parse -q --verify "$PUBLISHED_REF")" = "$(git rev-parse -q --verify "$UPDATE_BASE_REF")" ]; then
+  git update-ref "$PUBLISHED_REF" HEAD
+else
+  # The PR branch held commits this skill did not push. This publish may carry
+  # their fixes, so leave the next update comparing against origin/main.
+  git update-ref -d "$PUBLISHED_REF"
+fi
 ```
 
 ### Capture the pushed commit SHA
