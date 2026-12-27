@@ -108,6 +108,7 @@ func GenerateFromPlan(planSpec *PlanSpec, outputDir string) error {
 	// owner stays the slug for module path / Homebrew tap. The plan scaffold has
 	// no api_name to lineage-check against, so pass "" (no cross-lineage gate).
 	creator := resolveCreatorForExisting(outputDir, "")
+	preservedHolder := readPublishedCopyrightHolder(outputDir)
 
 	// Create directory structure
 	dirs := []string{
@@ -122,15 +123,20 @@ func GenerateFromPlan(planSpec *PlanSpec, outputDir string) error {
 
 	// Build template FuncMap (subset of the full generator's FuncMap)
 	funcs := template.FuncMap{
-		"title":              cases.Title(language.English).String,
-		"lower":              strings.ToLower,
-		"upper":              strings.ToUpper,
-		"pascal":             toPascal,
-		"camel":              toCamel,
-		"snake":              naming.Snake,
-		"kebab":              toKebab,
-		"currentYear":        func() string { return strconv.Itoa(time.Now().Year()) },
-		"copyrightHolder":    func() string { return copyrightHolderString(creator, "", owner) },
+		"title":       cases.Title(language.English).String,
+		"lower":       strings.ToLower,
+		"upper":       strings.ToUpper,
+		"pascal":      toPascal,
+		"camel":       toCamel,
+		"snake":       naming.Snake,
+		"kebab":       toKebab,
+		"currentYear": func() string { return strconv.Itoa(time.Now().Year()) },
+		"copyrightHolder": func() string {
+			if preservedHolder != "" {
+				return preservedHolder
+			}
+			return copyrightHolderString(creator, "", owner)
+		},
 		"modulePath":         func() string { return naming.CLI(cliName) },
 		"goDirectiveVersion": resolveCurrentGoDirectiveVersion,
 		"goToolchainVersion": resolveCurrentGoToolchainVersion,

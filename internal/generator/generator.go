@@ -136,14 +136,22 @@ type Generator struct {
 	// PreservedCLIDir is the tree generate --force moved aside before
 	// Generate. Preserved hooks are not in OutputDir yet, and the merge
 	// keeps the docs written from this scan.
-	PreservedCLIDir    string
-	VisionSet          VisionTemplateSet
-	visionCommandNames map[string]string
-	FixtureSet         *browsersniff.FixtureSet
-	TrafficAnalysis    *browsersniff.TrafficAnalysis
-	Sources            []ReadmeSource // Ecosystem tools to credit in README
-	DiscoveryPages     []string       // Pages visited during browser-sniff discovery
-	NovelFeatures      []NovelFeature // Transcendence features for README/SKILL
+	PreservedCLIDir string
+	// AttributionBaseDir is an existing published or library tree whose
+	// copyright holder and SKILL author strings are copied on reprint.
+	// generate --force snapshots OutputDir before Generate, so the
+	// published copy often lives here or in PreservedCLIDir rather than
+	// in the fresh OutputDir.
+	AttributionBaseDir       string
+	preservedCopyrightHolder string
+	preservedSkillAuthor     string
+	VisionSet                VisionTemplateSet
+	visionCommandNames       map[string]string
+	FixtureSet               *browsersniff.FixtureSet
+	TrafficAnalysis          *browsersniff.TrafficAnalysis
+	Sources                  []ReadmeSource // Ecosystem tools to credit in README
+	DiscoveryPages           []string       // Pages visited during browser-sniff discovery
+	NovelFeatures            []NovelFeature // Transcendence features for README/SKILL
 	// ListedAlternatives is true when research listed another tool for this
 	// API, including entries with no URL. SourcesForREADME drops those, so
 	// the flag is the exclusivity signal rather than len(Sources).
@@ -394,7 +402,7 @@ func New(s *spec.APISpec, outputDir string) *Generator {
 		"commandExampleArgs":  commandExampleArgs,
 		"currentYear":         func() string { return strconv.Itoa(time.Now().Year()) },
 		"copyrightHolder": func() string {
-			return copyrightHolderString(g.Spec.Creator, g.Spec.OwnerName, g.Spec.Owner)
+			return g.copyrightHolder()
 		},
 		"endsSentence": endsSentence,
 		"modulePath": func() string {
@@ -1335,6 +1343,7 @@ type readmeTemplateData struct {
 	ProseName          string
 	CompactDescription string
 	SkillDescription   string
+	SkillAuthor        string
 	HasDataLayer       bool
 	HasSync            bool
 	HasAsyncJobs       bool
@@ -1427,6 +1436,7 @@ func (g *Generator) readmeData() *readmeTemplateData {
 		ProseName:               g.proseName(),
 		CompactDescription:      g.compactDescription(),
 		SkillDescription:        g.skillDescription(),
+		SkillAuthor:             g.skillAuthor(),
 		HasDataLayer:            g.hasDataLayer(),
 		HasSync:                 g.hasGeneratedSyncImplementation(),
 		HasAsyncJobs:            len(g.AsyncJobs) > 0,
@@ -4349,6 +4359,7 @@ func (g *Generator) Generate() error {
 		)
 		g.Spec.OwnerName = g.Spec.Owner
 	}
+	g.resolvePublishedAttribution()
 	if g.Spec.Printer == "" {
 		// Publish enforces this so self-owned CLIs can still use matching owner/printer slugs.
 		fmt.Fprintf(os.Stderr,
@@ -4626,6 +4637,7 @@ func (g *Generator) GenerateMCPSurface() error {
 	}
 	g.Spec.ApplyOmittedConfigDefaults()
 	applyLargeMCPSurfaceDefault(g.Spec, os.Stderr)
+	g.resolvePublishedAttribution()
 	if err := g.prepareOutput(); err != nil {
 		return err
 	}

@@ -7,11 +7,11 @@ A printed CLI's attribution is a single permanent **`creator`** plus a multi-val
 Keep the `handle` / `name` split *inside* each `Person`; never conflate them into one string.
 
 - `handle` — the slug-safe GitHub @handle. Anchors the README/NOTICE byline link (`[@handle](https://github.com/handle)`; the byline renders only when `handle` is set) and the legacy slug-form copyright-header recovery regex (`copyrightOwnerRe`).
-- `name` — the prose display name. Drives the current copyright header `Copyright YYYY <name> and contributors.` and its recovery regex (`copyrightCreatorRe`), the `RewriteOwner` header-token swap, the SKILL `author:`, the NOTICE credit, and the byline's parenthetical name.
+- `name` — the prose display name. On a fresh print it drives the copyright header `Copyright YYYY <name> and contributors.` and its recovery regex (`copyrightCreatorRe`), the `RewriteOwner` header-token swap, the SKILL `author:`, the NOTICE credit, and the byline's parenthetical name. When a base or existing tree is present (reprint, `generate --force`, or regen over a published CLI), the generated copyright holder, SKILL `author:`, LICENSE, and NOTICE holder strings copy that tree's already-published values instead of re-deriving them from `name`.
 
 ## Creator is permanent
 
-The creator is the human who first got the CLI accepted into the library. Never reassign it on a reprint or contribution; it is top-billed everywhere. The copyright header is `Copyright YYYY <creator name> and contributors.` — the `and contributors` suffix is constant regardless of count (zero included), so it never churns golden fixtures.
+The creator is the human who first got the CLI accepted into the library. Never reassign it on a reprint or contribution; it is top-billed everywhere. A fresh print's copyright header is `Copyright YYYY <creator name> and contributors.` — the `and contributors` suffix is constant regardless of count (zero included), so it never churns golden fixtures. A reprint keeps the published tree's existing holder and SKILL author strings, including handle-form values, so those surfaces do not rewrite on regen.
 
 ## Contributors accrue only via deliberate flows
 
