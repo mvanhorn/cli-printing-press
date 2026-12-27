@@ -2123,7 +2123,10 @@ exit 0
 	gitInitOutput, err := gitInit.CombinedOutput()
 	require.NoError(t, err, string(gitInitOutput))
 
-	contract := setupBlockForSkill(t, skill.path)
+	skillDir, err := filepath.Abs(filepath.Dir(skill.path))
+	require.NoError(t, err)
+	// An agent fills this placeholder in before running the block.
+	contract := strings.ReplaceAll(setupBlockForSkill(t, skill.path), "<skill-dir>", skillDir)
 	scriptPath := filepath.Join(root, "setup-contract.sh")
 	writeExecutable(t, scriptPath, "#!/bin/sh\n"+contract)
 
