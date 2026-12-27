@@ -54,13 +54,13 @@ func TestClientThreadsCallContextThroughHTTPRequestsAndRetryWaits(t *testing.T) 
 
 	assert.Contains(t, doBody, "opCtx, cancel := c.bindUploadOperationDeadline(ctx, uploadAllowance, maxRetries)",
 		"doInternal should pin --timeout once for waits and retries")
-	assert.Contains(t, doBody, "if err := c.limiter.Wait(opCtx); err != nil {\n\t\t\treturn nil, 0, err\n\t\t}",
+	assert.Contains(t, doBody, "if err := c.limiter.Wait(opCtx); err != nil {\n\t\t\t\treturn nil, 0, err\n\t\t\t}",
 		"proactive limiter wait should honor the operation deadline")
 	assert.Contains(t, doBody, "http.NewRequestWithContext(ctx, method, targetURL, bodyReader)",
 		"regular client requests should use the caller's context")
-	assert.Contains(t, doBody, "if ctxErr := ctx.Err(); ctxErr != nil {\n\t\t\t\treturn nil, 0, ctxErr\n\t\t\t}",
+	assert.Contains(t, doBody, "if ctxErr := ctx.Err(); ctxErr != nil {\n\t\t\t\t\treturn nil, 0, ctxErr\n\t\t\t\t}",
 		"request cancellation should not burn through retry attempts")
-	assert.Contains(t, doBody, "if err := sleepContext(opCtx, wait); err != nil {\n\t\t\t\treturn nil, 0, err\n\t\t\t}",
+	assert.Contains(t, doBody, "if err := sleepContext(opCtx, wait); err != nil {\n\t\t\t\t\treturn nil, 0, err\n\t\t\t\t}",
 		"retry sleeps should return promptly when the operation deadline is cancelled")
 	assert.NotContains(t, doBody, "http.NewRequest(method, targetURL, bodyReader)")
 	assert.NotContains(t, doBody, "time.Sleep(wait)")

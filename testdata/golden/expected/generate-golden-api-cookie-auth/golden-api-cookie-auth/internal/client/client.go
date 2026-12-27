@@ -2437,8 +2437,15 @@ func (c *Client) doInternal(ctx context.Context, method, path string, params map
 				cancelAttempt = cancel
 				req = req.WithContext(attemptCtx)
 			}
+			var closeSingleShot func()
+			if (!canRetryAmbiguousFailure || replayDisallowed) && requestIsTransportReplayable(req) {
+				httpClient, closeSingleShot = disableTransportReplay(httpClient, req)
+			}
 			resp, err := httpClient.Do(req)
 			if err != nil {
+				if closeSingleShot != nil {
+					closeSingleShot()
+				}
 				if cancelAttempt != nil {
 					cancelAttempt()
 				}
@@ -2474,6 +2481,9 @@ func (c *Client) doInternal(ctx context.Context, method, path string, params map
 			}
 
 			respBody, err := readLimitedResponse(resp, streamIdle, cancelAttempt)
+			if closeSingleShot != nil {
+				closeSingleShot()
+			}
 			if cancelAttempt != nil {
 				// The body is already closed. Canceling while the transport is
 				// still finishing a successful read drops keep-alive.
@@ -2663,6 +2673,65 @@ func retryDeclaredReplaySafe(ctx context.Context, attempt *int, maxRetries int, 
 		}
 		*attempt++
 	}
+}
+
+// requestIsTransportReplayable reports whether Go's net/http.Transport
+// considers req eligible for automatic replay on a reused keep-alive
+// connection (matching net/http.Request.isReplayable's method and
+// idempotency-key checks).
+func requestIsTransportReplayable(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	switch req.Method {
+	case "", http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace:
+		return true
+	}
+	_, hasKey := req.Header["Idempotency-Key"]
+	_, hasXKey := req.Header["X-Idempotency-Key"]
+	return hasKey || hasXKey
+}
+
+// disableTransportReplay prevents Go's net/http.Transport from automatically
+// replaying req inside httpClient.Do after a reused keep-alive connection
+// drops mid-request.
+//
+// For requests with a non-empty body, clearing req.GetBody makes net/http's
+// Request.isReplayable() return false while preserving req.ContentLength (no
+// chunked transfer-encoding) and keep-alive connection reuse. For empty-body
+// requests (req.Body == nil || req.Body == http.NoBody), Request.isReplayable()
+// remains true even with GetBody == nil, so we send over a single-use
+// transport clone with DisableKeepAlives enabled; Go's Transport never replays
+// on a fresh (non-reused) connection, and wire framing stays exact
+// (Content-Length: 0 for POST/PATCH, bodyless for GET).
+func disableTransportReplay(httpClient *http.Client, req *http.Request) (*http.Client, func()) {
+	if req == nil {
+		return httpClient, nil
+	}
+	req.GetBody = nil
+	if req.Body != nil && req.Body != http.NoBody {
+		return httpClient, nil
+	}
+	if httpClient == nil {
+		return nil, nil
+	}
+	var base *http.Transport
+	switch tr := httpClient.Transport.(type) {
+	case *http.Transport:
+		base = tr
+	case nil:
+		base, _ = http.DefaultTransport.(*http.Transport)
+	default:
+		return httpClient, nil
+	}
+	if base == nil {
+		return httpClient, nil
+	}
+	cloned := base.Clone()
+	cloned.DisableKeepAlives = true
+	singleShot := *httpClient
+	singleShot.Transport = cloned
+	return &singleShot, cloned.CloseIdleConnections
 }
 
 func safeEndpointClass(method, path string) string {

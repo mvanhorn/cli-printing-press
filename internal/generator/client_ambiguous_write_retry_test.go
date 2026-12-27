@@ -46,8 +46,10 @@ func TestGeneratedClientPassesFleetRetrySafetyAudit(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			outputDir := filepath.Join(t.TempDir(), naming.CLI(tc.apiSpec.Name))
 			require.NoError(t, New(tc.apiSpec, outputDir).Generate())
+			requireGeneratedCompiles(t, outputDir)
 
 			clientPath := filepath.Join(outputDir, "internal", "client", "client.go")
 			data, err := os.ReadFile(clientPath)
@@ -280,26 +282,29 @@ func TestGeneratedClientAmbiguousWriteNoReplay(t *testing.T) {
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"ambiguous-write-guard-pp-cli/internal/cliutil"
+	"ambiguous-write-guard-pp-cli/internal/cliutil/testenv"
 	"ambiguous-write-guard-pp-cli/internal/config"
 	"ambiguous-write-guard-pp-cli/internal/platform"
 )
 
 func newHTTPTestClient(t *testing.T, baseURL string, headers map[string]string) *Client {
 	t.Helper()
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("USERPROFILE", t.TempDir())
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
-	t.Setenv("XDG_DATA_HOME", t.TempDir())
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	testenv.Isolate(t, cliutil.ConfigDir, cliutil.DataDir, cliutil.StateDir, cliutil.CacheDir)
+	t.Setenv("PRINTING_PRESS_VERIFY", "")
+	t.Setenv("PRINTING_PRESS_VERIFY_LIVE_HTTP", "")
+	t.Setenv("PRINTING_PRESS_DOGFOOD", "")
 	c := New(&config.Config{
 		BaseURL: baseURL,
 		Path:    filepath.Join(t.TempDir(), "config.toml"),
@@ -749,6 +754,217 @@ func TestAmbiguousWrite_ReplaySafeSharesAttemptBudgetAcross429And503(t *testing.
 		}
 		if limited.Attempts != wantCalls {
 			t.Fatalf("RateLimitedError.Attempts = %d, want %d", limited.Attempts, wantCalls)
+		}
+	})
+}
+
+func TestAmbiguousWrite_NoTransportReplayOnReusedKeepAliveConn(t *testing.T) {
+	cases := []struct {
+		name           string
+		method         string
+		body           any
+		configHeaders  map[string]string
+		overrides      map[string]string
+		mutationIntent bool
+		wantBody       string
+		wantReusedConn bool
+	}{
+		{
+			name:           "keyed POST with JSON body",
+			method:         http.MethodPost,
+			body:           map[string]string{"amount": "100"},
+			configHeaders:  map[string]string{"Idempotency-Key": "keepalive-post-json"},
+			wantBody:       ` + "`{\"amount\":\"100\"}`" + `,
+			wantReusedConn: true,
+		},
+		{
+			name:           "X-Idempotency-Key PATCH with JSON body",
+			method:         http.MethodPatch,
+			body:           map[string]string{"status": "shipped"},
+			configHeaders:  map[string]string{"X-Idempotency-Key": "keepalive-patch-json"},
+			wantBody:       ` + "`{\"status\":\"shipped\"}`" + `,
+			wantReusedConn: true,
+		},
+		{
+			name:          "empty-body keyed POST",
+			method:        http.MethodPost,
+			body:          nil,
+			configHeaders: map[string]string{"Idempotency-Key": "keepalive-post-empty"},
+		},
+		{
+			name:          "empty-body keyed PATCH",
+			method:        http.MethodPatch,
+			body:          nil,
+			configHeaders: map[string]string{"X-Idempotency-Key": "keepalive-patch-empty"},
+		},
+		{
+			name:      "GET with replay-safe=false",
+			method:    http.MethodGet,
+			body:      nil,
+			overrides: map[string]string{ReplaySafeHeader: "false"},
+		},
+		{
+			name:           "mutating GET",
+			method:         http.MethodGet,
+			body:           nil,
+			mutationIntent: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var writeCalls atomic.Int32
+			var mu sync.Mutex
+			var gotBody string
+			var gotContentLength int64
+			var gotTransferEncoding []string
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/warmup" {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(` + "`{\"warm\":true}`" + `))
+					return
+				}
+				raw, _ := io.ReadAll(r.Body)
+				mu.Lock()
+				gotBody = string(raw)
+				gotContentLength = r.ContentLength
+				gotTransferEncoding = append([]string(nil), r.TransferEncoding...)
+				mu.Unlock()
+				writeCalls.Add(1)
+				hijackAndClose(w)
+			}))
+			defer srv.Close()
+
+			c := newHTTPTestClient(t, srv.URL, tc.configHeaders)
+			// Warm up a persistent HTTP/1.1 keep-alive connection in c.HTTPClient's pool.
+			if _, err := c.Get(context.Background(), "/warmup", nil); err != nil {
+				t.Fatalf("warmup GET failed: %v", err)
+			}
+
+			var sawReused atomic.Bool
+			traceCtx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+				GotConn: func(info httptrace.GotConnInfo) {
+					if info.Reused {
+						sawReused.Store(true)
+					}
+				},
+			})
+
+			_, _, err := c.doInternal(traceCtx, tc.method, "/orders", nil, tc.body, tc.overrides, false, tc.mutationIntent)
+			if err == nil {
+				t.Fatalf("%s expected transport error on hijacked keep-alive connection", tc.method)
+			}
+			if got := writeCalls.Load(); got != 1 {
+				t.Fatalf("%s received %d times on hijacked keep-alive connection, want exactly 1 (no net/http.Transport replay)", tc.method, got)
+			}
+			if tc.wantReusedConn && !sawReused.Load() {
+				t.Fatalf("%s did not reuse the warmed keep-alive connection", tc.method)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if gotBody != tc.wantBody {
+				t.Fatalf("%s body = %q, want %q", tc.method, gotBody, tc.wantBody)
+			}
+			if wantLen := int64(len(tc.wantBody)); gotContentLength != wantLen {
+				t.Fatalf("%s Content-Length = %d, want %d", tc.method, gotContentLength, wantLen)
+			}
+			if len(gotTransferEncoding) != 0 {
+				t.Fatalf("%s Transfer-Encoding = %v, want none (no chunked encoding)", tc.method, gotTransferEncoding)
+			}
+		})
+	}
+
+	t.Run("keyed POST with JSON body still rebuilds fresh body on 429 retry", func(t *testing.T) {
+		var calls atomic.Int32
+		var mu sync.Mutex
+		var bodies []string
+		var lengths []int64
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/warmup" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(` + "`{\"warm\":true}`" + `))
+				return
+			}
+			raw, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			bodies = append(bodies, string(raw))
+			lengths = append(lengths, r.ContentLength)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			if calls.Add(1) == 1 {
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(` + "`{\"error\":\"slow down\"}`" + `))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(` + "`{\"ok\":true}`" + `))
+		}))
+		defer srv.Close()
+
+		c := newHTTPTestClient(t, srv.URL, map[string]string{"Idempotency-Key": "keepalive-429-body"})
+		if _, err := c.Get(context.Background(), "/warmup", nil); err != nil {
+			t.Fatalf("warmup GET failed: %v", err)
+		}
+		_, status, err := c.Post(context.Background(), "/orders", map[string]string{"amount": "100"})
+		if err != nil || status != http.StatusOK {
+			t.Fatalf("keyed POST 429 retry = status %d, err %v; want 200", status, err)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("keyed POST 429 calls = %d, want 2", got)
+		}
+		const wantBody = ` + "`{\"amount\":\"100\"}`" + `
+		for i, b := range bodies {
+			if b != wantBody {
+				t.Fatalf("attempt %d body = %q, want %q", i+1, b, wantBody)
+			}
+			if lengths[i] != int64(len(wantBody)) {
+				t.Fatalf("attempt %d Content-Length = %d, want %d", i+1, lengths[i], len(wantBody))
+			}
+		}
+	})
+
+	t.Run("replay-safe keyed POST still retries drop via retryDeclaredReplaySafe", func(t *testing.T) {
+		var calls atomic.Int32
+		var mu sync.Mutex
+		var bodies []string
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/warmup" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(` + "`{\"warm\":true}`" + `))
+				return
+			}
+			raw, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			bodies = append(bodies, string(raw))
+			mu.Unlock()
+			if calls.Add(1) == 1 {
+				hijackAndClose(w)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(` + "`{\"ok\":true}`" + `))
+		}))
+		defer srv.Close()
+
+		c := newHTTPTestClient(t, srv.URL, map[string]string{"Idempotency-Key": "keepalive-replay-safe"})
+		if _, err := c.Get(context.Background(), "/warmup", nil); err != nil {
+			t.Fatalf("warmup GET failed: %v", err)
+		}
+		_, status, err := c.PostWithHeaders(context.Background(), "/media/upload", map[string]string{"k": "v"}, map[string]string{ReplaySafeHeader: "true"})
+		if err != nil || status != http.StatusOK || calls.Load() != 2 {
+			t.Fatalf("replay-safe keyed POST drop = calls %d status %d err %v; want 2 calls and 200", calls.Load(), status, err)
+		}
+		const wantBody = ` + "`{\"k\":\"v\"}`" + `
+		for i, b := range bodies {
+			if b != wantBody {
+				t.Fatalf("attempt %d body = %q, want %q", i+1, b, wantBody)
+			}
 		}
 	})
 }
