@@ -1429,24 +1429,41 @@ git fetch origin "+main:refs/remotes/origin/main" "+$UPDATE_BRANCH:$UPDATE_BASE_
 # tree. This is informational for clean updates and mandatory context for holds.
 git diff --stat "$UPDATE_BASE_REF" -- "library/<category>/<api-slug>/"
 
+# Compare against this skill's own last publish when the PR branch starts with
+# it, so files the skill wrote itself do not count as branch-only work. The
+# committer check keeps the fallback for a publish commit someone else amended.
+PUBLISH_BASE=origin/main
+OWN_PUBLISH=$(git log --reverse --format='%H' "origin/main..$UPDATE_BASE_REF" | sed -n 1p)
+if [ -n "$OWN_PUBLISH" ] &&
+  [ "$(git log -1 --format='%s' "$OWN_PUBLISH")" = "feat(<api-slug>): add <api-slug>" ] &&
+  [ "$(git log -1 --format='%ce' "$OWN_PUBLISH")" = "$(git config user.email)" ]; then
+  PUBLISH_BASE=$OWN_PUBLISH
+fi
+
 # Branch-only paths are files that exist on the current PR branch but are absent
-# from the new packaged working tree. These are always a hold because a
-# force-push would delete them.
+# from the new packaged working tree. These are a hold because a force-push would
+# delete them. A file that is unchanged since this skill published it is not.
+if [ "$PUBLISH_BASE" = origin/main ]; then
+  BRANCH_PATHS=$(git ls-tree -r --name-only "$UPDATE_BASE_REF" -- "library/<category>/<api-slug>/")
+else
+  BRANCH_PATHS=$(git diff --name-only --no-renames --diff-filter=d "$PUBLISH_BASE" "$UPDATE_BASE_REF" -- "library/<category>/<api-slug>/")
+fi
 WORKTREE_PATHS=$(find "library/<category>/<api-slug>" -type f -print 2>/dev/null | sort)
 BRANCH_ONLY_PATHS=$(comm -23 \
-  <(git ls-tree -r --name-only "$UPDATE_BASE_REF" -- "library/<category>/<api-slug>/" | sort) \
+  <([ -n "$BRANCH_PATHS" ] && printf '%s\n' "$BRANCH_PATHS" | sort || true) \
   <([ -n "$WORKTREE_PATHS" ] && printf '%s\n' "$WORKTREE_PATHS" || true))
 
 # Modified paths need human review only when a branch patch relative to
-# origin/main is not present in the new packaged working tree. A strict superset
+# $PUBLISH_BASE is not present in the new packaged working tree. A strict superset
 # passes: if the branch patch can be reverse-applied from the working tree, the
-# fix is still there even if the file also has fresh generated changes.
-BRANCH_ONLY_EDITS=$(git diff --name-only origin/main "$UPDATE_BASE_REF" -- "library/<category>/<api-slug>/" | while read -r path; do
-  [ -n "$path" ] || continue
-  if git diff origin/main "$UPDATE_BASE_REF" -- "$path" | git apply --check --reverse >/dev/null 2>&1; then
+# fix is still there even if the file also has fresh generated changes. The loop
+# variable must not be named `path`: zsh ties that name to PATH.
+BRANCH_ONLY_EDITS=$(git diff --name-only --no-renames "$PUBLISH_BASE" "$UPDATE_BASE_REF" -- "library/<category>/<api-slug>/" | while IFS= read -r branch_file; do
+  [ -n "$branch_file" ] || continue
+  if git diff "$PUBLISH_BASE" "$UPDATE_BASE_REF" -- "$branch_file" | git apply --check --reverse >/dev/null 2>&1; then
     continue
   else
-    printf '%s\n' "$path"
+    printf '%s\n' "$branch_file"
   fi
 done | sort -u)
 
