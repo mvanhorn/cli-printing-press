@@ -805,6 +805,12 @@ func runGenerateProject(apiSpec *spec.APISpec, absOut string, opts generateProje
 	applyResearchAuthMetadata(apiSpec, research)
 	gen := generator.New(apiSpec, absOut)
 	gen.PreservedCLIDir = opts.preservedCLIDir
+	if apiSpec != nil && strings.TrimSpace(apiSpec.Name) != "" {
+		libDir := filepath.Join(pipeline.PublishedLibraryRoot(), apiSpec.Name)
+		if info, err := os.Stat(libDir); err == nil && info.IsDir() {
+			gen.AttributionBaseDir = libDir
+		}
+	}
 	novelFeatures := loadResearchSources(gen, opts.researchDir, research)
 	trafficAnalysis, err := loadTrafficAnalysisForGenerate(opts.trafficAnalysisPath, opts.specFiles, apiSpec.SpecSource)
 	if err != nil {
