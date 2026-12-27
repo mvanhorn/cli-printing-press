@@ -941,6 +941,31 @@ func TestSessionRetrySafety_MutatingMethodRetriesAuthRejection(t *testing.T) {
 		t.Fatalf("handshake calls = %d, want bootstrap and token fetch", *handshakeCalls)
 	}
 }
+
+func TestSessionRetrySafety_ReplaySafeOptInInvalidatesAndRetriesServerError(t *testing.T) {
+	var calls int
+	c, handshakeCalls := newSessionRetrySafetyClient(t, sessionRetryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if calls == 1 {
+			return sessionRetryResponse(req, http.StatusInternalServerError, "{}"), nil
+		}
+		return sessionRetryResponse(req, http.StatusOK, "{}"), nil
+	}))
+
+	_, status, err := c.do(context.Background(), http.MethodPost, "/media/upload", nil, map[string]string{"name": "one"}, map[string]string{ReplaySafeHeader: "true"})
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("do(POST replay-safe) = status %d, error %v; want HTTP 200", status, err)
+	}
+	if calls != 2 {
+		t.Fatalf("replay-safe POST calls = %d, want 2", calls)
+	}
+	if *handshakeCalls != 2 {
+		t.Fatalf("handshake calls = %d, want bootstrap and token fetch", *handshakeCalls)
+	}
+	if token := c.Session.Token(); token != "token-two" {
+		t.Fatalf("session token = %q, want re-bootstrapped token", token)
+	}
+}
 `
 	require.NoError(t, os.WriteFile(filepath.Join(outputDir, "internal", "client", "session_retry_safety_test.go"), []byte(runtimeTest), 0o644))
 

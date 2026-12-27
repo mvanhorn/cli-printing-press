@@ -10090,7 +10090,7 @@ func endpointReplaySafe(endpoint spec.Endpoint) string {
 		return strconv.FormatBool(value)
 	}
 	method := strings.ToUpper(strings.TrimSpace(endpoint.Method))
-	if (method == "POST" || method == "PATCH") && endpointCarriesFile(endpoint) && endpointLooksLikeUpload(endpoint) {
+	if (method == "POST" || method == "PUT" || method == "PATCH") && endpointCarriesFile(endpoint) && endpointLooksLikeUpload(endpoint) {
 		return "true"
 	}
 	return ""

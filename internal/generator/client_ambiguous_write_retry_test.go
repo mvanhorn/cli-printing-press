@@ -644,6 +644,113 @@ func TestAmbiguousWrite_ReplaySafeHeaderSemantics(t *testing.T) {
 			t.Fatalf("POST replay-safe=true 400 = calls %d status %d err %v; want 1 call and 400", badReqCalls.Load(), status, err)
 		}
 	})
+
+	t.Run("false keeps bounded 429 recovery separate from ambiguous replay", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			method    string
+			headers   map[string]string
+			wantCalls int32
+			wantOK    bool
+		}{
+			{name: "PUT retries 429", method: http.MethodPut, wantCalls: 2, wantOK: true},
+			{name: "keyed POST retries 429", method: http.MethodPost, headers: map[string]string{"Idempotency-Key": "k-429"}, wantCalls: 2, wantOK: true},
+			{name: "unkeyed POST stops on 429", method: http.MethodPost, wantCalls: 1, wantOK: false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var calls atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					if calls.Add(1) == 1 {
+						w.Header().Set("Retry-After", "0")
+						w.WriteHeader(http.StatusTooManyRequests)
+						_, _ = w.Write([]byte(` + "`{\"error\":\"slow down\"}`" + `))
+						return
+					}
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(` + "`{\"ok\":true}`" + `))
+				}))
+				defer srv.Close()
+
+				c := newHTTPTestClient(t, srv.URL, tc.headers)
+				_, status, err := c.do(context.Background(), tc.method, "/jobs/1", nil, map[string]string{"k": "v"}, map[string]string{ReplaySafeHeader: "false"})
+				if tc.wantOK {
+					if err != nil || status != http.StatusOK {
+						t.Fatalf("do(%s) replay-safe=false 429 = status %d, err %v; want 200", tc.method, status, err)
+					}
+				} else {
+					var limited *platform.RateLimitedError
+					if !errors.As(err, &limited) || status != http.StatusTooManyRequests {
+						t.Fatalf("do(%s) replay-safe=false 429 = status %d, err %v; want RateLimitedError", tc.method, status, err)
+					}
+				}
+				if got := calls.Load(); got != tc.wantCalls {
+					t.Fatalf("%s replay-safe=false 429 calls = %d, want %d", tc.method, got, tc.wantCalls)
+				}
+			})
+		}
+	})
+}
+
+func TestAmbiguousWrite_ReplaySafeSharesAttemptBudgetAcross429And503(t *testing.T) {
+	t.Run("429 followed by persistent 503 does not amplify attempts", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if calls.Add(1) == 1 {
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(` + "`{\"error\":\"slow down\"}`" + `))
+				return
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(` + "`{\"error\":\"unavailable\"}`" + `))
+		}))
+		defer srv.Close()
+
+		c := newHTTPTestClient(t, srv.URL, nil)
+		c.HTTPClient.Timeout = 15 * time.Second
+		_, status, err := c.PostWithHeaders(context.Background(), "/media/upload", map[string]string{"k": "v"}, map[string]string{ReplaySafeHeader: "true"})
+		if err == nil || status != http.StatusServiceUnavailable {
+			t.Fatalf("POST replay-safe 429->503 = status %d, err %v; want terminal 503", status, err)
+		}
+		if got, want := calls.Load(), int32(clientMaxRetries()+1); got != want {
+			t.Fatalf("POST replay-safe 429->503 calls = %d, want %d (maxRetries+1, no nested amplification)", got, want)
+		}
+	})
+
+	t.Run("503 followed by terminal 429 reports total attempts", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if calls.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(` + "`{\"error\":\"unavailable\"}`" + `))
+				return
+			}
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(` + "`{\"error\":\"slow down\"}`" + `))
+		}))
+		defer srv.Close()
+
+		c := newHTTPTestClient(t, srv.URL, nil)
+		c.HTTPClient.Timeout = 15 * time.Second
+		_, status, err := c.PostWithHeaders(context.Background(), "/media/upload", map[string]string{"k": "v"}, map[string]string{ReplaySafeHeader: "true"})
+		var limited *platform.RateLimitedError
+		if !errors.As(err, &limited) || status != http.StatusTooManyRequests {
+			t.Fatalf("POST replay-safe 503->429 = status %d, err %v; want RateLimitedError", status, err)
+		}
+		// 1 initial 503 + 3 in-budget 429s + 1 post-refill 429 = maxRetries + 2 total attempts.
+		wantCalls := clientMaxRetries() + 2
+		if got := int(calls.Load()); got != wantCalls {
+			t.Fatalf("POST replay-safe 503->429 calls = %d, want %d", got, wantCalls)
+		}
+		if limited.Attempts != wantCalls {
+			t.Fatalf("RateLimitedError.Attempts = %d, want %d", limited.Attempts, wantCalls)
+		}
+	})
 }
 `
 	require.NoError(t, os.WriteFile(filepath.Join(outputDir, "internal", "client", "ambiguous_write_test.go"), []byte(runtimeTest), 0o644))

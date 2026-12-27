@@ -3752,6 +3752,7 @@ func (c *Client) doInternal(ctx context.Context, method, path string, params map
 		return retryPolicy.RetryBudget > 0 && time.Since(retryStarted)+wait <= retryPolicy.RetryBudget+uploadAllowance*time.Duration(maxRetries+1)
 	}
 	var lastErr error
+	attempt := 0
 	rateLimitRefills := 0
 {{- if and .HasAuthCommand (ne .Auth.TokenURL "")}}
 	refreshedAfterUnauthorized := false
@@ -3760,7 +3761,7 @@ func (c *Client) doInternal(ctx context.Context, method, path string, params map
 	retryableAmbiguous := false
 	run := func() (json.RawMessage, int, error) {
 		retryableAmbiguous = false
-		for attempt := 0; ; attempt++ {
+		for ; ; attempt++ {
 		if err := c.waitForPlatformBudget(opCtx, endpointClass); err != nil {
 			return nil, 0, err
 		}
@@ -4366,13 +4367,22 @@ func (c *Client) doInternal(ctx context.Context, method, path string, params map
 
 		// Client error or retries exhausted - return the error
 		retryableAmbiguous = resp.StatusCode >= 500
+{{- if eq .Auth.Type "session_handshake"}}
+		if replayOptIn && retryableAmbiguous && attempt < maxRetries && c.Session != nil && c.Session.ShouldInvalidate(resp.StatusCode) && authHeader != "" {
+			c.Session.Invalidate()
+			authHeader = ""
+{{- if .HasTierRouting}}
+			authInfo.Value = ""
+{{- end}}
+		}
+{{- end}}
 		return nil, resp.StatusCode, apiErr
 	}
 	}
 	if !replayOptIn || canRetryAmbiguousFailure {
 		return run()
 	}
-	return retryDeclaredReplaySafe(opCtx, maxRetries, retryWithinBudget, func() (json.RawMessage, int, bool, error) {
+	return retryDeclaredReplaySafe(opCtx, &attempt, maxRetries, retryWithinBudget, func() (json.RawMessage, int, bool, error) {
 		data, status, err := run()
 		return data, status, retryableAmbiguous, err
 	})
@@ -4382,25 +4392,27 @@ func (c *Client) doInternal(ctx context.Context, method, path string, params map
 // replay safety (for example, a free file upload carrying ReplaySafeHeader)
 // after a transient transport error or 5xx response. Keeping this outside
 // doInternal's generic retry branches preserves the conservative
-// canRetryAmbiguousFailure guard for all other writes.
-func retryDeclaredReplaySafe(ctx context.Context, maxRetries int, retryWithinBudget func(time.Duration) bool, run func() (json.RawMessage, int, bool, error)) (json.RawMessage, int, error) {
-	for attempt := 0; ; attempt++ {
+// canRetryAmbiguousFailure guard for all other writes while sharing the
+// caller's attempt counter so retries cannot amplify across loops.
+func retryDeclaredReplaySafe(ctx context.Context, attempt *int, maxRetries int, retryWithinBudget func(time.Duration) bool, run func() (json.RawMessage, int, bool, error)) (json.RawMessage, int, error) {
+	for {
 		data, status, retryable, err := run()
-		if err == nil || !retryable || attempt >= maxRetries || ctx.Err() != nil {
+		if err == nil || !retryable || *attempt >= maxRetries || ctx.Err() != nil {
 			return data, status, err
 		}
-		wait := time.Duration(math.Pow(2, float64(attempt))) * time.Second
+		wait := time.Duration(math.Pow(2, float64(*attempt))) * time.Second
 		if !retryWithinBudget(wait) {
 			return data, status, err
 		}
 		if status >= 500 {
-			fmt.Fprintf(os.Stderr, "server error %d, retrying in %s (attempt %d/%d)\n", status, wait, attempt+1, maxRetries)
+			fmt.Fprintf(os.Stderr, "server error %d, retrying in %s (attempt %d/%d)\n", status, wait, *attempt+1, maxRetries)
 		} else {
-			fmt.Fprintf(os.Stderr, "network error (%v), retrying in %s (attempt %d/%d)\n", err, wait, attempt+1, maxRetries)
+			fmt.Fprintf(os.Stderr, "network error (%v), retrying in %s (attempt %d/%d)\n", err, wait, *attempt+1, maxRetries)
 		}
 		if serr := sleepContext(ctx, wait); serr != nil {
 			return nil, 0, serr
 		}
+		*attempt++
 	}
 }
 

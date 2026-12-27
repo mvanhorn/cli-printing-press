@@ -158,6 +158,13 @@ func TestEndpointReplaySafeClassification(t *testing.T) {
 		Body:               []spec.Param{{Name: "file", Type: "string", Format: "binary"}},
 	}
 	rawUpload := spec.Endpoint{Method: "POST", Path: "/v1/uploads", RequestContentType: "application/octet-stream"}
+	putRawUpload := spec.Endpoint{Method: "PUT", Path: "/v1/uploads/{id}", RequestContentType: "application/octet-stream"}
+	putMultipartUpload := spec.Endpoint{
+		Method:             "PUT",
+		Path:               "/media/upload",
+		RequestContentType: "multipart/form-data",
+		Body:               []spec.Param{{Name: "file", Type: "string", Format: "binary"}},
+	}
 	billedFile := spec.Endpoint{
 		Method:             "POST",
 		Path:               "/transcriptions",
@@ -177,6 +184,8 @@ func TestEndpointReplaySafeClassification(t *testing.T) {
 	}{
 		"multipart upload replays":            {upload, "true"},
 		"raw upload replays":                  {rawUpload, "true"},
+		"PUT raw upload replays":              {putRawUpload, "true"},
+		"PUT multipart upload replays":        {putMultipartUpload, "true"},
 		"billed file POST keeps default":      {billedFile, ""},
 		"JSON submit keeps default":           {jsonSubmit, ""},
 		"GET keeps default":                   {uploaderRead, ""},
