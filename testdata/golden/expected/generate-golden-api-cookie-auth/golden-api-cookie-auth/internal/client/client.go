@@ -1513,8 +1513,9 @@ func (c *Client) wantsBinaryResponse(headers map[string]string) bool {
 }
 
 // declared separates "no marker" from an explicit "false": without a
-// marker the verb/idempotency-key default applies, while "false" must win
-// even over read intent because the spec says the request can be billed.
+// marker only read-safe operations replay after ambiguous failures, while
+// "false" wins even over read intent because the spec says the request can
+// be billed.
 func replaySafeHeaderValue(headers map[string]string) (value bool, declared bool) {
 	for k, v := range headers {
 		if strings.EqualFold(k, ReplaySafeHeader) {
@@ -2257,19 +2258,20 @@ func (c *Client) doInternal(ctx context.Context, method, path string, params map
 	maxRetries := clientMaxRetries()
 	// Retry only operations that are safe to replay after an ambiguous
 	// transport failure or server error; a write may already have committed
-	// remotely even when its wire method is GET.
-	canRetryAmbiguousFailure := readOnlyIntent || (!mutationIntent && platform.CanRetryRequest(method, requestIdempotencyKey(c.Config, headerOverrides)))
-	// The spec can declare replay safety per endpoint. Free uploads opt in
-	// so a stalled socket does not lose the file; requests that start
-	// billable work opt out so an ambiguous failure is never resubmitted.
-	// An explicit opt-out wins over read intent; an idempotency key still
-	// makes an opted-out request safe to replay.
-	if replaySafe, declared := replaySafeHeaderValue(headerOverrides); declared {
-		if replaySafe {
-			canRetryAmbiguousFailure = true
-		} else {
-			canRetryAmbiguousFailure = requestIdempotencyKey(c.Config, headerOverrides) != ""
-		}
+	// remotely even when its wire method is GET. HTTP method conventions
+	// (PUT/DELETE) and caller-supplied idempotency keys do not establish
+	// provider-side deduplication.
+	canRetryAmbiguousFailure := readOnlyIntent || (!mutationIntent && (method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions))
+	// Preserve bounded recovery from explicit rate-limit rejection separately.
+	canRetryRejectedRequest := readOnlyIntent || (!mutationIntent && platform.CanRetryRequest(method, requestIdempotencyKey(c.Config, headerOverrides)))
+	// The spec can opt an endpoint out of replay (even for reads) or
+	// explicitly opt a safe mutating operation (such as a free file upload)
+	// into bounded replay via retryDeclaredReplaySafe.
+	replaySafe, replayDeclared := replaySafeHeaderValue(headerOverrides)
+	replayDisallowed := replayDeclared && !replaySafe
+	replayOptIn := replayDeclared && replaySafe
+	if replayOptIn {
+		canRetryRejectedRequest = true
 	}
 	endpointClass := safeEndpointClass(method, path)
 	retryPolicy, err := c.platformRetryPolicy(endpointClass)
@@ -2294,329 +2296,369 @@ func (c *Client) doInternal(ctx context.Context, method, path string, params map
 	var lastErr error
 	rateLimitRefills := 0
 
-	for attempt := 0; ; attempt++ {
-		if err := c.waitForPlatformBudget(opCtx, endpointClass); err != nil {
-			return nil, 0, err
-		}
-		// Proactive rate limiting — wait before sending
-		adaptiveStarted := time.Now()
-		if err := c.limiter.Wait(opCtx); err != nil {
-			return nil, 0, err
-		}
-		if c.platformSession != nil {
-			c.platformSession.RecordRateLimitWait(time.Since(adaptiveStarted))
-		}
-		var bodyReader io.Reader
-		if bodyBytes != nil {
-			bodyReader = strings.NewReader(string(bodyBytes))
-		}
+	retryableAmbiguous := false
+	run := func() (json.RawMessage, int, error) {
+		retryableAmbiguous = false
+		for attempt := 0; ; attempt++ {
+			if err := c.waitForPlatformBudget(opCtx, endpointClass); err != nil {
+				return nil, 0, err
+			}
+			// Proactive rate limiting — wait before sending
+			adaptiveStarted := time.Now()
+			if err := c.limiter.Wait(opCtx); err != nil {
+				return nil, 0, err
+			}
+			if c.platformSession != nil {
+				c.platformSession.RecordRateLimitWait(time.Since(adaptiveStarted))
+			}
+			var bodyReader io.Reader
+			if bodyBytes != nil {
+				bodyReader = strings.NewReader(string(bodyBytes))
+			}
 
-		req, err := http.NewRequestWithContext(ctx, method, targetURL, bodyReader)
-		if err != nil {
-			return nil, 0, fmt.Errorf("creating request: %w", err)
-		}
-		if bodyBytes != nil {
-			req.Header.Set("Content-Type", "application/json")
-		}
+			req, err := http.NewRequestWithContext(ctx, method, targetURL, bodyReader)
+			if err != nil {
+				return nil, 0, fmt.Errorf("creating request: %w", err)
+			}
+			if bodyBytes != nil {
+				req.Header.Set("Content-Type", "application/json")
+			}
 
-		if params != nil {
-			q := req.URL.Query()
-			for k, v := range params {
-				if v != "" || method != "GET" {
-					q.Set(k, v)
+			if params != nil {
+				q := req.URL.Query()
+				for k, v := range params {
+					if v != "" || method != "GET" {
+						q.Set(k, v)
+					}
+				}
+				req.URL.RawQuery = cliutil.EncodeQuery(q)
+			}
+
+			if authHeader != "" && credentialAllowed {
+				// Cookie-auth: the cookie jar is the sole source of outbound
+				// cookies. New() loads it from cookies.json and seeds it from
+				// the env-var / credentials session via SeedCookieJar, so every
+				// cookie source flows through the jar. net/http's Client.send
+				// calls jar.Cookies + AddCookie for each cookie, which
+				// concatenates without dedup; a manual req.Header.Set here would
+				// ship every session cookie twice and trip upstream WAFs.
+				// authHeader is read only by the dry-run / signing paths above;
+				// intentionally not consumed on the live wire here.
+			}
+			if c.Config != nil {
+				for k, v := range c.Config.Headers {
+					if !credentialAllowed && isCredentialHeader(k) {
+						continue
+					}
+					req.Header.Set(k, v)
 				}
 			}
-			req.URL.RawQuery = cliutil.EncodeQuery(q)
-		}
-
-		if authHeader != "" && credentialAllowed {
-			// Cookie-auth: the cookie jar is the sole source of outbound
-			// cookies. New() loads it from cookies.json and seeds it from
-			// the env-var / credentials session via SeedCookieJar, so every
-			// cookie source flows through the jar. net/http's Client.send
-			// calls jar.Cookies + AddCookie for each cookie, which
-			// concatenates without dedup; a manual req.Header.Set here would
-			// ship every session cookie twice and trip upstream WAFs.
-			// authHeader is read only by the dry-run / signing paths above;
-			// intentionally not consumed on the live wire here.
-		}
-		if c.Config != nil {
-			for k, v := range c.Config.Headers {
+			// Per-endpoint header overrides (e.g., different API version per resource)
+			for k, v := range headerOverrides {
 				if !credentialAllowed && isCredentialHeader(k) {
 					continue
 				}
 				req.Header.Set(k, v)
 			}
-		}
-		// Per-endpoint header overrides (e.g., different API version per resource)
-		for k, v := range headerOverrides {
-			if !credentialAllowed && isCredentialHeader(k) {
-				continue
-			}
-			req.Header.Set(k, v)
-		}
-		req.Header.Del(ReplaySafeHeader)
-		binaryResponse := strings.EqualFold(req.Header.Get(BinaryResponseHeader), "true")
-		if binaryResponse {
-			req.Header.Del(BinaryResponseHeader)
-		}
-		htmlResponse := strings.EqualFold(req.Header.Get(HTMLResponseHeader), "true")
-		if htmlResponse {
-			req.Header.Del(HTMLResponseHeader)
-		}
-		if req.Header.Get("User-Agent") == "" {
-			// Browser-shaped UA: synthetic specs and cookie/composed/
-			// session_handshake auth almost always target website-itself
-			// origins whose WAFs (Wordfence, Imperva, Akamai bot-mode,
-			// DataDome, Cloudflare bot-fight) bucket the script-shaped
-			// `<cli>-pp-cli/<version>` string as a bot and answer with
-			// empty 5xx or a challenge. RequiredHeaders or per-endpoint
-			// headerOverrides still win, and any caller that wants the
-			// CLI-flavored UA can set it on the request explicitly.
-			if ua := cliutil.EnvOverride("GOLDEN_API_COOKIE_AUTH_USER_AGENT"); ua != "" {
-				req.Header.Set("User-Agent", ua)
-			} else {
-				req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36")
-			}
-		}
-		// Go's net/http omits Accept by default; browsers, curl, and other
-		// stdlibs always send it. Fingerprint-checking WAFs (Imperva, Akamai,
-		// Cloudflare bot-mode, DataDome) flag the absence as a bot signal
-		// and answer with empty-body 5xx, 403, or a challenge redirect
-		// depending on vendor and rule tier. The value is application/json
-		// rather than */* because strict-JSON APIs (Zendesk, Atlassian REST,
-		// Salesforce) return 415 on anything that isn't literally
-		// application/json; specs that need a different content type
-		// (vendor mediatypes, XML, HTML) declare it via RequiredHeaders or
-		// per-endpoint headerOverrides, both of which run before this
-		// if-empty default.
-		if req.Header.Get("Accept") == "" {
+			req.Header.Del(ReplaySafeHeader)
+			binaryResponse := strings.EqualFold(req.Header.Get(BinaryResponseHeader), "true")
 			if binaryResponse {
-				req.Header.Set("Accept", "*/*")
-			} else {
-				req.Header.Set("Accept", "application/json")
+				req.Header.Del(BinaryResponseHeader)
 			}
-		}
+			htmlResponse := strings.EqualFold(req.Header.Get(HTMLResponseHeader), "true")
+			if htmlResponse {
+				req.Header.Del(HTMLResponseHeader)
+			}
+			if req.Header.Get("User-Agent") == "" {
+				// Browser-shaped UA: synthetic specs and cookie/composed/
+				// session_handshake auth almost always target website-itself
+				// origins whose WAFs (Wordfence, Imperva, Akamai bot-mode,
+				// DataDome, Cloudflare bot-fight) bucket the script-shaped
+				// `<cli>-pp-cli/<version>` string as a bot and answer with
+				// empty 5xx or a challenge. RequiredHeaders or per-endpoint
+				// headerOverrides still win, and any caller that wants the
+				// CLI-flavored UA can set it on the request explicitly.
+				if ua := cliutil.EnvOverride("GOLDEN_API_COOKIE_AUTH_USER_AGENT"); ua != "" {
+					req.Header.Set("User-Agent", ua)
+				} else {
+					req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36")
+				}
+			}
+			// Go's net/http omits Accept by default; browsers, curl, and other
+			// stdlibs always send it. Fingerprint-checking WAFs (Imperva, Akamai,
+			// Cloudflare bot-mode, DataDome) flag the absence as a bot signal
+			// and answer with empty-body 5xx, 403, or a challenge redirect
+			// depending on vendor and rule tier. The value is application/json
+			// rather than */* because strict-JSON APIs (Zendesk, Atlassian REST,
+			// Salesforce) return 415 on anything that isn't literally
+			// application/json; specs that need a different content type
+			// (vendor mediatypes, XML, HTML) declare it via RequiredHeaders or
+			// per-endpoint headerOverrides, both of which run before this
+			// if-empty default.
+			if req.Header.Get("Accept") == "" {
+				if binaryResponse {
+					req.Header.Set("Accept", "*/*")
+				} else {
+					req.Header.Set("Accept", "application/json")
+				}
+			}
 
-		if c.platformSession != nil {
-			c.platformSession.RecordRateLimitRequest()
-		}
-		httpClient := c.HTTPClient
-		// Silence on a Timeout-0 transfer aborts that attempt. A body that
-		// keeps arriving may outlive the window. An explicit timeout,
-		// including 0, stays on the client deadline and is only size-limited.
-		var streamIdle time.Duration
-		if binaryResponse && !c.timeoutExplicit {
-			streamIdle = c.ConfiguredTimeout()
-			httpClient = StreamingHTTPClient(c.HTTPClient, streamIdle)
-		}
-		if uploadAllowance > 0 && httpClient != nil && httpClient.Timeout > 0 {
-			// Copy so the shared client's timeout is never mutated.
-			uploadClient := *httpClient
-			uploadClient.Timeout += uploadAllowance
-			httpClient = &uploadClient
-		}
-		var jar http.CookieJar
-		if httpClient != nil {
-			jar = httpClient.Jar
-		}
-		guarded, guardErr := guardOutbound(req, jar, authHeader, bodyBytes)
-		if guardErr != nil {
-			return nil, 0, guardErr
-		}
-		req = guarded
-		var cancelAttempt context.CancelFunc
-		if streamIdle > 0 {
-			attemptCtx, cancel := context.WithCancel(req.Context())
-			cancelAttempt = cancel
-			req = req.WithContext(attemptCtx)
-		}
-		resp, err := httpClient.Do(req)
-		if err != nil {
+			if c.platformSession != nil {
+				c.platformSession.RecordRateLimitRequest()
+			}
+			httpClient := c.HTTPClient
+			// Silence on a Timeout-0 transfer aborts that attempt. A body that
+			// keeps arriving may outlive the window. An explicit timeout,
+			// including 0, stays on the client deadline and is only size-limited.
+			var streamIdle time.Duration
+			if binaryResponse && !c.timeoutExplicit {
+				streamIdle = c.ConfiguredTimeout()
+				httpClient = StreamingHTTPClient(c.HTTPClient, streamIdle)
+			}
+			if uploadAllowance > 0 && httpClient != nil && httpClient.Timeout > 0 {
+				// Copy so the shared client's timeout is never mutated.
+				uploadClient := *httpClient
+				uploadClient.Timeout += uploadAllowance
+				httpClient = &uploadClient
+			}
+			var jar http.CookieJar
+			if httpClient != nil {
+				jar = httpClient.Jar
+			}
+			guarded, guardErr := guardOutbound(req, jar, authHeader, bodyBytes)
+			if guardErr != nil {
+				return nil, 0, guardErr
+			}
+			req = guarded
+			var cancelAttempt context.CancelFunc
+			if streamIdle > 0 {
+				attemptCtx, cancel := context.WithCancel(req.Context())
+				cancelAttempt = cancel
+				req = req.WithContext(attemptCtx)
+			}
+			resp, err := httpClient.Do(req)
+			if err != nil {
+				if cancelAttempt != nil {
+					cancelAttempt()
+				}
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, 0, ctxErr
+				}
+				lastErr = fmt.Errorf("%s %s: %w", method, c.displayURL(path, authHeader), c.maskError(err, authHeader))
+				if raw, refusal, ok := hookRefusalSurface(err); ok {
+					return nil, 0, c.finishTerminalRefusal(method, path, authHeader, raw, refusal)
+				}
+				// A redirect or plaintext refusal will not succeed on replay.
+				if terminalTransportRefusal(err) {
+					return nil, 0, fmt.Errorf("%s %s: %s: %w", method, c.displayURL(path, authHeader), c.maskCredentialText(err.Error(), authHeader), terminalSentinel(err))
+				}
+				// Transient network failure (connection reset, DNS blip, request
+				// timeout). Back off before retrying — same exponential schedule as
+				// the 5xx path below — so a brief outage does not burn every attempt
+				// in a tight loop. ctx cancellation breaks out of the wait at once.
+				retryableTransport := !isPermanentDNSError(err) && !isCertificateVerificationError(err)
+				if attempt < maxRetries && canRetryAmbiguousFailure && !replayDisallowed && retryableTransport {
+					wait := time.Duration(math.Pow(2, float64(attempt))) * time.Second
+					if !retryWithinBudget(wait) {
+						return nil, 0, lastErr
+					}
+					fmt.Fprintf(os.Stderr, "network error (%v), retrying in %s (attempt %d/%d)\n", c.maskError(err, authHeader), wait, attempt+1, maxRetries)
+					if serr := sleepContext(opCtx, wait); serr != nil {
+						return nil, 0, serr
+					}
+					continue
+				}
+				retryableAmbiguous = retryableTransport
+				return nil, 0, lastErr
+			}
+
+			respBody, err := readLimitedResponse(resp, streamIdle, cancelAttempt)
 			if cancelAttempt != nil {
+				// The body is already closed. Canceling while the transport is
+				// still finishing a successful read drops keep-alive.
 				cancelAttempt()
 			}
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, 0, ctxErr
+			if err != nil {
+				return nil, 0, fmt.Errorf("reading response: %w", err)
 			}
-			lastErr = fmt.Errorf("%s %s: %w", method, c.displayURL(path, authHeader), c.maskError(err, authHeader))
-			if raw, refusal, ok := hookRefusalSurface(err); ok {
-				return nil, 0, c.finishTerminalRefusal(method, path, authHeader, raw, refusal)
+			// Decode after the read. A spec-set Accept-Encoding disables net/http's
+			// transparent gzip, but some hosts truncate the body unless that
+			// header is present, so the header stays and the bytes are inflated here.
+			respBody, err = decodeContentEncoding(resp.Header.Get("Content-Encoding"), respBody)
+			if err != nil {
+				return nil, 0, fmt.Errorf("decoding response: %w", err)
 			}
-			// A redirect or plaintext refusal will not succeed on replay.
-			if terminalTransportRefusal(err) {
-				return nil, 0, fmt.Errorf("%s %s: %s: %w", method, c.displayURL(path, authHeader), c.maskCredentialText(err.Error(), authHeader), terminalSentinel(err))
-			}
-			// Transient network failure (connection reset, DNS blip, request
-			// timeout). Back off before retrying — same exponential schedule as
-			// the 5xx path below — so a brief outage does not burn every attempt
-			// in a tight loop. ctx cancellation breaks out of the wait at once.
-			if attempt < maxRetries && canRetryAmbiguousFailure && !isPermanentDNSError(err) && !isCertificateVerificationError(err) {
-				wait := time.Duration(math.Pow(2, float64(attempt))) * time.Second
-				if !retryWithinBudget(wait) {
-					return nil, 0, lastErr
-				}
-				fmt.Fprintf(os.Stderr, "network error (%v), retrying in %s (attempt %d/%d)\n", c.maskError(err, authHeader), wait, attempt+1, maxRetries)
-				if serr := sleepContext(opCtx, wait); serr != nil {
-					return nil, 0, serr
-				}
-				continue
-			}
-			return nil, 0, lastErr
-		}
 
-		respBody, err := readLimitedResponse(resp, streamIdle, cancelAttempt)
-		if cancelAttempt != nil {
-			// The body is already closed. Canceling while the transport is
-			// still finishing a successful read drops keep-alive.
-			cancelAttempt()
-		}
-		if err != nil {
-			return nil, 0, fmt.Errorf("reading response: %w", err)
-		}
-		// Decode after the read. A spec-set Accept-Encoding disables net/http's
-		// transparent gzip, but some hosts truncate the body unless that
-		// header is present, so the header stays and the bytes are inflated here.
-		respBody, err = decodeContentEncoding(resp.Header.Get("Content-Encoding"), respBody)
-		if err != nil {
-			return nil, 0, fmt.Errorf("decoding response: %w", err)
-		}
-
-		// Pace to the server-advertised budget when it ships rate-limit
-		// headers (every response, success or 429). This takes priority over
-		// the blind adaptive ramp/halve, which only governs header-less
-		// servers and the very first request of a session.
-		if remaining, resetAt, ok := cliutil.ParseRateLimitHeaders(resp.Header); ok {
-			c.limiter.ObserveHeaders(remaining, resetAt)
-		}
-
-		// Success
-		if resp.StatusCode < 400 {
-			c.limiter.OnSuccess()
-			if !readOnlyIntent && (mutationIntent || method != http.MethodGet) && !c.DryRun {
-				c.invalidateCacheAfterMutation(path)
+			// Pace to the server-advertised budget when it ships rate-limit
+			// headers (every response, success or 429). This takes priority over
+			// the blind adaptive ramp/halve, which only governs header-less
+			// servers and the very first request of a session.
+			if remaining, resetAt, ok := cliutil.ParseRateLimitHeaders(resp.Header); ok {
+				c.limiter.ObserveHeaders(remaining, resetAt)
 			}
-			// Non-textual bodies (PDF, zip, image, octet-stream) must not be
-			// run through the JSON sanitizer or returned as raw json.RawMessage
-			// — return a self-describing base64 envelope instead. Textual and
-			// JSON responses fall through to the unchanged path.
-			if isBinaryResponseContentType(resp.Header.Get("Content-Type")) {
-				env, encErr := wrapBinaryResponse(resp.Header.Get("Content-Type"), respBody)
-				if encErr != nil {
-					return nil, 0, encErr
+
+			// Success
+			if resp.StatusCode < 400 {
+				c.limiter.OnSuccess()
+				if !readOnlyIntent && (mutationIntent || method != http.MethodGet) && !c.DryRun {
+					c.invalidateCacheAfterMutation(path)
 				}
-				return env, resp.StatusCode, nil
-			}
-			if !htmlResponse {
-				// Binary endpoints keep XML bytes (a sitemap served as
-				// application/xml). Only a request that expected JSON reports
-				// a misdeclared XML body.
-				if !binaryResponse {
-					if label, ok := misdeclaredXMLResponse(resp.Header.Get("Content-Type"), respBody); ok {
-						return nil, resp.StatusCode, fmt.Errorf("%s %s: expected JSON, API returned XML (%s); declare response_format: xml", method, c.displayURL(path, authHeader), label)
+				// Non-textual bodies (PDF, zip, image, octet-stream) must not be
+				// run through the JSON sanitizer or returned as raw json.RawMessage
+				// — return a self-describing base64 envelope instead. Textual and
+				// JSON responses fall through to the unchanged path.
+				if isBinaryResponseContentType(resp.Header.Get("Content-Type")) {
+					env, encErr := wrapBinaryResponse(resp.Header.Get("Content-Type"), respBody)
+					if encErr != nil {
+						return nil, 0, encErr
+					}
+					return env, resp.StatusCode, nil
+				}
+				if !htmlResponse {
+					// Binary endpoints keep XML bytes (a sitemap served as
+					// application/xml). Only a request that expected JSON reports
+					// a misdeclared XML body.
+					if !binaryResponse {
+						if label, ok := misdeclaredXMLResponse(resp.Header.Get("Content-Type"), respBody); ok {
+							return nil, resp.StatusCode, fmt.Errorf("%s %s: expected JSON, API returned XML (%s); declare response_format: xml", method, c.displayURL(path, authHeader), label)
+						}
+					}
+					if summary, ok := summarizeHTMLDocument(respBody); ok {
+						return nil, resp.StatusCode, fmt.Errorf("%s %s: expected JSON, API returned HTML instead of JSON: %s", method, c.displayURL(path, authHeader), summary)
 					}
 				}
-				if summary, ok := summarizeHTMLDocument(respBody); ok {
-					return nil, resp.StatusCode, fmt.Errorf("%s %s: expected JSON, API returned HTML instead of JSON: %s", method, c.displayURL(path, authHeader), summary)
+				return json.RawMessage(sanitizeJSONResponse(respBody)), resp.StatusCode, nil
+			}
+
+			if !binaryResponse {
+				respBody = sanitizeJSONResponse(respBody)
+			}
+
+			bodyText := truncateErrorBody(resp.Header.Get("Content-Type"), respBody)
+			// Keep the pre-summary bytes for classifiers. HTML collapse drops the
+			// <title> tag doctor uses to tell a challenge page from a real response.
+			rawText := ""
+			if !binaryResponse {
+				rawText = limitErrorBody(respBody)
+			}
+			if resp.StatusCode == http.StatusForbidden {
+				bodyText = cliutil.AnnotateTransportBlock(bodyText, resp.Header, respBody)
+			}
+
+			apiErr := &APIError{
+				Method:     method,
+				Path:       c.displayURL(path, authHeader),
+				StatusCode: resp.StatusCode,
+				Body:       c.maskCredentialText(bodyText, authHeader),
+				RawBody:    c.maskCredentialText(rawText, authHeader),
+			}
+
+			// Rate limited: classify before provider decoding. The server-driven
+			// 429 / Retry-After retry policy is unchanged (maxRetries, RetryBudget,
+			// RetryAfterDelay). Unsafe-to-replay writes still return the shared
+			// typed error. After that policy is exhausted, one refill wait lets a
+			// briefly empty budget recover. A later 429, or a deadline during
+			// that wait, is RateLimitedError (exit 7) — not another request, and
+			// not a wrapped context deadline (exit 5). A canceled context still
+			// surfaces as cancellation.
+			if resp.StatusCode == http.StatusTooManyRequests {
+				c.limiter.OnRateLimit()
+				wait := platform.RetryAfterDelay(resp.Header.Get("Retry-After"), attempt, time.Now().UTC(), nil)
+				if attempt < maxRetries && canRetryRejectedRequest && retryWithinBudget(wait) {
+					if c.platformSession != nil {
+						c.platformSession.RecordRateLimitRetry(wait)
+					}
+					fmt.Fprintf(os.Stderr, "rate limited, waiting %s (attempt %d/%d, rate adjusted to %.1f req/s)\n", wait, attempt+1, maxRetries, c.limiter.Rate())
+					if err := sleepContext(opCtx, wait); err != nil {
+						return nil, 0, err
+					}
+					lastErr = apiErr
+					continue
+				}
+				if canRetryRejectedRequest && maxRetries > 0 && attempt >= maxRetries && rateLimitRefills < maxRateLimitRefills {
+					rateLimitRefills++
+					if c.platformSession != nil {
+						c.platformSession.RecordRateLimitWait(wait)
+					}
+					if err := c.waitForRateLimitRefill(opCtx, wait); err != nil {
+						if errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+							return nil, 0, err
+						}
+					} else {
+						lastErr = apiErr
+						continue
+					}
+				}
+				requestID := resp.Header.Get("X-Request-ID")
+				if requestID == "" {
+					requestID = resp.Header.Get("Request-ID")
+				}
+				if c.platformSession != nil {
+					c.platformSession.RecordRateLimitExhausted()
+				}
+				return nil, resp.StatusCode, &platform.RateLimitedError{
+					EndpointClass: endpointClass, Attempts: attempt + 1,
+					RetryAfter: wait, RequestID: requestID,
+					Cause: &cliutil.RateLimitError{
+						URL:        apiErr.Path,
+						RetryAfter: wait,
+						Body:       apiErr.Body,
+						Cause:      apiErr,
+					},
 				}
 			}
-			return json.RawMessage(sanitizeJSONResponse(respBody)), resp.StatusCode, nil
-		}
 
-		if !binaryResponse {
-			respBody = sanitizeJSONResponse(respBody)
-		}
-
-		bodyText := truncateErrorBody(resp.Header.Get("Content-Type"), respBody)
-		// Keep the pre-summary bytes for classifiers. HTML collapse drops the
-		// <title> tag doctor uses to tell a challenge page from a real response.
-		rawText := ""
-		if !binaryResponse {
-			rawText = limitErrorBody(respBody)
-		}
-		if resp.StatusCode == http.StatusForbidden {
-			bodyText = cliutil.AnnotateTransportBlock(bodyText, resp.Header, respBody)
-		}
-
-		apiErr := &APIError{
-			Method:     method,
-			Path:       c.displayURL(path, authHeader),
-			StatusCode: resp.StatusCode,
-			Body:       c.maskCredentialText(bodyText, authHeader),
-			RawBody:    c.maskCredentialText(rawText, authHeader),
-		}
-
-		// Rate limited: classify before provider decoding. The server-driven
-		// 429 / Retry-After retry policy is unchanged (maxRetries, RetryBudget,
-		// RetryAfterDelay). Unsafe-to-replay writes still return the shared
-		// typed error. After that policy is exhausted, one refill wait lets a
-		// briefly empty budget recover. A later 429, or a deadline during
-		// that wait, is RateLimitedError (exit 7) — not another request, and
-		// not a wrapped context deadline (exit 5). A canceled context still
-		// surfaces as cancellation.
-		if resp.StatusCode == http.StatusTooManyRequests {
-			c.limiter.OnRateLimit()
-			wait := platform.RetryAfterDelay(resp.Header.Get("Retry-After"), attempt, time.Now().UTC(), nil)
-			if attempt < maxRetries && canRetryAmbiguousFailure && retryWithinBudget(wait) {
-				if c.platformSession != nil {
-					c.platformSession.RecordRateLimitRetry(wait)
+			// Server error - retry with backoff
+			if resp.StatusCode >= 500 && attempt < maxRetries && canRetryAmbiguousFailure && !replayDisallowed {
+				wait := time.Duration(math.Pow(2, float64(attempt))) * time.Second
+				if !retryWithinBudget(wait) {
+					return nil, resp.StatusCode, apiErr
 				}
-				fmt.Fprintf(os.Stderr, "rate limited, waiting %s (attempt %d/%d, rate adjusted to %.1f req/s)\n", wait, attempt+1, maxRetries, c.limiter.Rate())
+				fmt.Fprintf(os.Stderr, "server error %d, retrying in %s (attempt %d/%d)\n", resp.StatusCode, wait, attempt+1, maxRetries)
 				if err := sleepContext(opCtx, wait); err != nil {
 					return nil, 0, err
 				}
 				lastErr = apiErr
 				continue
 			}
-			if canRetryAmbiguousFailure && maxRetries > 0 && attempt >= maxRetries && rateLimitRefills < maxRateLimitRefills {
-				rateLimitRefills++
-				if c.platformSession != nil {
-					c.platformSession.RecordRateLimitWait(wait)
-				}
-				if err := c.waitForRateLimitRefill(opCtx, wait); err != nil {
-					if errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-						return nil, 0, err
-					}
-				} else {
-					lastErr = apiErr
-					continue
-				}
-			}
-			requestID := resp.Header.Get("X-Request-ID")
-			if requestID == "" {
-				requestID = resp.Header.Get("Request-ID")
-			}
-			if c.platformSession != nil {
-				c.platformSession.RecordRateLimitExhausted()
-			}
-			return nil, resp.StatusCode, &platform.RateLimitedError{
-				EndpointClass: endpointClass, Attempts: attempt + 1,
-				RetryAfter: wait, RequestID: requestID,
-				Cause: &cliutil.RateLimitError{
-					URL:        apiErr.Path,
-					RetryAfter: wait,
-					Body:       apiErr.Body,
-					Cause:      apiErr,
-				},
-			}
-		}
 
-		// Server error - retry with backoff
-		if resp.StatusCode >= 500 && attempt < maxRetries && canRetryAmbiguousFailure {
-			wait := time.Duration(math.Pow(2, float64(attempt))) * time.Second
-			if !retryWithinBudget(wait) {
-				return nil, resp.StatusCode, apiErr
-			}
-			fmt.Fprintf(os.Stderr, "server error %d, retrying in %s (attempt %d/%d)\n", resp.StatusCode, wait, attempt+1, maxRetries)
-			if err := sleepContext(opCtx, wait); err != nil {
-				return nil, 0, err
-			}
-			lastErr = apiErr
-			continue
+			// Client error or retries exhausted - return the error
+			retryableAmbiguous = resp.StatusCode >= 500
+			return nil, resp.StatusCode, apiErr
 		}
+	}
+	if !replayOptIn || canRetryAmbiguousFailure {
+		return run()
+	}
+	return retryDeclaredReplaySafe(opCtx, maxRetries, retryWithinBudget, func() (json.RawMessage, int, bool, error) {
+		data, status, err := run()
+		return data, status, retryableAmbiguous, err
+	})
+}
 
-		// Client error or retries exhausted - return the error
-		return nil, resp.StatusCode, apiErr
+// retryDeclaredReplaySafe replays a request whose spec explicitly declared
+// replay safety (for example, a free file upload carrying ReplaySafeHeader)
+// after a transient transport error or 5xx response. Keeping this outside
+// doInternal's generic retry branches preserves the conservative
+// canRetryAmbiguousFailure guard for all other writes.
+func retryDeclaredReplaySafe(ctx context.Context, maxRetries int, retryWithinBudget func(time.Duration) bool, run func() (json.RawMessage, int, bool, error)) (json.RawMessage, int, error) {
+	for attempt := 0; ; attempt++ {
+		data, status, retryable, err := run()
+		if err == nil || !retryable || attempt >= maxRetries || ctx.Err() != nil {
+			return data, status, err
+		}
+		wait := time.Duration(math.Pow(2, float64(attempt))) * time.Second
+		if !retryWithinBudget(wait) {
+			return data, status, err
+		}
+		if status >= 500 {
+			fmt.Fprintf(os.Stderr, "server error %d, retrying in %s (attempt %d/%d)\n", status, wait, attempt+1, maxRetries)
+		} else {
+			fmt.Fprintf(os.Stderr, "network error (%v), retrying in %s (attempt %d/%d)\n", err, wait, attempt+1, maxRetries)
+		}
+		if serr := sleepContext(ctx, wait); serr != nil {
+			return nil, 0, serr
+		}
 	}
 }
 

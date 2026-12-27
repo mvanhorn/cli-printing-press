@@ -2230,8 +2230,9 @@ func (c *Client) wantsBinaryResponse(headers map[string]string) bool {
 }
 
 // declared separates "no marker" from an explicit "false": without a
-// marker the verb/idempotency-key default applies, while "false" must win
-// even over read intent because the spec says the request can be billed.
+// marker only read-safe operations replay after ambiguous failures, while
+// "false" wins even over read intent because the spec says the request can
+// be billed.
 func replaySafeHeaderValue(headers map[string]string) (value bool, declared bool) {
 	for k, v := range headers {
 		if strings.EqualFold(k, ReplaySafeHeader) {
@@ -3715,19 +3716,20 @@ func (c *Client) doInternal(ctx context.Context, method, path string, params map
 	maxRetries := clientMaxRetries()
 	// Retry only operations that are safe to replay after an ambiguous
 	// transport failure or server error; a write may already have committed
-	// remotely even when its wire method is GET.
-	canRetryAmbiguousFailure := readOnlyIntent || (!mutationIntent && platform.CanRetryRequest(method, requestIdempotencyKey(c.Config, headerOverrides)))
-	// The spec can declare replay safety per endpoint. Free uploads opt in
-	// so a stalled socket does not lose the file; requests that start
-	// billable work opt out so an ambiguous failure is never resubmitted.
-	// An explicit opt-out wins over read intent; an idempotency key still
-	// makes an opted-out request safe to replay.
-	if replaySafe, declared := replaySafeHeaderValue(headerOverrides); declared {
-		if replaySafe {
-			canRetryAmbiguousFailure = true
-		} else {
-			canRetryAmbiguousFailure = requestIdempotencyKey(c.Config, headerOverrides) != ""
-		}
+	// remotely even when its wire method is GET. HTTP method conventions
+	// (PUT/DELETE) and caller-supplied idempotency keys do not establish
+	// provider-side deduplication.
+	canRetryAmbiguousFailure := readOnlyIntent || (!mutationIntent && (method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions))
+	// Preserve bounded recovery from explicit rate-limit rejection separately.
+	canRetryRejectedRequest := readOnlyIntent || (!mutationIntent && platform.CanRetryRequest(method, requestIdempotencyKey(c.Config, headerOverrides)))
+	// The spec can opt an endpoint out of replay (even for reads) or
+	// explicitly opt a safe mutating operation (such as a free file upload)
+	// into bounded replay via retryDeclaredReplaySafe.
+	replaySafe, replayDeclared := replaySafeHeaderValue(headerOverrides)
+	replayDisallowed := replayDeclared && !replaySafe
+	replayOptIn := replayDeclared && replaySafe
+	if replayOptIn {
+		canRetryRejectedRequest = true
 	}
 	endpointClass := safeEndpointClass(method, path)
 	retryPolicy, err := c.platformRetryPolicy(endpointClass)
@@ -3755,7 +3757,10 @@ func (c *Client) doInternal(ctx context.Context, method, path string, params map
 	refreshedAfterUnauthorized := false
 {{- end}}
 
-	for attempt := 0; ; attempt++ {
+	retryableAmbiguous := false
+	run := func() (json.RawMessage, int, error) {
+		retryableAmbiguous = false
+		for attempt := 0; ; attempt++ {
 		if err := c.waitForPlatformBudget(opCtx, endpointClass); err != nil {
 			return nil, 0, err
 		}
@@ -4066,7 +4071,8 @@ func (c *Client) doInternal(ctx context.Context, method, path string, params map
 			// timeout). Back off before retrying — same exponential schedule as
 			// the 5xx path below — so a brief outage does not burn every attempt
 			// in a tight loop. ctx cancellation breaks out of the wait at once.
-			if attempt < maxRetries && canRetryAmbiguousFailure && !isPermanentDNSError(err) && !isCertificateVerificationError(err) {
+			retryableTransport := !isPermanentDNSError(err) && !isCertificateVerificationError(err)
+			if attempt < maxRetries && canRetryAmbiguousFailure && !replayDisallowed && retryableTransport {
 				wait := time.Duration(math.Pow(2, float64(attempt))) * time.Second
 				if !retryWithinBudget(wait) {
 					return nil, 0, lastErr
@@ -4077,6 +4083,7 @@ func (c *Client) doInternal(ctx context.Context, method, path string, params map
 				}
 				continue
 			}
+			retryableAmbiguous = retryableTransport
 			return nil, 0, lastErr
 		}
 
@@ -4284,7 +4291,7 @@ func (c *Client) doInternal(ctx context.Context, method, path string, params map
 		if resp.StatusCode == http.StatusTooManyRequests {
 			c.limiter.OnRateLimit()
 			wait := platform.RetryAfterDelay(resp.Header.Get("Retry-After"), attempt, time.Now().UTC(), nil)
-			if attempt < maxRetries && canRetryAmbiguousFailure && retryWithinBudget(wait) {
+			if attempt < maxRetries && canRetryRejectedRequest && retryWithinBudget(wait) {
 				if c.platformSession != nil {
 					c.platformSession.RecordRateLimitRetry(wait)
 				}
@@ -4295,7 +4302,7 @@ func (c *Client) doInternal(ctx context.Context, method, path string, params map
 				lastErr = apiErr
 				continue
 			}
-			if canRetryAmbiguousFailure && maxRetries > 0 && attempt >= maxRetries && rateLimitRefills < maxRateLimitRefills {
+			if canRetryRejectedRequest && maxRetries > 0 && attempt >= maxRetries && rateLimitRefills < maxRateLimitRefills {
 				rateLimitRefills++
 				if c.platformSession != nil {
 					c.platformSession.RecordRateLimitWait(wait)
@@ -4332,7 +4339,7 @@ func (c *Client) doInternal(ctx context.Context, method, path string, params map
 		// Session-handshake invalidation: some status codes indicate the token
 		// was rejected. Clear the cache and retry once; EnsureToken() at the
 		// top of the next loop iteration will re-bootstrap.
-		if c.Session != nil && c.Session.ShouldInvalidate(resp.StatusCode) && attempt < maxRetries && authHeader != "" && (resp.StatusCode < 500 || canRetryAmbiguousFailure) {
+		if c.Session != nil && c.Session.ShouldInvalidate(resp.StatusCode) && attempt < maxRetries && authHeader != "" && (resp.StatusCode < 500 || (canRetryAmbiguousFailure && !replayDisallowed)) {
 			c.Session.Invalidate()
 			authHeader = "" // force re-fetch on next iteration
 {{- if .HasTierRouting}}
@@ -4344,7 +4351,7 @@ func (c *Client) doInternal(ctx context.Context, method, path string, params map
 {{- end}}
 
 		// Server error - retry with backoff
-		if resp.StatusCode >= 500 && attempt < maxRetries && canRetryAmbiguousFailure {
+		if resp.StatusCode >= 500 && attempt < maxRetries && canRetryAmbiguousFailure && !replayDisallowed {
 			wait := time.Duration(math.Pow(2, float64(attempt))) * time.Second
 			if !retryWithinBudget(wait) {
 				return nil, resp.StatusCode, apiErr
@@ -4358,7 +4365,42 @@ func (c *Client) doInternal(ctx context.Context, method, path string, params map
 		}
 
 		// Client error or retries exhausted - return the error
+		retryableAmbiguous = resp.StatusCode >= 500
 		return nil, resp.StatusCode, apiErr
+	}
+	}
+	if !replayOptIn || canRetryAmbiguousFailure {
+		return run()
+	}
+	return retryDeclaredReplaySafe(opCtx, maxRetries, retryWithinBudget, func() (json.RawMessage, int, bool, error) {
+		data, status, err := run()
+		return data, status, retryableAmbiguous, err
+	})
+}
+
+// retryDeclaredReplaySafe replays a request whose spec explicitly declared
+// replay safety (for example, a free file upload carrying ReplaySafeHeader)
+// after a transient transport error or 5xx response. Keeping this outside
+// doInternal's generic retry branches preserves the conservative
+// canRetryAmbiguousFailure guard for all other writes.
+func retryDeclaredReplaySafe(ctx context.Context, maxRetries int, retryWithinBudget func(time.Duration) bool, run func() (json.RawMessage, int, bool, error)) (json.RawMessage, int, error) {
+	for attempt := 0; ; attempt++ {
+		data, status, retryable, err := run()
+		if err == nil || !retryable || attempt >= maxRetries || ctx.Err() != nil {
+			return data, status, err
+		}
+		wait := time.Duration(math.Pow(2, float64(attempt))) * time.Second
+		if !retryWithinBudget(wait) {
+			return data, status, err
+		}
+		if status >= 500 {
+			fmt.Fprintf(os.Stderr, "server error %d, retrying in %s (attempt %d/%d)\n", status, wait, attempt+1, maxRetries)
+		} else {
+			fmt.Fprintf(os.Stderr, "network error (%v), retrying in %s (attempt %d/%d)\n", err, wait, attempt+1, maxRetries)
+		}
+		if serr := sleepContext(ctx, wait); serr != nil {
+			return nil, 0, serr
+		}
 	}
 }
 

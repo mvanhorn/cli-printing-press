@@ -24,7 +24,7 @@ func TestGeneratedClientRetrySafety(t *testing.T) {
 	require.Contains(t, clientSrc, "func (c *Client) bindOperationDeadline(ctx context.Context) (context.Context, context.CancelFunc)")
 	require.Contains(t, clientSrc, "timed out waiting %s for rate-limit budget to refill")
 	require.Contains(t, clientSrc, "const maxRateLimitRefills = 1")
-	require.Contains(t, clientSrc, "if canRetryAmbiguousFailure && maxRetries > 0 && attempt >= maxRetries && rateLimitRefills < maxRateLimitRefills {")
+	require.Contains(t, clientSrc, "if canRetryRejectedRequest && maxRetries > 0 && attempt >= maxRetries && rateLimitRefills < maxRateLimitRefills {")
 	require.Contains(t, clientSrc, "if err := c.limiter.Wait(opCtx); err != nil {")
 	require.NotContains(t, clientSrc, "c.limiter.Wait()")
 	refillStart := strings.Index(clientSrc, "func (c *Client) waitForRateLimitRefill(ctx context.Context, wait time.Duration) error")
@@ -81,7 +81,7 @@ func newRetrySafetyClient(t *testing.T, transport http.RoundTripper) *Client {
 }
 
 func TestRetrySafety_MutatingMethodsDoNotRetryServerError(t *testing.T) {
-	for _, method := range []string{http.MethodPost, http.MethodPatch} {
+	for _, method := range []string{http.MethodPost, http.MethodPatch, http.MethodPut, http.MethodDelete} {
 		t.Run(method, func(t *testing.T) {
 			var calls int
 			c := newRetrySafetyClient(t, retryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -101,7 +101,7 @@ func TestRetrySafety_MutatingMethodsDoNotRetryServerError(t *testing.T) {
 }
 
 func TestRetrySafety_SafeMethodsRetryServerError(t *testing.T) {
-	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodPut, http.MethodDelete} {
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions} {
 		t.Run(method, func(t *testing.T) {
 			var calls int
 			c := newRetrySafetyClient(t, retryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -178,7 +178,7 @@ func TestRetrySafety_POSTRetriesRateLimitWithIdempotencyKey(t *testing.T) {
 }
 
 func TestRetrySafety_TransportErrorsRespectMethodSafety(t *testing.T) {
-	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodPut, http.MethodDelete} {
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions} {
 		t.Run(method+" retries with backoff", func(t *testing.T) {
 			var calls int
 			c := newRetrySafetyClient(t, retryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -203,7 +203,7 @@ func TestRetrySafety_TransportErrorsRespectMethodSafety(t *testing.T) {
 		})
 	}
 
-	for _, method := range []string{http.MethodPost, http.MethodPatch} {
+	for _, method := range []string{http.MethodPost, http.MethodPatch, http.MethodPut, http.MethodDelete} {
 		t.Run(method+" does not retry", func(t *testing.T) {
 			var calls int
 			c := newRetrySafetyClient(t, retryRoundTripFunc(func(req *http.Request) (*http.Response, error) {

@@ -1,0 +1,651 @@
+package generator
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/mvanhorn/cli-printing-press/v4/internal/naming"
+	"github.com/mvanhorn/cli-printing-press/v4/internal/openapi"
+	"github.com/mvanhorn/cli-printing-press/v4/internal/spec"
+	"github.com/stretchr/testify/require"
+)
+
+// TestGeneratedClientPassesFleetRetrySafetyAudit verifies that freshly
+// generated client.go files satisfy the fleet-safety-audit AST contract:
+//   - canRetryAmbiguousFailure is assigned only an approved conservative
+//     predicate (never platform.CanRetryRequest and never reassigned).
+//   - every 5xx and transport-error retry branch inside doInternal requires
+//     canRetryAmbiguousFailure as a conjunct (&&) or early-returns on
+//     !canRetryAmbiguousFailure.
+//   - 429 rate-limit recovery uses the separate canRetryRejectedRequest
+//     predicate.
+func TestGeneratedClientPassesFleetRetrySafetyAudit(t *testing.T) {
+	t.Parallel()
+
+	uploadSpec, err := openapi.Parse([]byte(paidSubmitUploadSpec))
+	require.NoError(t, err)
+
+	sessionSpec := canonicalSessionHandshakeSpec()
+	sessionSpec.Name = "audit-session"
+	sessionSpec.Auth.InvalidateOnStatus = []int{http.StatusUnauthorized, http.StatusInternalServerError}
+
+	cases := []struct {
+		name    string
+		apiSpec *spec.APISpec
+	}{
+		{name: "minimal", apiSpec: minimalSpec("audit-minimal")},
+		{name: "paid-submit-upload", apiSpec: uploadSpec},
+		{name: "session-handshake", apiSpec: sessionSpec},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			outputDir := filepath.Join(t.TempDir(), naming.CLI(tc.apiSpec.Name))
+			require.NoError(t, New(tc.apiSpec, outputDir).Generate())
+
+			clientPath := filepath.Join(outputDir, "internal", "client", "client.go")
+			data, err := os.ReadFile(clientPath)
+			require.NoError(t, err)
+
+			assertPassesFleetRetrySafetyAudit(t, clientPath, data)
+		})
+	}
+}
+
+func assertPassesFleetRetrySafetyAudit(t *testing.T, path string, data []byte) {
+	t.Helper()
+
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, path, data, 0)
+	require.NoError(t, err)
+
+	source := func(n ast.Node) string {
+		return string(data[fset.Position(n.Pos()).Offset:fset.Position(n.End()).Offset])
+	}
+	normalize := func(s string) string { return strings.Join(strings.Fields(s), "") }
+
+	const safeMethods = "method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions"
+	allowed := map[string]bool{
+		normalize(safeMethods):                                                    true,
+		normalize("readOnlyIntent || " + safeMethods):                             true,
+		normalize("readOnlyIntent || (!mutationIntent && (" + safeMethods + "))"): true,
+	}
+
+	// 1. validateAmbiguousRetryPolicies: every assignment/value-spec to
+	// canRetryAmbiguousFailure must use an exact approved predicate.
+	var declCount int
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.AssignStmt:
+			if len(node.Lhs) == len(node.Rhs) {
+				for i, lhs := range node.Lhs {
+					ident, ok := lhs.(*ast.Ident)
+					if !ok || ident.Name != "canRetryAmbiguousFailure" {
+						continue
+					}
+					declCount++
+					rhs := source(node.Rhs[i])
+					require.True(t, allowed[normalize(rhs)],
+						"%s: widened or unreviewed ambiguous-retry declaration: %s", path, rhs)
+				}
+			}
+		case *ast.ValueSpec:
+			if len(node.Values) == len(node.Names) {
+				for i, name := range node.Names {
+					if name.Name != "canRetryAmbiguousFailure" {
+						continue
+					}
+					declCount++
+					rhs := source(node.Values[i])
+					require.True(t, allowed[normalize(rhs)],
+						"%s: widened or unreviewed ambiguous-retry declaration: %s", path, rhs)
+				}
+			}
+		}
+		return true
+	})
+	require.Equal(t, 1, declCount, "%s: expected exactly one canRetryAmbiguousFailure declaration", path)
+
+	// 2. retrofitRetry + transportStopsUnsafeWrite on doInternal.
+	var foundDoInternal, found5xxBranch, foundTransportBranch, found429Branch bool
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil || fn.Name.Name != "doInternal" {
+			continue
+		}
+		foundDoInternal = true
+
+		// Every 5xx retry guard must require canRetryAmbiguousFailure as a conjunct.
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			branch, ok := n.(*ast.IfStmt)
+			if !ok {
+				return true
+			}
+			if astHasNode(branch.Cond, "resp.StatusCode >= 500", source) && astHasNode(branch.Cond, "attempt < maxRetries", source) {
+				found5xxBranch = true
+				require.True(t, astHasConjunct(branch.Cond, "canRetryAmbiguousFailure", source),
+					"%s: 5xx retry branch missing canRetryAmbiguousFailure conjunct: %s", path, source(branch.Cond))
+			}
+			if astHasNode(branch.Cond, "resp.StatusCode == http.StatusTooManyRequests", source) || astHasNode(branch.Cond, "resp.StatusCode == 429", source) {
+				found429Branch = true
+				require.True(t, strings.Contains(source(branch.Body), "canRetryRejectedRequest"),
+					"%s: 429 branch must use canRetryRejectedRequest", path)
+				require.False(t, strings.Contains(source(branch.Body), "canRetryAmbiguousFailure"),
+					"%s: 429 branch must not reuse canRetryAmbiguousFailure", path)
+			}
+			return true
+		})
+
+		// Every transport-error branch after HTTPClient.Do / httpClient.Do must
+		// stop unsafe writes with canRetryAmbiguousFailure.
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			block, ok := n.(*ast.BlockStmt)
+			if !ok {
+				return true
+			}
+			for i, stmt := range block.List {
+				if _, ok := stmt.(*ast.AssignStmt); !ok || i+1 >= len(block.List) {
+					continue
+				}
+				stmtSrc := source(stmt)
+				if !strings.Contains(stmtSrc, ".Do(req)") {
+					continue
+				}
+				branch, ok := block.List[i+1].(*ast.IfStmt)
+				if !ok || source(branch.Cond) != "err != nil" {
+					continue
+				}
+				foundTransportBranch = true
+				require.True(t, astTransportStopsUnsafeWrite(branch.Body, source),
+					"%s: transport error branch does not guard continues with canRetryAmbiguousFailure", path)
+			}
+			return true
+		})
+	}
+	require.True(t, foundDoInternal, "%s: doInternal not found", path)
+	require.True(t, found5xxBranch, "%s: 5xx retry branch not found", path)
+	require.True(t, foundTransportBranch, "%s: transport error branch not found", path)
+	require.True(t, found429Branch, "%s: 429 rate-limit branch not found", path)
+}
+
+func astHasNode(expr ast.Expr, want string, source func(ast.Node) string) bool {
+	found := false
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if n != nil && source(n) == want {
+			found = true
+		}
+		return !found
+	})
+	return found
+}
+
+func astHasConjunct(expr ast.Expr, want string, source func(ast.Node) string) bool {
+	if source(expr) == want {
+		return true
+	}
+	if paren, ok := expr.(*ast.ParenExpr); ok {
+		return astHasConjunct(paren.X, want, source)
+	}
+	if binary, ok := expr.(*ast.BinaryExpr); ok && binary.Op == token.LAND {
+		return astHasConjunct(binary.X, want, source) || astHasConjunct(binary.Y, want, source)
+	}
+	return false
+}
+
+func astHasDisjunct(expr ast.Expr, want string, source func(ast.Node) string) bool {
+	if source(expr) == want {
+		return true
+	}
+	if paren, ok := expr.(*ast.ParenExpr); ok {
+		return astHasDisjunct(paren.X, want, source)
+	}
+	if binary, ok := expr.(*ast.BinaryExpr); ok && binary.Op == token.LOR {
+		return astHasDisjunct(binary.X, want, source) || astHasDisjunct(binary.Y, want, source)
+	}
+	return false
+}
+
+func astTransportStopsUnsafeWrite(body *ast.BlockStmt, source func(ast.Node) string) bool {
+	for _, stmt := range body.List {
+		branch, ok := stmt.(*ast.IfStmt)
+		if !ok || len(branch.Body.List) == 0 {
+			continue
+		}
+		if _, returns := branch.Body.List[len(branch.Body.List)-1].(*ast.ReturnStmt); !returns {
+			continue
+		}
+		if astHasDisjunct(branch.Cond, "!canRetryAmbiguousFailure", source) {
+			return true
+		}
+	}
+	if len(body.List) == 0 {
+		return false
+	}
+	if _, returns := body.List[len(body.List)-1].(*ast.ReturnStmt); !returns {
+		return false
+	}
+	var guarded []*ast.BlockStmt
+	ast.Inspect(body, func(n ast.Node) bool {
+		if branch, ok := n.(*ast.IfStmt); ok && astHasConjunct(branch.Cond, "canRetryAmbiguousFailure", source) {
+			guarded = append(guarded, branch.Body)
+		}
+		return true
+	})
+	allGuarded := true
+	ast.Inspect(body, func(n ast.Node) bool {
+		if branch, ok := n.(*ast.BranchStmt); ok && branch.Tok == token.CONTINUE {
+			safe := false
+			for _, block := range guarded {
+				if block.Pos() < branch.Pos() && branch.End() < block.End() {
+					safe = true
+				}
+			}
+			if !safe {
+				allGuarded = false
+			}
+		}
+		return true
+	})
+	return allGuarded
+}
+
+// TestGeneratedClientAmbiguousWriteNoReplay compiles a generated CLI and runs
+// end-to-end HTTP requests against httptest.Server to verify:
+//   - POST/PATCH with a configured Idempotency-Key and PUT/DELETE are sent
+//     exactly once on 503 or dropped connections (no ambiguous write replay).
+//   - GET/HEAD/OPTIONS and explicit read-only POST (doRead) still retry 503
+//     and dropped connections.
+//   - Bounded 429 rate-limit recovery remains available for PUT, DELETE, and
+//     keyed POST/PATCH (and explicit replay-safe uploads).
+//   - Explicit ReplaySafeHeader opt-out ("false") blocks retry even on GET or
+//     when an Idempotency-Key is configured; explicit opt-in ("true") retries
+//     transient 503/transport/429 failures without leaking the marker or
+//     skipping cache invalidation.
+func TestGeneratedClientAmbiguousWriteNoReplay(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := minimalSpec("ambiguous-write-guard")
+	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
+	require.NoError(t, New(apiSpec, outputDir).Generate())
+	requireGeneratedCompiles(t, outputDir)
+
+	const runtimeTest = `package client
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"ambiguous-write-guard-pp-cli/internal/config"
+	"ambiguous-write-guard-pp-cli/internal/platform"
+)
+
+func newHTTPTestClient(t *testing.T, baseURL string, headers map[string]string) *Client {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	c := New(&config.Config{
+		BaseURL: baseURL,
+		Path:    filepath.Join(t.TempDir(), "config.toml"),
+		Headers: headers,
+	}, 5*time.Second, 0)
+	c.NoCache = true
+	return c
+}
+
+func hijackAndClose(w http.ResponseWriter) {
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		panic("ResponseWriter does not implement http.Hijacker")
+	}
+	conn, _, err := hj.Hijack()
+	if err != nil {
+		panic(err)
+	}
+	_ = conn.Close()
+}
+
+func TestAmbiguousWrite_KeyedPostAndPatchSentOnceOn503(t *testing.T) {
+	for _, method := range []string{http.MethodPost, http.MethodPatch} {
+		t.Run(method, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(` + "`{\"error\":\"unavailable\"}`" + `))
+			}))
+			defer srv.Close()
+
+			c := newHTTPTestClient(t, srv.URL, map[string]string{"Idempotency-Key": "order-123"})
+			_, status, err := c.do(context.Background(), method, "/orders", nil, map[string]string{"amount": "100"}, nil)
+			if err == nil || status != http.StatusServiceUnavailable {
+				t.Fatalf("do(%s) = status %d, err %v; want 503 error", method, status, err)
+			}
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("%s with Idempotency-Key sent %d times on 503, want exactly 1", method, got)
+			}
+		})
+	}
+}
+
+func TestAmbiguousWrite_KeyedPostSentOnceOnTransportDrop(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		hijackAndClose(w)
+	}))
+	defer srv.Close()
+
+	c := newHTTPTestClient(t, srv.URL, map[string]string{"Idempotency-Key": "order-456"})
+	_, _, err := c.Post(context.Background(), "/orders", map[string]string{"amount": "100"})
+	if err == nil {
+		t.Fatal("Post() error = nil, want transport error")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("POST with Idempotency-Key sent %d times on dropped connection, want exactly 1", got)
+	}
+}
+
+func TestAmbiguousWrite_PutAndDeleteSentOnceOn503AndTransportDrop(t *testing.T) {
+	for _, method := range []string{http.MethodPut, http.MethodDelete} {
+		t.Run(method+" 503", func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(` + "`{\"error\":\"unavailable\"}`" + `))
+			}))
+			defer srv.Close()
+
+			c := newHTTPTestClient(t, srv.URL, nil)
+			_, status, err := c.do(context.Background(), method, "/items/1", nil, nil, nil)
+			if err == nil || status != http.StatusServiceUnavailable {
+				t.Fatalf("do(%s) = status %d, err %v; want 503 error", method, status, err)
+			}
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("%s sent %d times on 503, want exactly 1", method, got)
+			}
+		})
+
+		t.Run(method+" transport drop", func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				hijackAndClose(w)
+			}))
+			defer srv.Close()
+
+			c := newHTTPTestClient(t, srv.URL, nil)
+			_, _, err := c.do(context.Background(), method, "/items/1", nil, nil, nil)
+			if err == nil {
+				t.Fatalf("do(%s) error = nil, want transport error", method)
+			}
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("%s sent %d times on transport drop, want exactly 1", method, got)
+			}
+		})
+	}
+}
+
+func TestAmbiguousWrite_SafeMethodsAndReadIntentStillRetry503AndDrop(t *testing.T) {
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions} {
+		t.Run(method+" 503", func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if calls.Add(1) == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte(` + "`{\"error\":\"busy\"}`" + `))
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				if r.Method != http.MethodHead {
+					_, _ = w.Write([]byte(` + "`{\"ok\":true}`" + `))
+				}
+			}))
+			defer srv.Close()
+
+			c := newHTTPTestClient(t, srv.URL, nil)
+			_, status, err := c.do(context.Background(), method, "/items", nil, nil, nil)
+			if err != nil || status != http.StatusOK {
+				t.Fatalf("do(%s) = status %d, err %v; want 200 after retry", method, status, err)
+			}
+			if got := calls.Load(); got != 2 {
+				t.Fatalf("%s calls = %d, want 2", method, got)
+			}
+		})
+	}
+
+	t.Run("GET transport drop", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				hijackAndClose(w)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(` + "`{\"ok\":true}`" + `))
+		}))
+		defer srv.Close()
+
+		c := newHTTPTestClient(t, srv.URL, nil)
+		_, status, err := c.do(context.Background(), http.MethodGet, "/items", nil, nil, nil)
+		if err != nil || status != http.StatusOK || calls.Load() != 2 {
+			t.Fatalf("GET drop = calls %d status %d err %v; want 2 calls and 200", calls.Load(), status, err)
+		}
+	})
+
+	t.Run("read-only POST 503", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if calls.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(` + "`{\"error\":\"busy\"}`" + `))
+				return
+			}
+			_, _ = w.Write([]byte(` + "`{\"results\":[]}`" + `))
+		}))
+		defer srv.Close()
+
+		c := newHTTPTestClient(t, srv.URL, nil)
+		_, status, err := c.PostQueryWithParams(context.Background(), "/search", nil, map[string]string{"q": "ok"})
+		if err != nil || status != http.StatusOK || calls.Load() != 2 {
+			t.Fatalf("read-only POST 503 = calls %d status %d err %v; want 2 calls and 200", calls.Load(), status, err)
+		}
+	})
+}
+
+func TestAmbiguousWrite_RateLimit429RecoveryUnchanged(t *testing.T) {
+	cases := []struct {
+		name      string
+		method    string
+		headers   map[string]string
+		wantCalls int32
+		wantOK    bool
+	}{
+		{name: "keyed POST retries 429", method: http.MethodPost, headers: map[string]string{"Idempotency-Key": "k1"}, wantCalls: 2, wantOK: true},
+		{name: "keyed PATCH retries 429", method: http.MethodPatch, headers: map[string]string{"Idempotency-Key": "k2"}, wantCalls: 2, wantOK: true},
+		{name: "PUT retries 429", method: http.MethodPut, wantCalls: 2, wantOK: true},
+		{name: "DELETE retries 429", method: http.MethodDelete, wantCalls: 2, wantOK: true},
+		{name: "unkeyed POST stops on 429", method: http.MethodPost, wantCalls: 1, wantOK: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if calls.Add(1) == 1 {
+					w.Header().Set("Retry-After", "0")
+					w.WriteHeader(http.StatusTooManyRequests)
+					_, _ = w.Write([]byte(` + "`{\"error\":\"slow down\"}`" + `))
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(` + "`{\"ok\":true}`" + `))
+			}))
+			defer srv.Close()
+
+			c := newHTTPTestClient(t, srv.URL, tc.headers)
+			_, status, err := c.do(context.Background(), tc.method, "/items/1", nil, nil, nil)
+			if tc.wantOK {
+				if err != nil || status != http.StatusOK {
+					t.Fatalf("do(%s) 429 = status %d, err %v; want 200 after retry", tc.method, status, err)
+				}
+			} else {
+				var limited *platform.RateLimitedError
+				if !errors.As(err, &limited) || status != http.StatusTooManyRequests {
+					t.Fatalf("do(%s) 429 = status %d, err %v; want RateLimitedError", tc.method, status, err)
+				}
+			}
+			if got := calls.Load(); got != tc.wantCalls {
+				t.Fatalf("%s 429 calls = %d, want %d", tc.method, got, tc.wantCalls)
+			}
+		})
+	}
+}
+
+func TestAmbiguousWrite_ReplaySafeHeaderSemantics(t *testing.T) {
+	t.Run("false disables retry on GET", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(` + "`{\"error\":\"busy\"}`" + `))
+		}))
+		defer srv.Close()
+
+		c := newHTTPTestClient(t, srv.URL, nil)
+		_, status, err := c.do(context.Background(), http.MethodGet, "/items", nil, nil, map[string]string{ReplaySafeHeader: "false"})
+		if err == nil || status != http.StatusServiceUnavailable || calls.Load() != 1 {
+			t.Fatalf("GET replay-safe=false = calls %d status %d err %v; want 1 call and 503", calls.Load(), status, err)
+		}
+	})
+
+	t.Run("false disables retry even with Idempotency-Key", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(` + "`{\"error\":\"busy\"}`" + `))
+		}))
+		defer srv.Close()
+
+		c := newHTTPTestClient(t, srv.URL, map[string]string{"Idempotency-Key": "k-optout"})
+		_, status, err := c.do(context.Background(), http.MethodPost, "/avatars/upload", nil, map[string]string{"a": "b"}, map[string]string{ReplaySafeHeader: "false"})
+		if err == nil || status != http.StatusServiceUnavailable || calls.Load() != 1 {
+			t.Fatalf("POST replay-safe=false with key = calls %d status %d err %v; want 1 call and 503", calls.Load(), status, err)
+		}
+	})
+
+	t.Run("true retries 503 and strips marker and invalidates cache", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get(ReplaySafeHeader) != "" {
+				t.Errorf("internal %s header leaked onto the wire", ReplaySafeHeader)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if calls.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(` + "`{\"error\":\"busy\"}`" + `))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(` + "`{\"uploaded\":true}`" + `))
+		}))
+		defer srv.Close()
+
+		c := newHTTPTestClient(t, srv.URL, nil)
+		c.NoCache = false
+		cachedFile := filepath.Join(c.cacheDir, "resources", "media", "stale.json")
+		if err := os.MkdirAll(filepath.Dir(cachedFile), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cachedFile, []byte(` + "`{}`" + `), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		_, status, err := c.PostWithHeaders(context.Background(), "/media/upload", map[string]string{"k": "v"}, map[string]string{ReplaySafeHeader: "true"})
+		if err != nil || status != http.StatusOK || calls.Load() != 2 {
+			t.Fatalf("POST replay-safe=true = calls %d status %d err %v; want 2 calls and 200", calls.Load(), status, err)
+		}
+		if _, err := os.Stat(cachedFile); !os.IsNotExist(err) {
+			t.Fatalf("expected cache entry %s to be invalidated after replay-safe POST mutation", cachedFile)
+		}
+	})
+
+	t.Run("true retries transport drop and 429 and stops on 400", func(t *testing.T) {
+		var dropCalls atomic.Int32
+		dropSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if dropCalls.Add(1) == 1 {
+				hijackAndClose(w)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(` + "`{\"ok\":true}`" + `))
+		}))
+		defer dropSrv.Close()
+
+		c := newHTTPTestClient(t, dropSrv.URL, nil)
+		if _, status, err := c.PostWithHeaders(context.Background(), "/media/upload", map[string]string{"k": "v"}, map[string]string{ReplaySafeHeader: "true"}); err != nil || status != http.StatusOK || dropCalls.Load() != 2 {
+			t.Fatalf("POST replay-safe=true drop = calls %d status %d err %v; want 2 calls and 200", dropCalls.Load(), status, err)
+		}
+
+		var rateCalls atomic.Int32
+		rateSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if rateCalls.Add(1) == 1 {
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(` + "`{\"error\":\"slow down\"}`" + `))
+				return
+			}
+			_, _ = w.Write([]byte(` + "`{\"ok\":true}`" + `))
+		}))
+		defer rateSrv.Close()
+
+		c2 := newHTTPTestClient(t, rateSrv.URL, nil)
+		if _, status, err := c2.PostWithHeaders(context.Background(), "/media/upload", map[string]string{"k": "v"}, map[string]string{ReplaySafeHeader: "true"}); err != nil || status != http.StatusOK || rateCalls.Load() != 2 {
+			t.Fatalf("POST replay-safe=true 429 = calls %d status %d err %v; want 2 calls and 200", rateCalls.Load(), status, err)
+		}
+
+		var badReqCalls atomic.Int32
+		badReqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			badReqCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(` + "`{\"error\":\"bad\"}`" + `))
+		}))
+		defer badReqSrv.Close()
+
+		c3 := newHTTPTestClient(t, badReqSrv.URL, nil)
+		if _, status, err := c3.PostWithHeaders(context.Background(), "/media/upload", map[string]string{"k": "v"}, map[string]string{ReplaySafeHeader: "true"}); err == nil || status != http.StatusBadRequest || badReqCalls.Load() != 1 {
+			t.Fatalf("POST replay-safe=true 400 = calls %d status %d err %v; want 1 call and 400", badReqCalls.Load(), status, err)
+		}
+	})
+}
+`
+	require.NoError(t, os.WriteFile(filepath.Join(outputDir, "internal", "client", "ambiguous_write_test.go"), []byte(runtimeTest), 0o644))
+	runGoCommand(t, outputDir, "test", "./internal/client", "-run", "^TestAmbiguousWrite_", "-count=1")
+}

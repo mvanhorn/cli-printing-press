@@ -10074,12 +10074,12 @@ func endpointHasRequestParams(endpoint spec.Endpoint) bool {
 // endpointReplaySafe returns the ReplaySafeHeader marker value the
 // generated command sends for a mutating endpoint: "true" when the client
 // may replay it after a transport error or 5xx, "false" when it must not,
-// and "" to keep the client's verb-based default (POST/PATCH never replay
-// without an idempotency key). An explicit x-pp-replay-safe wins. Without
-// one, only file uploads to an upload-named endpoint opt in: they are free
-// to repeat and each attempt yields an independent object. A file-carrying
-// POST that starts billable work (transcription, generation) is not
-// upload-named and keeps the no-replay default.
+// and "" to keep the client's conservative default (writes never replay
+// after ambiguous transport or server failures). An explicit x-pp-replay-safe
+// wins. Without one, only file uploads to an upload-named endpoint opt in:
+// they are free to repeat and each attempt yields an independent object. A
+// file-carrying POST that starts billable work (transcription, generation) is
+// not upload-named and keeps the no-replay default.
 func endpointReplaySafe(endpoint spec.Endpoint) string {
 	switch strings.ToUpper(strings.TrimSpace(endpoint.Method)) {
 	case "POST", "PUT", "PATCH", "DELETE":
@@ -10089,7 +10089,6 @@ func endpointReplaySafe(endpoint spec.Endpoint) string {
 	if value, set := endpoint.ReplaySafeOverride(); set {
 		return strconv.FormatBool(value)
 	}
-	// PUT and DELETE already replay by verb; only POST/PATCH need the opt-in.
 	method := strings.ToUpper(strings.TrimSpace(endpoint.Method))
 	if (method == "POST" || method == "PATCH") && endpointCarriesFile(endpoint) && endpointLooksLikeUpload(endpoint) {
 		return "true"
