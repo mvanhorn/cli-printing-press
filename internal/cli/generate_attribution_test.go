@@ -23,10 +23,11 @@ var generatedGoCopyrightHolderRe = regexp.MustCompile(`(?m)^//\s*Copyright\s+\d+
 func TestGenerateCmdForcePreservesHandleFormAttribution(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("PRINTING_PRESS_HOME", tmp)
+	isolateAttributionGitConfig(t, "published-handle", "Published Person")
 
 	specPath := filepath.Join(tmp, "spec.yaml")
 	outputDir := filepath.Join(tmp, "attrapp")
-	writeAttributionTestSpec(t, specPath, "attrapp")
+	writeAttributionTestSpec(t, specPath, "attrapp", "published-handle", "Published Person")
 
 	run := func() {
 		cmd := newGenerateCmd()
@@ -47,9 +48,10 @@ func TestGenerateCmdForcePreservesHandleFormAttribution(t *testing.T) {
 func TestGenerateCmdReprintPreservesLibraryHandleFormAttribution(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("PRINTING_PRESS_HOME", tmp)
+	isolateAttributionGitConfig(t, "published-handle", "Published Person")
 
 	specPath := filepath.Join(tmp, "spec.yaml")
-	writeAttributionTestSpec(t, specPath, "libattr")
+	writeAttributionTestSpec(t, specPath, "libattr", "published-handle", "Published Person")
 
 	libDir := filepath.Join(pipeline.PublishedLibraryRoot(), "libattr")
 	require.NoError(t, os.MkdirAll(libDir, 0o755))
@@ -74,6 +76,7 @@ func TestGenerateCmdReprintPreservesLibraryHandleFormAttribution(t *testing.T) {
 
 	year := fmt.Sprint(time.Now().Year())
 	assertCLIAttribution(t, workDir, year, "published-handle and contributors", "published-handle")
+	assert.Equal(t, spec.Person{Handle: "published-handle", Name: "Published Person"}, readCLIManifestCreator(t, workDir))
 	assert.Contains(t, readCLIFile(t, filepath.Join(workDir, "NOTICE")), "Created by Published Person (@published-handle).")
 	runGoCommandForCLITest(t, workDir, "mod", "tidy")
 	runGoCommandForCLITest(t, workDir, "build", "./...")
@@ -82,30 +85,43 @@ func TestGenerateCmdReprintPreservesLibraryHandleFormAttribution(t *testing.T) {
 func TestGenerateCmdFreshPrintKeepsDisplayNameAttribution(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("PRINTING_PRESS_HOME", tmp)
+	isolateAttributionGitConfig(t, "fresh-handle", "Fresh Person")
 
 	specPath := filepath.Join(tmp, "spec.yaml")
 	outputDir := filepath.Join(tmp, "freshattr")
-	writeAttributionTestSpec(t, specPath, "freshattr")
+	writeAttributionTestSpec(t, specPath, "freshattr", "fresh-handle", "Fresh Person")
 
 	cmd := newGenerateCmd()
 	cmd.SetArgs([]string{"--spec", specPath, "--output", outputDir, "--validate=false"})
 	require.NoError(t, cmd.Execute())
 
 	manifest := readCLIManifestCreator(t, outputDir)
-	require.NotEmpty(t, manifest.Name)
+	require.Equal(t, spec.Person{Handle: "fresh-handle", Name: "Fresh Person"}, manifest)
 	year := fmt.Sprint(time.Now().Year())
-	assertCLIAttribution(t, outputDir, year, manifest.Name+" and contributors", manifest.Name)
-	assert.NotEqual(t, "published-handle", generatedSkillAuthor(t, outputDir))
+	assertCLIAttribution(t, outputDir, year, "Fresh Person and contributors", "Fresh Person")
+	assert.NotEqual(t, "fresh-handle", generatedSkillAuthor(t, outputDir))
 	runGoCommandForCLITest(t, outputDir, "mod", "tidy")
 	runGoCommandForCLITest(t, outputDir, "build", "./...")
 }
 
-func writeAttributionTestSpec(t *testing.T, path, name string) {
+func isolateAttributionGitConfig(t *testing.T, handle, name string) {
+	t.Helper()
+	cfg := filepath.Join(t.TempDir(), "gitconfig")
+	require.NoError(t, os.WriteFile(cfg, fmt.Appendf(nil, "[user]\n\tname = %q\n[github]\n\tuser = %s\n", name, handle), 0o644))
+	t.Setenv("GIT_CONFIG_GLOBAL", cfg)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+}
+
+func writeAttributionTestSpec(t *testing.T, path, name, handle, displayName string) {
 	t.Helper()
 	require.NoError(t, os.WriteFile(path, fmt.Appendf(nil, `name: %s
 description: Attribution API
 version: 0.1.0
 base_url: https://api.example.com
+creator:
+  handle: %s
+  name: %s
 auth:
   type: none
 config:
@@ -119,7 +135,7 @@ resources:
         method: GET
         path: /items
         description: List items
-`, name, name), 0o644))
+`, name, handle, displayName, name), 0o644))
 }
 
 func rewriteCLIAttributionToHandleForm(t *testing.T, dir, handle string) {
