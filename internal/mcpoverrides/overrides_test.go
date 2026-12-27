@@ -48,6 +48,52 @@ func TestLoad_RoundtripsDescriptions(t *testing.T) {
 	}
 }
 
+func TestLoadFromDirs_PrefersFirstPresentFile(t *testing.T) {
+	first := t.TempDir()
+	second := t.TempDir()
+	if err := os.WriteFile(filepath.Join(second, Filename), []byte(`{"descriptions":{"tags_create":"from second"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	o, err := LoadFromDirs(first, second)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := o.Descriptions["tags_create"]; got != "from second" {
+		t.Errorf("tags_create = %q, want from second", got)
+	}
+
+	if err := os.WriteFile(filepath.Join(first, Filename), []byte(`{"descriptions":{"tags_create":"from first"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	o, err = LoadFromDirs(first, second)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := o.Descriptions["tags_create"]; got != "from first" {
+		t.Errorf("tags_create = %q, want from first", got)
+	}
+}
+
+func TestLoadFromDirs_MalformedJSONReturnsError(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, Filename), []byte("{not json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadFromDirs(t.TempDir(), dir); err == nil {
+		t.Fatal("expected error for malformed JSON")
+	}
+}
+
+func TestLoadFromDirs_AllAbsentReturnsEmpty(t *testing.T) {
+	o, err := LoadFromDirs("", t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatalf("expected nil error when file absent, got %v", err)
+	}
+	if len(o.Descriptions) != 0 {
+		t.Fatalf("expected empty Descriptions, got %v", o.Descriptions)
+	}
+}
+
 func TestApply_TopLevelEndpoint(t *testing.T) {
 	parsed := &spec.APISpec{
 		Resources: map[string]spec.Resource{

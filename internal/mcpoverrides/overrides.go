@@ -5,9 +5,10 @@
 // edits to internal/mcp/tools.go and tools-manifest.json are wiped on
 // the next regen because both files carry the generator's DO-NOT-EDIT
 // header. The override file is hand-editable and survives regeneration
-// because it lives outside the generator's emit set; mcp-sync calls
-// Apply on the parsed spec so both the manifest writer and the
-// mcp_tools.go template see the overridden descriptions.
+// because it lives outside the generator's emit set; generate and
+// mcp-sync call Apply so the manifest writer and mcp_tools.go template
+// see the overridden descriptions. Generate applies after CLI emission
+// so command help keeps the spec text.
 package mcpoverrides
 
 import (
@@ -17,6 +18,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/mvanhorn/cli-printing-press/v4/internal/naming"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/spec"
@@ -53,6 +55,34 @@ func Load(cliDir string) (Overrides, error) {
 		return Overrides{}, fmt.Errorf("parsing %s: %w", path, err)
 	}
 	return o, nil
+}
+
+// LoadFromDirs reads mcp-descriptions.json from the first directory that
+// contains the file. A missing file in every directory is the empty
+// steady state; a present but unreadable or malformed file is an error.
+func LoadFromDirs(dirs ...string) (Overrides, error) {
+	seen := make(map[string]struct{}, len(dirs))
+	for _, dir := range dirs {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			continue
+		}
+		key := filepath.Clean(dir)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		path := filepath.Join(dir, Filename)
+		_, err := os.Stat(path)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return Overrides{}, fmt.Errorf("reading %s: %w", path, err)
+		}
+		return Load(dir)
+	}
+	return Overrides{}, nil
 }
 
 // Apply mutates parsed.Resources in place: for each endpoint whose

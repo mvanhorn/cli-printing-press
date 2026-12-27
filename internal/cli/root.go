@@ -27,6 +27,7 @@ import (
 	"github.com/mvanhorn/cli-printing-press/v4/internal/generator"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/llm"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/llmpolish"
+	"github.com/mvanhorn/cli-printing-press/v4/internal/mcpoverrides"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/naming"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/openapi"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/pipeline"
@@ -843,8 +844,24 @@ func runGenerateProject(apiSpec *spec.APISpec, absOut string, opts generateProje
 	}); err != nil {
 		return generateProjectResult{}, &ExitError{Code: ExitGenerationError, Err: err}
 	}
+	overrides, err := mcpoverrides.LoadFromDirs(absOut, opts.preservedCLIDir)
+	if err != nil {
+		return generateProjectResult{}, &ExitError{Code: ExitGenerationError, Err: fmt.Errorf("loading mcp description overrides: %w", err)}
+	}
 	if err := gen.Generate(); err != nil {
 		return generateProjectResult{}, &ExitError{Code: ExitGenerationError, Err: fmt.Errorf("generating project: %w", err)}
+	}
+	unmatchedOverrides := overrides.Apply(apiSpec)
+	if len(overrides.Descriptions) > 0 {
+		// Generate() writes CLI help, README, and SKILL from the spec
+		// description. Apply after that pass so MCP overrides stay on the
+		// MCP surface, matching mcp-sync.
+		if err := gen.GenerateMCPSurface(); err != nil {
+			return generateProjectResult{}, &ExitError{Code: ExitGenerationError, Err: fmt.Errorf("applying mcp description overrides: %w", err)}
+		}
+	}
+	for _, name := range unmatchedOverrides {
+		fmt.Fprintf(os.Stderr, "warning: mcp-descriptions.json key %q does not match any tool in the spec\n", name)
 	}
 	manifestDescription := gen.ManifestDescription()
 	// Emit tools-manifest.json from the parsed spec so a fresh generate
