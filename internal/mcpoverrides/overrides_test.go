@@ -170,3 +170,104 @@ func TestToolName(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadFromDirs_PrecedenceAndFallback(t *testing.T) {
+	first := t.TempDir()
+	second := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(second, Filename), []byte(`{"descriptions":{"tags_create":"from second"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Blank dirs are skipped; absent file in first falls through to second.
+	o, err := LoadFromDirs("", "   ", first, second)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := o.Descriptions["tags_create"]; got != "from second" {
+		t.Fatalf("tags_create = %q, want %q", got, "from second")
+	}
+
+	// First dir with an existing file wins even if its map is empty.
+	if err := os.WriteFile(filepath.Join(first, Filename), []byte(`{"descriptions":{}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	o, err = LoadFromDirs(first, second)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(o.Descriptions) != 0 {
+		t.Fatalf("expected empty overrides from first dir, got %v", o.Descriptions)
+	}
+
+	// Malformed JSON in first dir fails immediately without falling through.
+	if err := os.WriteFile(filepath.Join(first, Filename), []byte(`{bad`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadFromDirs(first, second); err == nil {
+		t.Fatal("expected error for malformed JSON in first dir")
+	}
+}
+
+func TestApplyCopy_DoesNotMutateOriginalAndClearsSynthesized(t *testing.T) {
+	parsed := &spec.APISpec{
+		Resources: map[string]spec.Resource{
+			"tags": {
+				Endpoints: map[string]spec.Endpoint{
+					"create": {Description: "Create", DescriptionSynthesized: true},
+					"list":   {Description: "List", DescriptionSynthesized: true},
+				},
+				SubResources: map[string]spec.Resource{
+					"members": {
+						Endpoints: map[string]spec.Endpoint{
+							"add": {Description: "Add member", DescriptionSynthesized: true},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	// Empty overrides return the original pointer unchanged.
+	same, unmatched := (Overrides{}).ApplyCopy(parsed)
+	if same != parsed || unmatched != nil {
+		t.Fatalf("empty ApplyCopy should return original pointer and nil unmatched")
+	}
+
+	o := Overrides{Descriptions: map[string]string{
+		"tags_create":      "Create a workspace tag.",
+		"tags_members_add": "Add a member to a tag.",
+		"z_unknown":        "stale",
+		"a_unknown":        "typo",
+	}}
+	patched, unmatched := o.ApplyCopy(parsed)
+	if patched == parsed {
+		t.Fatal("expected a cloned APISpec when overrides are present")
+	}
+	if got := parsed.Resources["tags"].Endpoints["create"].Description; got != "Create" {
+		t.Errorf("original top-level endpoint mutated to %q", got)
+	}
+	if !parsed.Resources["tags"].Endpoints["create"].DescriptionSynthesized {
+		t.Errorf("original DescriptionSynthesized was mutated")
+	}
+	if got := parsed.Resources["tags"].SubResources["members"].Endpoints["add"].Description; got != "Add member" {
+		t.Errorf("original sub-resource endpoint mutated to %q", got)
+	}
+
+	gotTop := patched.Resources["tags"].Endpoints["create"]
+	if gotTop.Description != "Create a workspace tag." || gotTop.DescriptionSynthesized {
+		t.Errorf("patched top-level endpoint = %+v", gotTop)
+	}
+	gotUntouched := patched.Resources["tags"].Endpoints["list"]
+	if gotUntouched.Description != "List" || !gotUntouched.DescriptionSynthesized {
+		t.Errorf("unmatched endpoint altered unexpectedly = %+v", gotUntouched)
+	}
+	gotSub := patched.Resources["tags"].SubResources["members"].Endpoints["add"]
+	if gotSub.Description != "Add a member to a tag." || gotSub.DescriptionSynthesized {
+		t.Errorf("patched sub-resource endpoint = %+v", gotSub)
+	}
+
+	wantUnmatched := []string{"a_unknown", "z_unknown"}
+	if len(unmatched) != len(wantUnmatched) || unmatched[0] != wantUnmatched[0] || unmatched[1] != wantUnmatched[1] {
+		t.Errorf("unmatched = %v, want sorted %v", unmatched, wantUnmatched)
+	}
+}

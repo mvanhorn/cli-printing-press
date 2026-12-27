@@ -27,6 +27,7 @@ import (
 	"github.com/mvanhorn/cli-printing-press/v4/internal/generator"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/llm"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/llmpolish"
+	"github.com/mvanhorn/cli-printing-press/v4/internal/mcpoverrides"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/naming"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/openapi"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/pipeline"
@@ -202,6 +203,12 @@ func newGenerateCmd() *cobra.Command {
 					IntentsPath:   mcpIntentsPath,
 				}); err != nil {
 					return err
+				}
+
+				if force {
+					if err := validateExistingMCPOverrides(outputDir, parsed.Name); err != nil {
+						return err
+					}
 				}
 
 				absOut, _, snapshotDir, err := resolveGenerateOutputDir(outputDir, parsed.Name, force, true)
@@ -479,6 +486,12 @@ func newGenerateCmd() *cobra.Command {
 				reprintContributor = currentGitPerson()
 			}
 			applyLibraryAttributionForGenerate(apiSpec, reprintContributor)
+
+			if force && !dryRun {
+				if err := validateExistingMCPOverrides(outputDir, apiSpec.Name); err != nil {
+					return err
+				}
+			}
 
 			absOut, explicitOutput, snapshotDir, err := resolveGenerateOutputDir(outputDir, apiSpec.Name, force, !dryRun)
 			if err != nil {
@@ -840,15 +853,18 @@ func runGenerateProject(apiSpec *spec.APISpec, absOut string, opts generateProje
 	if err := gen.Generate(); err != nil {
 		return generateProjectResult{}, &ExitError{Code: ExitGenerationError, Err: fmt.Errorf("generating project: %w", err)}
 	}
+	for _, name := range gen.UnmatchedMCPOverrideKeys() {
+		fmt.Fprintf(os.Stderr, "warning: mcp-descriptions.json key %q does not match any tool in the spec\n", name)
+	}
 	manifestDescription := gen.ManifestDescription()
-	// Emit tools-manifest.json from the parsed spec so a fresh generate
-	// run produces the agent-facing tool description alongside the Go
-	// runtime surface. Without this, tools-manifest stays untouched until
+	// Emit tools-manifest.json from the MCP-overridden spec so a fresh
+	// generate run produces the agent-facing tool descriptions alongside the
+	// Go runtime surface. Without this, tools-manifest stays untouched until
 	// the first mcp-sync or publish — and any pre-existing tools-manifest
 	// (left over from a prior generation under a different spec / parser)
 	// silently misrepresents the current MCP tool set. Non-blocking: a
 	// warning is the same posture publish takes when this fails.
-	if err := pipeline.WriteToolsManifestWithDescription(absOut, apiSpec, manifestDescription); err != nil {
+	if err := pipeline.WriteToolsManifestWithDescription(absOut, gen.MCPSpec(), manifestDescription); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: could not write tools manifest: %v\n", err)
 	}
 	validateGeneratedProject := func() error {
@@ -1136,6 +1152,20 @@ func readMCPIntentsFile(path string) ([]spec.Intent, error) {
 	default:
 		return nil, fmt.Errorf("--mcp-intents file must contain either a list of intents or an intents: list")
 	}
+}
+
+func validateExistingMCPOverrides(outputDir, cliName string) error {
+	if outputDir == "" {
+		outputDir = pipeline.DefaultOutputDir(cliName)
+	}
+	absOut, err := filepath.Abs(outputDir)
+	if err != nil {
+		return &ExitError{Code: ExitInputError, Err: fmt.Errorf("resolving output path: %w", err)}
+	}
+	if _, err := mcpoverrides.Load(absOut); err != nil {
+		return &ExitError{Code: ExitInputError, Err: fmt.Errorf("loading mcp description overrides: %w", err)}
+	}
+	return nil
 }
 
 func resolveGenerateOutputDir(outputDir, cliName string, force, claim bool) (resolvedAbsOut string, explicitOutput bool, snapshotDir string, err error) {

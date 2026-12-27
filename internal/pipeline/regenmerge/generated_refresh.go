@@ -20,6 +20,7 @@ var generatedInputRefreshPaths = map[string]struct{}{
 	"internal/cli/learn_init.go":      {},
 	"internal/cli/learn_init_test.go": {},
 	"internal/mcp/tools.go":           {},
+	"internal/mcp/code_orch.go":       {},
 }
 
 func isGeneratedInputRefreshPath(rel string) bool {
