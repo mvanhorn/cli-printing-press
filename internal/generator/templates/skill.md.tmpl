@@ -1,7 +1,7 @@
 ---
 name: pp-{{.Name}}
 description: "{{yamlDoubleQuoted .SkillDescription}}{{if and .Narrative .Narrative.TriggerPhrases}}{{if not (endsSentence .SkillDescription)}}.{{end}} Trigger phrases: {{range $i, $p := .Narrative.TriggerPhrases}}{{if $i}}, {{end}}`{{yamlDoubleQuoted $p}}`{{end}}.{{end}}"
-author: "{{yamlDoubleQuoted .OwnerName}}"
+author: "{{yamlDoubleQuoted .SkillAuthor}}"
 license: "Apache-2.0"
 argument-hint: "<command> [args] | install cli|mcp"
 allowed-tools: "Read Bash"

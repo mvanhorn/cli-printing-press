@@ -422,7 +422,8 @@ tool metadata, or descriptions would be dropped.
 
 Attribution also stays owned by `/printing-press`: the hand-off runs generation
 for the same API slug, and the generate/promote path must preserve the existing
-library manifest's permanent `creator` while adding the reprinter to
+library manifest's permanent `creator`, copy the published copyright holder,
+SKILL `author:`, LICENSE, and NOTICE holder strings, and add the reprinter to
 `contributors[]` when they differ. Do not repair this by hand-editing
 `creator`, `contributors[]`, README bylines, SKILL `author:`, or NOTICE; rerun
 with a current Printing Press binary so the manifest-first guard rewrites the
