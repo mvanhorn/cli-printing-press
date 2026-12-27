@@ -2582,11 +2582,11 @@ type Endpoint struct {
 	// command read-only. Reads ignore this field.
 	Destructive *bool `yaml:"destructive,omitempty" json:"destructive,omitempty"`
 	// ReplaySafe is the optional explicit replay override for a mutating
-	// request. nil means unset (the generator treats file-upload endpoints
-	// as replay-safe and every other POST/PATCH as unsafe). true lets the
-	// generated client retry the request after a transport error or 5xx;
-	// false forbids it even for an upload. Set false for any endpoint that
-	// starts billable work, even when it carries a file.
+	// request. nil means unset. false forbids replay after a transport
+	// error or 5xx, including for reads. Ambiguous-failure replay stays
+	// limited to GET, HEAD, OPTIONS, and explicit read intent. Set false
+	// for any endpoint that starts billable work, even when it carries a
+	// file.
 	ReplaySafe  *bool  `yaml:"replay_safe,omitempty" json:"replay_safe,omitempty"`
 	BaseURL     string `yaml:"base_url,omitempty" json:"base_url,omitempty"`
 	Description string `yaml:"description" json:"description"`
@@ -2869,8 +2869,8 @@ func (e Endpoint) MutationOverride() (value, set bool) {
 }
 
 // An omitted flag must stay distinguishable from false: unset lets the
-// generator infer replay safety for free uploads, while an explicit false
-// is the spec author's guarantee that a file-carrying request is billed.
+// generator mark free uploads, while an explicit false is the spec
+// author's guarantee that a file-carrying request is billed.
 func (e Endpoint) ReplaySafeOverride() (value, set bool) {
 	if e.ReplaySafe == nil {
 		return false, false

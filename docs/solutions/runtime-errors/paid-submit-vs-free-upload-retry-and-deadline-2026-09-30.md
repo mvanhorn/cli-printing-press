@@ -25,7 +25,7 @@ kinds of request with opposite retry needs:
 | Request | Cost | Safe to replay after an ambiguous failure? |
 |---|---|---|
 | Submit a prediction (POST) | billed per call | No. The server may have accepted it. |
-| Upload an input file (multipart POST) | free | Yes. Each attempt yields an independent URL. |
+| Upload an input file (multipart POST) | free | No after an ambiguous failure. Each attempt can still yield an independent URL, which is a duplicate write. |
 | Poll status / fetch result (GET) | free | Yes. |
 
 Clients printed before v4.26.0 (#3615) retried every verb on transport errors
@@ -64,9 +64,12 @@ The generator now emits the same split for every printed CLI:
   (stripped before the request is sent). Endpoint commands and MCP tools
   set it from `endpointReplaySafe`: an explicit `x-pp-replay-safe` wins;
   otherwise only file-carrying endpoints with an `upload`/`uploads` path
-  segment opt in. Every other POST/PATCH keeps the no-replay default unless
-  an `Idempotency-Key` is present. A general "multipart is safe" rule would
-  be wrong: a file-carrying transcription or generation POST is billed.
+  segment are marked. Ambiguous-failure replay is limited to GET, HEAD,
+  OPTIONS, or explicit read intent. An explicit `false` still forbids
+  replay. HTTP method conventions and a caller-supplied `Idempotency-Key`
+  do not establish provider-side deduplication. A general "multipart is
+  safe" rule would be wrong: a file-carrying transcription or generation
+  POST is billed.
 - Requests that carry a file get `--timeout + size / 128 KiB/s` per attempt
   on a copied `http.Client`, and the shared wait/retry budget grows to match.
 - `WaitForJob` keeps polling through transient poll errors until

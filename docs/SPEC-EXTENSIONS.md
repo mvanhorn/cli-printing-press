@@ -1664,18 +1664,20 @@ paths:
 
 ### `x-pp-replay-safe`
 
-Declares whether the generated client may replay a mutating request after an
+Declares whether the generated client may replay a request after an
 ambiguous failure (a transport error or a 5xx, where the server may already
-have accepted the request). `true` lets the client retry it with backoff.
-`false` forbids replay, even for verbs that are normally retried.
+have accepted the request). Ambiguous-failure replay is limited to GET,
+HEAD, OPTIONS, or explicit read intent. `false` forbids replay, including
+for reads. `true` is accepted from the spec and from the upload default.
+HTTP method conventions, a caller-supplied `Idempotency-Key`, and a spec
+marker are treated as unproven provider-side deduplication.
 
-Without this extension, POST and PATCH never replay unless the request
-carries an `Idempotency-Key`. One default is inferred: an endpoint whose body
-is a file (a multipart binary part or an opaque raw body) and whose path has
-an `upload`/`uploads` segment is treated as replay-safe, because a free
-upload can be repeated and each attempt yields an independent object. File
-uploads also get a per-attempt deadline of `--timeout` plus
-size / 128 KiB/s.
+Without this extension, POST, PUT, PATCH, and DELETE never replay after an
+ambiguous failure. One default is inferred: an endpoint whose body is a
+file (a multipart binary part or an opaque raw body) and whose path has an
+`upload`/`uploads` segment is marked replay-safe. File uploads also get a
+per-attempt deadline of `--timeout` plus size / 128 KiB/s. Bounded 429
+recovery stays on the separate rate-limit predicate.
 
 Parsed field: `Endpoint.ReplaySafe`
 
@@ -1686,8 +1688,8 @@ Rules:
 - Set `false` on any endpoint that starts billable work (a generation or
   transcription submit), even when it is upload-shaped. A replayed paid
   submit can start and bill the same job more than once.
-- Set `true` only when the API is idempotent for the request or the
-  request is free to repeat.
+- Set `true` as a marker that the request is free to repeat. Ambiguous-failure
+  retry stays on GET, HEAD, OPTIONS, and explicit read intent.
 - Internal YAML uses the same boolean as `replay_safe:`.
 
 Example:

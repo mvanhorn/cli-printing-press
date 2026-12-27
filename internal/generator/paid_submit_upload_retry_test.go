@@ -240,7 +240,8 @@ func TestParserReadsReplaySafeExtension(t *testing.T) {
 
 // TestGeneratedPaidSubmitUploadRetryAndRecovery compiles a printed CLI and
 // exercises the emitted client and command behavior against httptest:
-// paid submits never replay, uploads retry with a size-scaled deadline,
+// paid submits and uploads never replay after an ambiguous failure,
+// uploads keep a size-scaled deadline,
 // a submitted job whose wait fails exits 8 with the job ID and recovery
 // command, and body/query scalars keep their declared JSON types.
 func TestGeneratedPaidSubmitUploadRetryAndRecovery(t *testing.T) {
@@ -381,7 +382,7 @@ func TestPaid_ReplaySafeFalseWinsOverReadIntent(t *testing.T) {
 	}
 }
 
-func TestPaid_UploadRetriesTransientFailures(t *testing.T) {
+func TestPaid_UploadDoesNotReplayAfterAmbiguousFailure(t *testing.T) {
 	dir := t.TempDir()
 	file := filepath.Join(dir, "in.png")
 	if err := os.WriteFile(file, []byte("png-bytes"), 0o600); err != nil {
@@ -389,29 +390,20 @@ func TestPaid_UploadRetriesTransientFailures(t *testing.T) {
 	}
 	for name, fail := range map[string]func(*http.Request) (*http.Response, error){
 		"socket stall": func(*http.Request) (*http.Response, error) { return nil, errors.New("read tcp: read: operation timed out") },
-		"server error": func(req *http.Request) (*http.Response, error) { return paidResponse(req, http.StatusBadGateway), nil },
+		"server error": func(req *http.Request) (*http.Response, error) { return paidResponse(req, http.StatusServiceUnavailable), nil },
 	} {
 		t.Run(name, func(t *testing.T) {
 			calls := 0
-			var bodies []string
 			c := newPaidClient(t, paidRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 				calls++
 				if req.Header.Get(ReplaySafeHeader) != "" {
 					t.Errorf("internal %s header leaked onto the wire", ReplaySafeHeader)
 				}
-				b, _ := io.ReadAll(req.Body)
-				bodies = append(bodies, string(b))
-				if calls == 1 {
-					return fail(req)
-				}
-				return paidResponse(req, http.StatusOK), nil
+				return fail(req)
 			}))
-			_, status, err := c.PostMultipartWithParamsAndHeaders(context.Background(), "/media/upload", nil, nil, map[string]string{"file": file}, map[string]string{ReplaySafeHeader: "true"})
-			if err != nil || status != http.StatusOK || calls != 2 {
-				t.Fatalf("upload = calls %d status %d err %v; want retry then 200", calls, status, err)
-			}
-			if !strings.Contains(bodies[1], "png-bytes") {
-				t.Fatalf("retried upload body lost the file: %q", bodies[1])
+			_, _, err := c.PostMultipartWithParamsAndHeaders(context.Background(), "/media/upload", nil, nil, map[string]string{"file": file}, map[string]string{ReplaySafeHeader: "true"})
+			if err == nil || calls != 1 {
+				t.Fatalf("upload = calls %d err %v; want one failed attempt", calls, err)
 			}
 		})
 	}

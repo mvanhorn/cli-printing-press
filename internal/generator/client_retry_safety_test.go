@@ -24,7 +24,11 @@ func TestGeneratedClientRetrySafety(t *testing.T) {
 	require.Contains(t, clientSrc, "func (c *Client) bindOperationDeadline(ctx context.Context) (context.Context, context.CancelFunc)")
 	require.Contains(t, clientSrc, "timed out waiting %s for rate-limit budget to refill")
 	require.Contains(t, clientSrc, "const maxRateLimitRefills = 1")
-	require.Contains(t, clientSrc, "if canRetryAmbiguousFailure && maxRetries > 0 && attempt >= maxRetries && rateLimitRefills < maxRateLimitRefills {")
+	require.Contains(t, clientSrc, "canRetryAmbiguousFailure := readOnlyIntent || (!mutationIntent && (method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions))")
+	require.Contains(t, clientSrc, "canRetryRejectedRequest := readOnlyIntent || (!mutationIntent && platform.CanRetryRequest(method, requestIdempotencyKey(c.Config, headerOverrides)))")
+	require.Contains(t, clientSrc, "if canRetryRejectedRequest && maxRetries > 0 && attempt >= maxRetries && rateLimitRefills < maxRateLimitRefills {")
+	require.NotContains(t, clientSrc, "canRetryAmbiguousFailure = true")
+	require.NotContains(t, clientSrc, "canRetryAmbiguousFailure = requestIdempotencyKey")
 	require.Contains(t, clientSrc, "if err := c.limiter.Wait(opCtx); err != nil {")
 	require.NotContains(t, clientSrc, "c.limiter.Wait()")
 	refillStart := strings.Index(clientSrc, "func (c *Client) waitForRateLimitRefill(ctx context.Context, wait time.Duration) error")
@@ -81,17 +85,17 @@ func newRetrySafetyClient(t *testing.T, transport http.RoundTripper) *Client {
 }
 
 func TestRetrySafety_MutatingMethodsDoNotRetryServerError(t *testing.T) {
-	for _, method := range []string{http.MethodPost, http.MethodPatch} {
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
 		t.Run(method, func(t *testing.T) {
 			var calls int
 			c := newRetrySafetyClient(t, retryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 				calls++
-				return retryResponse(req, http.StatusInternalServerError), nil
+				return retryResponse(req, http.StatusServiceUnavailable), nil
 			}))
 
 			_, status, err := c.do(context.Background(), method, "/items", nil, map[string]string{"name": "one"}, nil)
-			if err == nil || status != http.StatusInternalServerError {
-				t.Fatalf("do(%s) = status %d, error %v; want HTTP 500 error", method, status, err)
+			if err == nil || status != http.StatusServiceUnavailable {
+				t.Fatalf("do(%s) = status %d, error %v; want HTTP 503 error", method, status, err)
 			}
 			if calls != 1 {
 				t.Fatalf("%s calls = %d, want 1", method, calls)
@@ -100,14 +104,31 @@ func TestRetrySafety_MutatingMethodsDoNotRetryServerError(t *testing.T) {
 	}
 }
 
+func TestRetrySafety_POSTWithIdempotencyKeyDoesNotRetryServerError(t *testing.T) {
+	var calls int
+	c := newRetrySafetyClient(t, retryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		return retryResponse(req, http.StatusServiceUnavailable), nil
+	}))
+	c.Config.Headers = map[string]string{"Idempotency-Key": "synthetic-operation"}
+
+	_, status, err := c.Post(context.Background(), "/items", map[string]string{"name": "one"})
+	if err == nil || status != http.StatusServiceUnavailable {
+		t.Fatalf("Post() = status %d, error %v; want HTTP 503 error", status, err)
+	}
+	if calls != 1 {
+		t.Fatalf("POST with idempotency key calls = %d, want 1", calls)
+	}
+}
+
 func TestRetrySafety_SafeMethodsRetryServerError(t *testing.T) {
-	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodPut, http.MethodDelete} {
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions} {
 		t.Run(method, func(t *testing.T) {
 			var calls int
 			c := newRetrySafetyClient(t, retryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 				calls++
 				if calls == 1 {
-					return retryResponse(req, http.StatusBadGateway), nil
+					return retryResponse(req, http.StatusServiceUnavailable), nil
 				}
 				return retryResponse(req, http.StatusOK), nil
 			}))
@@ -177,8 +198,25 @@ func TestRetrySafety_POSTRetriesRateLimitWithIdempotencyKey(t *testing.T) {
 	}
 }
 
+func TestRetrySafety_PUTRetriesRateLimit(t *testing.T) {
+	var calls int
+	c := newRetrySafetyClient(t, retryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if calls == 1 {
+			resp := retryResponse(req, http.StatusTooManyRequests)
+			resp.Header.Set("Retry-After", "0")
+			return resp, nil
+		}
+		return retryResponse(req, http.StatusOK), nil
+	}))
+	_, status, err := c.do(context.Background(), http.MethodPut, "/items", nil, map[string]string{"name": "one"}, nil)
+	if err != nil || status != http.StatusOK || calls != 2 {
+		t.Fatalf("PUT 429 = calls %d status %d error %v; want two calls and HTTP 200", calls, status, err)
+	}
+}
+
 func TestRetrySafety_TransportErrorsRespectMethodSafety(t *testing.T) {
-	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodPut, http.MethodDelete} {
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions} {
 		t.Run(method+" retries with backoff", func(t *testing.T) {
 			var calls int
 			c := newRetrySafetyClient(t, retryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -203,7 +241,7 @@ func TestRetrySafety_TransportErrorsRespectMethodSafety(t *testing.T) {
 		})
 	}
 
-	for _, method := range []string{http.MethodPost, http.MethodPatch} {
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
 		t.Run(method+" does not retry", func(t *testing.T) {
 			var calls int
 			c := newRetrySafetyClient(t, retryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -220,6 +258,23 @@ func TestRetrySafety_TransportErrorsRespectMethodSafety(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("POST with idempotency key does not retry", func(t *testing.T) {
+		var calls int
+		c := newRetrySafetyClient(t, retryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			calls++
+			return nil, errors.New("connection reset")
+		}))
+		c.Config.Headers = map[string]string{"Idempotency-Key": "synthetic-operation"}
+
+		_, _, err := c.Post(context.Background(), "/items", map[string]string{"name": "one"})
+		if err == nil {
+			t.Fatal("Post() error = nil, want transport error")
+		}
+		if calls != 1 {
+			t.Fatalf("POST with idempotency key calls = %d, want 1", calls)
+		}
+	})
 }
 
 func TestRetrySafety_DNSFailureClassification(t *testing.T) {
