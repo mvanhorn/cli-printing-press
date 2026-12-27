@@ -4053,8 +4053,8 @@ func (c *Client) doInternal(ctx context.Context, method, path string, params map
 			req = req.WithContext(attemptCtx)
 		}
 		var closeSingleShot func()
-		if (!canRetryAmbiguousFailure || replayDisallowed) && requestIsTransportReplayable(req) {
-			httpClient, closeSingleShot = disableTransportReplay(httpClient, req)
+		if !replayOptIn && (!canRetryAmbiguousFailure || replayDisallowed) {
+			httpClient, closeSingleShot = disableTransportReplay(httpClient)
 		}
 		resp, err := httpClient.Do(req)
 		if err != nil {
@@ -4443,46 +4443,67 @@ func requestIsTransportReplayable(req *http.Request) bool {
 	return hasKey || hasXKey
 }
 
-// disableTransportReplay prevents Go's net/http.Transport from automatically
-// replaying req inside httpClient.Do after a reused keep-alive connection
-// drops mid-request.
-//
-// For requests with a non-empty body, clearing req.GetBody makes net/http's
-// Request.isReplayable() return false while preserving req.ContentLength (no
-// chunked transfer-encoding) and keep-alive connection reuse. For empty-body
-// requests (req.Body == nil || req.Body == http.NoBody), Request.isReplayable()
-// remains true even with GetBody == nil, so we send over a single-use
-// transport clone with DisableKeepAlives enabled; Go's Transport never replays
-// on a fresh (non-reused) connection, and wire framing stays exact
-// (Content-Length: 0 for POST/PATCH, bodyless for GET).
-func disableTransportReplay(httpClient *http.Client, req *http.Request) (*http.Client, func()) {
-	if req == nil {
-		return httpClient, nil
-	}
-	req.GetBody = nil
-	if req.Body != nil && req.Body != http.NoBody {
-		return httpClient, nil
-	}
+// disableTransportReplay wraps httpClient on a shallow copy so Go's
+// net/http.Transport cannot automatically replay an unsafe request on a reused
+// keep-alive connection, while keeping req.GetBody intact on the outer
+// *http.Request so http.Client can still rebuild the body for allowed 307/308
+// redirects.
+func disableTransportReplay(httpClient *http.Client) (*http.Client, func()) {
 	if httpClient == nil {
 		return nil, nil
 	}
-	var base *http.Transport
-	switch tr := httpClient.Transport.(type) {
-	case *http.Transport:
-		base = tr
-	case nil:
-		base, _ = http.DefaultTransport.(*http.Transport)
-	default:
-		return httpClient, nil
-	}
+	rt := &noTransportReplayRoundTripper{base: httpClient.Transport}
+	wrapped := *httpClient
+	wrapped.Transport = rt
+	return &wrapped, rt.close
+}
+
+type noTransportReplayRoundTripper struct {
+	base       http.RoundTripper
+	singleShot *http.Transport
+}
+
+func (t *noTransportReplayRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := t.base
 	if base == nil {
-		return httpClient, nil
+		base = http.DefaultTransport
 	}
-	cloned := base.Clone()
-	cloned.DisableKeepAlives = true
-	singleShot := *httpClient
-	singleShot.Transport = cloned
-	return &singleShot, cloned.CloseIdleConnections
+	if req == nil {
+		return base.RoundTrip(req)
+	}
+	// Clear GetBody only on a per-hop clone so net/http.Transport sees
+	// isReplayable() == false for non-empty bodies without preventing
+	// http.Client from replaying the body across 307/308 redirects.
+	cloned := req.Clone(req.Context())
+	cloned.GetBody = nil
+	if cloned.Body != nil && cloned.Body != http.NoBody {
+		return base.RoundTrip(cloned)
+	}
+	if !requestIsTransportReplayable(cloned) {
+		return base.RoundTrip(cloned)
+	}
+	// For empty-body requests (Body == nil || Body == http.NoBody),
+	// Request.isReplayable() stays true even with GetBody == nil, so send over
+	// a single-use transport clone with DisableKeepAlives enabled; Go's
+	// Transport never replays on a fresh connection, and wire framing stays
+	// exact (Content-Length: 0 for POST/PATCH, bodyless for GET).
+	if t.singleShot == nil {
+		if tr, ok := base.(*http.Transport); ok && tr != nil {
+			ss := tr.Clone()
+			ss.DisableKeepAlives = true
+			t.singleShot = ss
+		}
+	}
+	if t.singleShot != nil {
+		return t.singleShot.RoundTrip(cloned)
+	}
+	return base.RoundTrip(cloned)
+}
+
+func (t *noTransportReplayRoundTripper) close() {
+	if t != nil && t.singleShot != nil {
+		t.singleShot.CloseIdleConnections()
+	}
 }
 
 func safeEndpointClass(method, path string) string {

@@ -968,6 +968,234 @@ func TestAmbiguousWrite_NoTransportReplayOnReusedKeepAliveConn(t *testing.T) {
 		}
 	})
 }
+
+func TestAmbiguousWrite_Preserves307And308Redirects(t *testing.T) {
+	for _, redirectStatus := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		for _, method := range []string{http.MethodPost, http.MethodPatch} {
+			name := http.StatusText(redirectStatus) + " " + method
+			t.Run("keyed "+name+" delivers full body to redirect target", func(t *testing.T) {
+				var originCalls, targetCalls atomic.Int32
+				var mu sync.Mutex
+				var targetMethod, targetBody, targetKey string
+				var targetContentLength int64
+
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/orders":
+						originCalls.Add(1)
+						_, _ = io.ReadAll(r.Body)
+						w.Header().Set("Location", "/v2/orders")
+						w.WriteHeader(redirectStatus)
+					case "/v2/orders":
+						targetCalls.Add(1)
+						raw, _ := io.ReadAll(r.Body)
+						mu.Lock()
+						targetMethod = r.Method
+						targetBody = string(raw)
+						targetKey = r.Header.Get("Idempotency-Key")
+						targetContentLength = r.ContentLength
+						mu.Unlock()
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusOK)
+						_, _ = w.Write([]byte(` + "`{\"redirected\":true}`" + `))
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer srv.Close()
+
+				c := newHTTPTestClient(t, srv.URL, map[string]string{"Idempotency-Key": "redirect-key-1"})
+				respBody, status, err := c.do(context.Background(), method, "/orders", nil, map[string]string{"amount": "100"}, nil)
+				if err != nil || status != http.StatusOK {
+					t.Fatalf("do(%s) %d redirect = status %d, err %v, body %s; want 200", method, redirectStatus, status, err, string(respBody))
+				}
+				if originCalls.Load() != 1 || targetCalls.Load() != 1 {
+					t.Fatalf("originCalls=%d targetCalls=%d, want 1 and 1", originCalls.Load(), targetCalls.Load())
+				}
+				const wantBody = ` + "`{\"amount\":\"100\"}`" + `
+				mu.Lock()
+				defer mu.Unlock()
+				if targetMethod != method {
+					t.Fatalf("redirect target method = %q, want %q", targetMethod, method)
+				}
+				if targetBody != wantBody {
+					t.Fatalf("redirect target body = %q, want %q", targetBody, wantBody)
+				}
+				if targetContentLength != int64(len(wantBody)) {
+					t.Fatalf("redirect target Content-Length = %d, want %d", targetContentLength, len(wantBody))
+				}
+				if targetKey != "redirect-key-1" {
+					t.Fatalf("redirect target Idempotency-Key = %q, want %q", targetKey, "redirect-key-1")
+				}
+			})
+		}
+
+		t.Run("replay-safe POST "+http.StatusText(redirectStatus)+" follows redirect and retries 503", func(t *testing.T) {
+			var originCalls, targetCalls atomic.Int32
+			var mu sync.Mutex
+			var targetBodies []string
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get(ReplaySafeHeader) != "" {
+					t.Errorf("internal %s header leaked onto the wire", ReplaySafeHeader)
+				}
+				switch r.URL.Path {
+				case "/media/upload":
+					originCalls.Add(1)
+					_, _ = io.ReadAll(r.Body)
+					w.Header().Set("Location", "/v2/media/upload")
+					w.WriteHeader(redirectStatus)
+				case "/v2/media/upload":
+					raw, _ := io.ReadAll(r.Body)
+					mu.Lock()
+					targetBodies = append(targetBodies, string(raw))
+					mu.Unlock()
+					w.Header().Set("Content-Type", "application/json")
+					if targetCalls.Add(1) == 1 {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						_, _ = w.Write([]byte(` + "`{\"error\":\"busy\"}`" + `))
+						return
+					}
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(` + "`{\"uploaded\":true}`" + `))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			c := newHTTPTestClient(t, srv.URL, map[string]string{"Idempotency-Key": "redirect-replay-safe"})
+			_, status, err := c.PostWithHeaders(context.Background(), "/media/upload", map[string]string{"k": "v"}, map[string]string{ReplaySafeHeader: "true"})
+			if err != nil || status != http.StatusOK {
+				t.Fatalf("replay-safe POST %d redirect+503 = status %d, err %v; want 200", redirectStatus, status, err)
+			}
+			if originCalls.Load() != 2 || targetCalls.Load() != 2 {
+				t.Fatalf("originCalls=%d targetCalls=%d, want 2 and 2", originCalls.Load(), targetCalls.Load())
+			}
+			const wantBody = ` + "`{\"k\":\"v\"}`" + `
+			mu.Lock()
+			defer mu.Unlock()
+			for i, b := range targetBodies {
+				if b != wantBody {
+					t.Fatalf("redirect target attempt %d body = %q, want %q", i+1, b, wantBody)
+				}
+			}
+		})
+	}
+
+	t.Run("redirected keyed POST does not transport-replay when target drops reused conn", func(t *testing.T) {
+		var originCalls, targetCalls atomic.Int32
+		var mu sync.Mutex
+		var targetBody string
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/warmup":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(` + "`{\"warm\":true}`" + `))
+			case "/orders":
+				originCalls.Add(1)
+				_, _ = io.ReadAll(r.Body)
+				w.Header().Set("Location", "/v2/orders")
+				w.WriteHeader(http.StatusTemporaryRedirect)
+			case "/v2/orders":
+				targetCalls.Add(1)
+				raw, _ := io.ReadAll(r.Body)
+				mu.Lock()
+				targetBody = string(raw)
+				mu.Unlock()
+				hijackAndClose(w)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c := newHTTPTestClient(t, srv.URL, map[string]string{"Idempotency-Key": "redirect-drop-1"})
+		if _, err := c.Get(context.Background(), "/warmup", nil); err != nil {
+			t.Fatalf("warmup GET failed: %v", err)
+		}
+		_, _, err := c.Post(context.Background(), "/orders", map[string]string{"amount": "100"})
+		if err == nil {
+			t.Fatal("expected transport error when redirect target hijacks reused conn")
+		}
+		if originCalls.Load() != 1 || targetCalls.Load() != 1 {
+			t.Fatalf("originCalls=%d targetCalls=%d, want 1 and 1 (no transport replay on redirect target)", originCalls.Load(), targetCalls.Load())
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if want := ` + "`{\"amount\":\"100\"}`" + `; targetBody != want {
+			t.Fatalf("redirect target body = %q, want %q", targetBody, want)
+		}
+	})
+
+	t.Run("replaced HTTPClient still follows 307 and blocks transport replay", func(t *testing.T) {
+		var originCalls, targetCalls atomic.Int32
+		var mu sync.Mutex
+		var targetBody string
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/warmup":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(` + "`{\"warm\":true}`" + `))
+			case "/orders":
+				originCalls.Add(1)
+				_, _ = io.ReadAll(r.Body)
+				w.Header().Set("Location", "/v2/orders")
+				w.WriteHeader(http.StatusTemporaryRedirect)
+			case "/v2/orders":
+				targetCalls.Add(1)
+				raw, _ := io.ReadAll(r.Body)
+				mu.Lock()
+				targetBody = string(raw)
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(` + "`{\"ok\":true}`" + `))
+			case "/drop":
+				targetCalls.Add(1)
+				_, _ = io.ReadAll(r.Body)
+				hijackAndClose(w)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c := newHTTPTestClient(t, srv.URL, map[string]string{"Idempotency-Key": "custom-client-key"})
+		c.HTTPClient = srv.Client()
+		origTransport := c.HTTPClient.Transport
+
+		if _, err := c.Get(context.Background(), "/warmup", nil); err != nil {
+			t.Fatalf("warmup GET failed: %v", err)
+		}
+		_, status, err := c.Post(context.Background(), "/orders", map[string]string{"amount": "100"})
+		if err != nil || status != http.StatusOK || originCalls.Load() != 1 || targetCalls.Load() != 1 {
+			t.Fatalf("replaced HTTPClient 307 = status %d err %v origin=%d target=%d; want 200, 1, 1", status, err, originCalls.Load(), targetCalls.Load())
+		}
+		mu.Lock()
+		gotBody := targetBody
+		mu.Unlock()
+		if want := ` + "`{\"amount\":\"100\"}`" + `; gotBody != want {
+			t.Fatalf("redirect target body = %q, want %q", gotBody, want)
+		}
+
+		// Warm up again, then verify hijacked reused keep-alive conn is not replayed.
+		if _, err := c.Get(context.Background(), "/warmup", nil); err != nil {
+			t.Fatalf("second warmup GET failed: %v", err)
+		}
+		_, _, err = c.Post(context.Background(), "/drop", map[string]string{"amount": "200"})
+		if err == nil {
+			t.Fatal("expected transport error on hijacked keep-alive conn with replaced HTTPClient")
+		}
+		if got := targetCalls.Load(); got != 2 {
+			t.Fatalf("targetCalls = %d, want 2 (1 redirect target + 1 dropped write without replay)", got)
+		}
+		if c.HTTPClient.Transport != origTransport {
+			t.Fatal("c.HTTPClient.Transport was mutated by doInternal")
+		}
+	})
+}
 `
 	require.NoError(t, os.WriteFile(filepath.Join(outputDir, "internal", "client", "ambiguous_write_test.go"), []byte(runtimeTest), 0o644))
 	runGoCommand(t, outputDir, "test", "./internal/client", "-run", "^TestAmbiguousWrite_", "-count=1")
