@@ -3,6 +3,7 @@ package mcpoverrides
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"testing"
 
@@ -178,8 +179,8 @@ func TestLoadFromDirs_PrecedenceAndFallback(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(second, Filename), []byte(`{"descriptions":{"tags_create":"from second"}}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// Blank dirs are skipped; absent file in first falls through to second.
-	o, err := LoadFromDirs("", "   ", first, second)
+	// Empty dirs are skipped; absent file in first falls through to second.
+	o, err := LoadFromDirs("", first, second)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -205,6 +206,47 @@ func TestLoadFromDirs_PrecedenceAndFallback(t *testing.T) {
 	}
 	if _, err := LoadFromDirs(first, second); err == nil {
 		t.Fatal("expected error for malformed JSON in first dir")
+	}
+}
+
+func TestLoadFromDirs_PreservesSpaceInDirName(t *testing.T) {
+	cases := []struct {
+		name      string
+		spacedRel string
+		skipWin   bool
+	}{
+		{name: "leading space", spacedRel: " client"},
+		{name: "trailing space", spacedRel: "client ", skipWin: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.skipWin && runtime.GOOS == "windows" {
+				t.Skip("Windows strips trailing spaces from directory names")
+			}
+			parent := t.TempDir()
+			trimmedDir := filepath.Join(parent, "client")
+			spacedDir := filepath.Join(parent, tc.spacedRel)
+			if err := os.MkdirAll(trimmedDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(spacedDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(trimmedDir, Filename), []byte(`{"descriptions":{"tags_create":"from trimmed dir"}}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(spacedDir, Filename), []byte(`{"descriptions":{"tags_create":"from spaced dir"}}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			o, err := LoadFromDirs(spacedDir)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := o.Descriptions["tags_create"]; got != "from spaced dir" {
+				t.Fatalf("tags_create = %q, want %q", got, "from spaced dir")
+			}
+		})
 	}
 }
 

@@ -88,3 +88,45 @@ func TestWriteToolsManifest_MalformedMCPDescriptionOverridesReturnsError(t *test
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), mcpoverrides.Filename)
 }
+
+func TestWriteToolsManifest_NonStructuralOverrideClearsGeneratedSource(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, mcpoverrides.Filename), []byte(`{
+  "descriptions": {
+    "tags_create": "Create a workspace tag for organizing resources"
+  }
+}`), 0o644))
+
+	parsed := &spec.APISpec{
+		Name:    "tagapp",
+		BaseURL: "https://api.example.com",
+		Auth:    spec.AuthConfig{Type: "none"},
+		Resources: map[string]spec.Resource{
+			"tags": {
+				Endpoints: map[string]spec.Endpoint{
+					"create": {
+						Method:                 "POST",
+						Path:                   "/tags",
+						Description:            "Create",
+						DescriptionSynthesized: true,
+						Body:                   []spec.Param{{Name: "name", Type: "string", Required: true}},
+						Response:               spec.ResponseDef{Type: "object", Item: "Tag"},
+					},
+				},
+			},
+		},
+	}
+
+	require.NoError(t, WriteToolsManifest(dir, parsed))
+	assert.True(t, parsed.Resources["tags"].Endpoints["create"].DescriptionSynthesized,
+		"caller spec must not be mutated")
+
+	manifest, err := ReadToolsManifest(dir)
+	require.NoError(t, err)
+	require.Len(t, manifest.Tools, 1)
+	assert.Equal(t, "Create a workspace tag for organizing resources. Required: name. Returns the new Tag.", manifest.Tools[0].Description)
+	assert.Empty(t, manifest.Tools[0].DescriptionSource,
+		"non-structural override on a synthesized endpoint must clear description_source=generated")
+}

@@ -307,7 +307,7 @@ func decideBothPresent(rel, pubPath, freshPath, basePath string, pub, fresh decl
 			// print. A still-compiling older copy is stale generated text,
 			// not a hand-edit worth preserving. Drop the marker and the
 			// file is treated as authored again.
-			if isGeneratedInputRefreshPath(rel) && (pubMarker || freshMarker) {
+			if isGeneratedInputRefreshPath(rel) && pubMarker {
 				fc.Verdict = VerdictTemplatedClean
 				return fc
 			}

@@ -3,6 +3,7 @@ package generator
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/mvanhorn/cli-printing-press/v4/internal/mcpoverrides"
@@ -187,4 +188,35 @@ func TestGenerateMCPDescriptionOverrides_MalformedJSONFails(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), mcpoverrides.Filename)
 	assert.NoFileExists(t, filepath.Join(outputDir, "internal", "mcp", "tools.go"))
+}
+
+func TestGenerateMCPDescriptionOverrides_SpaceInOutputDir(t *testing.T) {
+	t.Parallel()
+
+	dirName := "client "
+	if runtime.GOOS == "windows" {
+		dirName = " client"
+	}
+	parent := t.TempDir()
+	trimmedDir := filepath.Join(parent, "client")
+	spacedDir := filepath.Join(parent, dirName)
+	require.NoError(t, os.MkdirAll(trimmedDir, 0o755))
+	require.NoError(t, os.MkdirAll(spacedDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(trimmedDir, mcpoverrides.Filename), []byte(`{
+  "descriptions": {
+    "tags_create": "Wrong override from trimmed sibling directory."
+  }
+}`), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(spacedDir, mcpoverrides.Filename), []byte(`{
+  "descriptions": {
+    "tags_create": "Exact override from spaced output directory. Required: name. Returns the tag."
+  }
+}`), 0o644))
+
+	gen := New(mcpOverrideTestSpec(), spacedDir)
+	require.NoError(t, gen.Generate())
+
+	toolsSrc := readGeneratedFile(t, spacedDir, "internal", "mcp", "tools.go")
+	assert.Contains(t, toolsSrc, "Exact override from spaced output directory. Required: name. Returns the tag.")
+	assert.NotContains(t, toolsSrc, "Wrong override from trimmed sibling directory.")
 }

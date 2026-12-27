@@ -19,7 +19,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 
 	"github.com/mvanhorn/cli-printing-press/v4/internal/naming"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/spec"
@@ -48,13 +47,12 @@ func Load(cliDir string) (Overrides, error) {
 }
 
 // LoadFromDirs returns the overrides from the first candidate directory
-// containing mcp-descriptions.json. Blank directory arguments are skipped
-// so an empty path never falls back to the process working directory.
-// Read or JSON parse errors fail immediately instead of falling through.
+// containing mcp-descriptions.json. Empty directory arguments are skipped
+// without modifying non-empty filesystem paths. Read or JSON parse errors
+// fail immediately instead of falling through.
 func LoadFromDirs(dirs ...string) (Overrides, error) {
 	seen := make(map[string]struct{}, len(dirs))
 	for _, dir := range dirs {
-		dir = strings.TrimSpace(dir)
 		if dir == "" {
 			continue
 		}
