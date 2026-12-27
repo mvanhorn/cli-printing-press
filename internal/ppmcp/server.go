@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -524,6 +525,13 @@ func (s *Server) runVerifiedBinaryMCP(ctx context.Context, app, binPath, cmdName
 			}
 		}
 	}
+	// The child reads everything after "--" as positional, so flags added below
+	// must go before it.
+	var positional []string
+	if i := slices.Index(argv, "--"); i >= 0 {
+		positional = slices.Clone(argv[i:])
+		argv = argv[:i]
+	}
 	if pm, ok := arguments["params"].(map[string]any); ok {
 		keys := make([]string, 0, len(pm))
 		for k := range pm {
@@ -563,6 +571,7 @@ func (s *Server) runVerifiedBinaryMCP(ctx context.Context, app, binPath, cmdName
 	if lim := intArg(arguments, "limit", 0); lim > 0 {
 		argv = append(argv, "--limit", fmt.Sprint(lim))
 	}
+	argv = append(argv, positional...)
 
 	runCtx := ctx
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {

@@ -152,6 +152,19 @@ func TestMCPRunVerifiedBinaryGuardsConfirmationBooleansAndOverflow(t *testing.T)
 	txt := resMap["content"].([]map[string]any)[0]["text"].(string)
 	assert.Contains(t, txt, "--json=false")
 
+	// Flags must land before "--", or the child reads them as positional
+	// arguments and runs the command for real.
+	sepResp := srv.Handle(context.Background(), rpcRequest{
+		JSONRPC: "2.0",
+		ID:      15,
+		Method:  "tools/call",
+		Params:  json.RawMessage(`{"name":"pp_run","arguments":{"app":"demo","command":"items create","args":["--","-name"],"params":{"json":true},"dry_run":true,"limit":5}}`),
+	})
+	sepMap := sepResp.Result.(map[string]any)
+	assert.Nil(t, sepMap["isError"])
+	sepTxt := sepMap["content"].([]map[string]any)[0]["text"].(string)
+	assert.Contains(t, sepTxt, "items create --json=true --dry-run --limit 5 -- -name")
+
 	// 3. Output exceeding 512 KiB budget must return an explicit error.
 	floodResp := srv.Handle(context.Background(), rpcRequest{
 		JSONRPC: "2.0",
