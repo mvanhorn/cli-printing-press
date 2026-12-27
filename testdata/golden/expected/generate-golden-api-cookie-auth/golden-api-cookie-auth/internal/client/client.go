@@ -2438,7 +2438,7 @@ func (c *Client) doInternal(ctx context.Context, method, path string, params map
 				req = req.WithContext(attemptCtx)
 			}
 			var closeSingleShot func()
-			if !replayOptIn && (!canRetryAmbiguousFailure || replayDisallowed) {
+			if !canRetryAmbiguousFailure || replayDisallowed {
 				httpClient, closeSingleShot = disableTransportReplay(httpClient)
 			}
 			resp, err := httpClient.Do(req)

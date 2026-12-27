@@ -967,6 +967,187 @@ func TestAmbiguousWrite_NoTransportReplayOnReusedKeepAliveConn(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("replay-safe keyed POST honors MaxAttempts=1 on dropped keep-alive conn and follows 307/308", func(t *testing.T) {
+		bindMaxAttemptsOne := func(t *testing.T, c *Client) {
+			t.Helper()
+			session, err := platform.PrepareProfileSourceFromConfig(&platform.Profile{
+				SchemaVersion: platform.ProfileSchemaVersion,
+				Name:          "tenant-a",
+				Sources: map[string]platform.SourceProfile{
+					"ambiguous-write-guard": {
+						CredentialRef:       "fixture://Test/Synthetic/token",
+						ExpectedAccountID:   "acct-a",
+						ExpectedOrgName:     "Tenant A",
+						ExpectedStoreID:     "store-a",
+						ExpectedStoreDomain: "tenant-a.example.test",
+						ExpectedPropertyID:  "123",
+						ExpectedBaseURL:     "https://tenant-a.example.test",
+					},
+				},
+			}, "ambiguous-write-guard-pp-cli", "ambiguous-write-guard")
+			if err != nil {
+				t.Fatalf("PrepareProfileSourceFromConfig failed: %v", err)
+			}
+			session.GateOutcome = platform.GateVerified
+			session.CredentialFingerprint = "synthetic-fingerprint"
+			session.ObservedIdentity = map[string]string{"account_id": "acct-a"}
+			if err := c.BindPlatformSession(session); err != nil {
+				t.Fatalf("BindPlatformSession failed: %v", err)
+			}
+			if err := c.SetPlatformEndpointBudget(platform.EndpointBudget{
+				Class:       "*",
+				Steady:      60,
+				Interval:    time.Minute,
+				Burst:       10,
+				MaxAttempts: 1,
+				RetryBudget: time.Minute,
+			}); err != nil {
+				t.Fatalf("SetPlatformEndpointBudget failed: %v", err)
+			}
+		}
+
+		for _, tc := range []struct {
+			name           string
+			body           any
+			wantBody       string
+			wantReusedConn bool
+		}{
+			{
+				name:           "with JSON body",
+				body:           map[string]string{"k": "v"},
+				wantBody:       ` + "`{\"k\":\"v\"}`" + `,
+				wantReusedConn: true,
+			},
+			{
+				name: "with empty body",
+				body: nil,
+			},
+		} {
+			t.Run("drop "+tc.name, func(t *testing.T) {
+				var writeCalls atomic.Int32
+				var mu sync.Mutex
+				var gotBody string
+				var gotContentLength int64
+
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/warmup" {
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write([]byte(` + "`{\"warm\":true}`" + `))
+						return
+					}
+					if r.Header.Get(ReplaySafeHeader) != "" {
+						t.Errorf("internal %s header leaked onto the wire", ReplaySafeHeader)
+					}
+					raw, _ := io.ReadAll(r.Body)
+					mu.Lock()
+					gotBody = string(raw)
+					gotContentLength = r.ContentLength
+					mu.Unlock()
+					writeCalls.Add(1)
+					hijackAndClose(w)
+				}))
+				defer srv.Close()
+
+				c := newHTTPTestClient(t, srv.URL, map[string]string{"Idempotency-Key": "max-attempts-1-drop"})
+				bindMaxAttemptsOne(t, c)
+
+				if _, err := c.Get(context.Background(), "/warmup", nil); err != nil {
+					t.Fatalf("warmup GET failed: %v", err)
+				}
+
+				var sawReused atomic.Bool
+				traceCtx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+					GotConn: func(info httptrace.GotConnInfo) {
+						if info.Reused {
+							sawReused.Store(true)
+						}
+					},
+				})
+
+				_, _, err := c.PostWithHeaders(traceCtx, "/media/upload", tc.body, map[string]string{ReplaySafeHeader: "true"})
+				if err == nil {
+					t.Fatal("expected transport error on hijacked keep-alive connection with MaxAttempts=1")
+				}
+				if got := writeCalls.Load(); got != 1 {
+					t.Fatalf("replay-safe keyed POST with MaxAttempts=1 received %d times on dropped keep-alive conn, want exactly 1 (no hidden transport replay)", got)
+				}
+				if tc.wantReusedConn && !sawReused.Load() {
+					t.Fatal("replay-safe keyed POST did not reuse the warmed keep-alive connection")
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				if gotBody != tc.wantBody {
+					t.Fatalf("body = %q, want %q", gotBody, tc.wantBody)
+				}
+				if wantLen := int64(len(tc.wantBody)); gotContentLength != wantLen {
+					t.Fatalf("Content-Length = %d, want %d", gotContentLength, wantLen)
+				}
+			})
+		}
+
+		for _, redirectStatus := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+			t.Run("follows "+http.StatusText(redirectStatus), func(t *testing.T) {
+				var originCalls, targetCalls atomic.Int32
+				var mu sync.Mutex
+				var targetMethod, targetBody, targetKey string
+				var targetContentLength int64
+
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Header.Get(ReplaySafeHeader) != "" {
+						t.Errorf("internal %s header leaked onto the wire", ReplaySafeHeader)
+					}
+					switch r.URL.Path {
+					case "/media/upload":
+						originCalls.Add(1)
+						_, _ = io.ReadAll(r.Body)
+						w.Header().Set("Location", "/v2/media/upload")
+						w.WriteHeader(redirectStatus)
+					case "/v2/media/upload":
+						targetCalls.Add(1)
+						raw, _ := io.ReadAll(r.Body)
+						mu.Lock()
+						targetMethod = r.Method
+						targetBody = string(raw)
+						targetKey = r.Header.Get("Idempotency-Key")
+						targetContentLength = r.ContentLength
+						mu.Unlock()
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write([]byte(` + "`{\"uploaded\":true}`" + `))
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer srv.Close()
+
+				c := newHTTPTestClient(t, srv.URL, map[string]string{"Idempotency-Key": "max-attempts-1-redirect"})
+				bindMaxAttemptsOne(t, c)
+
+				_, status, err := c.PostWithHeaders(context.Background(), "/media/upload", map[string]string{"k": "v"}, map[string]string{ReplaySafeHeader: "true"})
+				if err != nil || status != http.StatusOK {
+					t.Fatalf("replay-safe keyed POST %d redirect with MaxAttempts=1 = status %d, err %v; want 200", redirectStatus, status, err)
+				}
+				if originCalls.Load() != 1 || targetCalls.Load() != 1 {
+					t.Fatalf("originCalls=%d targetCalls=%d, want 1 and 1", originCalls.Load(), targetCalls.Load())
+				}
+				const wantBody = ` + "`{\"k\":\"v\"}`" + `
+				mu.Lock()
+				defer mu.Unlock()
+				if targetMethod != http.MethodPost {
+					t.Fatalf("redirect target method = %q, want POST", targetMethod)
+				}
+				if targetBody != wantBody {
+					t.Fatalf("redirect target body = %q, want %q", targetBody, wantBody)
+				}
+				if targetContentLength != int64(len(wantBody)) {
+					t.Fatalf("redirect target Content-Length = %d, want %d", targetContentLength, len(wantBody))
+				}
+				if targetKey != "max-attempts-1-redirect" {
+					t.Fatalf("redirect target Idempotency-Key = %q, want %q", targetKey, "max-attempts-1-redirect")
+				}
+			})
+		}
+	})
 }
 
 func TestAmbiguousWrite_Preserves307And308Redirects(t *testing.T) {
