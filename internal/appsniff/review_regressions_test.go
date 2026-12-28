@@ -268,10 +268,11 @@ func TestReconcileConfirmsStaticGRPCEndpoint(t *testing.T) {
 		PrimaryBaseURL: origin,
 		GRPCEndpoints: []Endpoint{
 			{Method: "POST", Path: "/pb.api.v1.RideService/Get", Host: "api.example-grpc.test", BaseURL: origin, Protocol: ProtocolGRPC, Source: "dex", Confidence: ConfidenceMedium},
+			{Method: "POST", Path: "/pb.api.v1.RideService/Unseen", Host: "api.example-grpc.test", BaseURL: origin, Protocol: ProtocolGRPC, Source: "dex", Confidence: ConfidenceMedium},
 		},
 	}
 	require.NoError(t, ReconcileWithHAR(res, harPath, Options{}))
-	require.Len(t, res.GRPCEndpoints, 2)
+	require.Len(t, res.GRPCEndpoints, 3)
 	states := map[string]Endpoint{}
 	for _, ep := range res.GRPCEndpoints {
 		states[ep.Path] = ep
@@ -283,4 +284,5 @@ func TestReconcileConfirmsStaticGRPCEndpoint(t *testing.T) {
 	assert.Equal(t, ReconcileObservedOnly, states["/pb.api.v1.RideService/New"].ReconcileState)
 	assert.Equal(t, 1, res.Reconciliation.Confirmed)
 	assert.Equal(t, 1, res.Reconciliation.ObservedOnly)
+	assert.Equal(t, 1, res.Reconciliation.StaticOnly)
 }

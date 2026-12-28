@@ -176,9 +176,11 @@ func ReconcileWithHAR(res *DiscoveryResult, harPath string, opts Options) error 
 	ApplyResultFilters(res, opts)
 
 	staticOnly := 0
-	for _, ep := range res.Endpoints {
-		if ep.ReconcileState == ReconcileStaticOnly {
-			staticOnly++
+	for _, eps := range [][]Endpoint{res.Endpoints, res.GRPCEndpoints} {
+		for _, ep := range eps {
+			if ep.ReconcileState == ReconcileStaticOnly {
+				staticOnly++
+			}
 		}
 	}
 
