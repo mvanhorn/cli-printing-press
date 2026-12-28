@@ -151,6 +151,41 @@ func TestRestoreDescriptions_UndoesApply(t *testing.T) {
 	}
 }
 
+func TestRestoreDescriptions_KeepsCollidingToolNamesDistinct(t *testing.T) {
+	if ToolName("foo", "", "bar_baz") != ToolName("foo", "bar", "baz") {
+		t.Fatalf("fixture tool names diverged: %q vs %q", ToolName("foo", "", "bar_baz"), ToolName("foo", "bar", "baz"))
+	}
+	parsed := &spec.APISpec{
+		Resources: map[string]spec.Resource{
+			"foo": {
+				Endpoints: map[string]spec.Endpoint{
+					"bar":     {Description: "Get bar"},
+					"bar_baz": {Description: "Top-level bar baz"},
+				},
+				SubResources: map[string]spec.Resource{
+					"bar": {
+						Endpoints: map[string]spec.Endpoint{
+							"baz": {Description: "Sub-resource baz"},
+						},
+					},
+				},
+			},
+		},
+	}
+	snap := SnapshotDescriptions(parsed)
+	o := Overrides{Descriptions: map[string]string{
+		"unrelated_tool": "does not match",
+	}}
+	o.Apply(parsed)
+	RestoreDescriptions(parsed, snap)
+	if got := parsed.Resources["foo"].Endpoints["bar_baz"].Description; got != "Top-level bar baz" {
+		t.Errorf("top-level bar_baz description = %q, want original", got)
+	}
+	if got := parsed.Resources["foo"].SubResources["bar"].Endpoints["baz"].Description; got != "Sub-resource baz" {
+		t.Errorf("sub-resource baz description = %q, want original", got)
+	}
+}
+
 func TestApply_TopLevelEndpoint(t *testing.T) {
 	parsed := &spec.APISpec{
 		Resources: map[string]spec.Resource{

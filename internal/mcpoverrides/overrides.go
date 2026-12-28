@@ -134,41 +134,53 @@ func (o Overrides) Apply(parsed *spec.APISpec) []string {
 	return unmatched
 }
 
-// SnapshotDescriptions copies endpoint descriptions keyed by MCP tool name.
-// Generate uses this so Apply can feed the MCP surface without leaving
-// override text on the spec that multi-spec generate later archives.
-func SnapshotDescriptions(parsed *spec.APISpec) map[string]string {
+// descriptionSnapshotKey identifies one endpoint by its original spec names.
+// MCP tool names are not unique: foo.bar_baz and foo.bar.baz both become
+// foo_bar_baz, so restore cannot key off ToolName.
+type descriptionSnapshotKey struct {
+	resource string
+	sub      string
+	endpoint string
+}
+
+type DescriptionSnapshot map[descriptionSnapshotKey]string
+
+// SnapshotDescriptions copies endpoint descriptions keyed by the original
+// resource, sub-resource, and endpoint names. Generate uses this so Apply
+// can feed the MCP surface without leaving override text on the spec that
+// multi-spec generate later archives.
+func SnapshotDescriptions(parsed *spec.APISpec) DescriptionSnapshot {
 	if parsed == nil {
 		return nil
 	}
-	snap := make(map[string]string)
+	snap := make(DescriptionSnapshot)
 	for rName, resource := range parsed.Resources {
 		for eName, endpoint := range resource.Endpoints {
-			snap[ToolName(rName, "", eName)] = endpoint.Description
+			snap[descriptionSnapshotKey{resource: rName, endpoint: eName}] = endpoint.Description
 		}
 		for subName, sub := range resource.SubResources {
 			for eName, endpoint := range sub.Endpoints {
-				snap[ToolName(rName, subName, eName)] = endpoint.Description
+				snap[descriptionSnapshotKey{resource: rName, sub: subName, endpoint: eName}] = endpoint.Description
 			}
 		}
 	}
 	return snap
 }
 
-func RestoreDescriptions(parsed *spec.APISpec, snap map[string]string) {
+func RestoreDescriptions(parsed *spec.APISpec, snap DescriptionSnapshot) {
 	if parsed == nil || len(snap) == 0 {
 		return
 	}
 	for rName, resource := range parsed.Resources {
 		for eName, endpoint := range resource.Endpoints {
-			if desc, ok := snap[ToolName(rName, "", eName)]; ok {
+			if desc, ok := snap[descriptionSnapshotKey{resource: rName, endpoint: eName}]; ok {
 				endpoint.Description = desc
 				resource.Endpoints[eName] = endpoint
 			}
 		}
 		for subName, sub := range resource.SubResources {
 			for eName, endpoint := range sub.Endpoints {
-				if desc, ok := snap[ToolName(rName, subName, eName)]; ok {
+				if desc, ok := snap[descriptionSnapshotKey{resource: rName, sub: subName, endpoint: eName}]; ok {
 					endpoint.Description = desc
 					sub.Endpoints[eName] = endpoint
 				}

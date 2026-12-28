@@ -851,7 +851,7 @@ func runGenerateProject(apiSpec *spec.APISpec, absOut string, opts generateProje
 	if err := gen.Generate(); err != nil {
 		return generateProjectResult{}, &ExitError{Code: ExitGenerationError, Err: fmt.Errorf("generating project: %w", err)}
 	}
-	var savedDescriptions map[string]string
+	var savedDescriptions mcpoverrides.DescriptionSnapshot
 	if len(overrides.Descriptions) > 0 {
 		savedDescriptions = mcpoverrides.SnapshotDescriptions(apiSpec)
 	}
