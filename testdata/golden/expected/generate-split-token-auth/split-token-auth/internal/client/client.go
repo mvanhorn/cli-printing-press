@@ -419,6 +419,39 @@ func StreamingHTTPClient(base *http.Client, headerTimeout time.Duration) *http.C
 	return &clone
 }
 
+// Go's Transport resends a request on a reused connection when the request
+// looks idempotent, including a POST that carries Idempotency-Key. That
+// resend happens inside Do, before this client's retry loop sees the error.
+// Requests that must not replay after an ambiguous failure are sent through
+// a copy whose transport hides that replayability. The original request
+// keeps GetBody so a redirect can still rewind the body.
+type noAmbiguousReplayTransport struct {
+	base http.RoundTripper
+}
+
+func (t noAmbiguousReplayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	if clone.Body == nil || clone.Body == http.NoBody {
+		clone.Body = io.NopCloser(bytes.NewReader(nil))
+		clone.ContentLength = 0
+	}
+	clone.GetBody = nil
+	return t.base.RoundTrip(clone)
+}
+
+func clientWithoutAmbiguousTransportReplay(base *http.Client) *http.Client {
+	if base == nil {
+		base = http.DefaultClient
+	}
+	clone := *base
+	rt := clone.Transport
+	if rt == nil {
+		rt = http.DefaultTransport
+	}
+	clone.Transport = noAmbiguousReplayTransport{base: rt}
+	return &clone
+}
+
 // RateLimitAuto is the default --rate-limit value: a negative sentinel meaning
 // "auto" — pace by the server's advertised budget (X-Ratelimit-* headers), with
 // an adaptive 429-probe fallback for header-less servers, and NO manual ceiling.
@@ -2643,6 +2676,9 @@ func (c *Client) doInternal(ctx context.Context, method, path string, params map
 			attemptCtx, cancel := context.WithCancel(req.Context())
 			cancelAttempt = cancel
 			req = req.WithContext(attemptCtx)
+		}
+		if !canRetryAmbiguousFailure || replaySafeOptOut {
+			httpClient = clientWithoutAmbiguousTransportReplay(httpClient)
 		}
 		resp, err := httpClient.Do(req)
 		if err != nil {
