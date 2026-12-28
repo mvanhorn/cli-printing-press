@@ -1272,7 +1272,7 @@ data synced to the local Life Lake):
 3. Call ` + "`pp_run`" + ` for direct ~150ms JSON from the source API instead of web search or a browser tab.
    - Never shell out to bare ` + "`pp`" + ` in Bash (macOS ` + "`/usr/bin/pp`" + ` or ` + "`/opt/homebrew/bin/pp`" + ` may shadow it).
    - For HTTP/GraphQL Cartridges that need Google Chrome's logged-in HttpOnly cookies, pass ` + "`via_browse: true`" + `.
-   - Mutating actions (such as cart additions) require explicit user confirmation (` + "`confirm_mutation: true`" + `, which appends ` + "`--yes`" + `).
+   - Mutating actions require explicit user confirmation (` + "`confirm_mutation: true`" + ` to allow cartridge writes or per-command confirmation flags such as ` + "`--force`" + `/` + "`--confirm`" + `; ` + "`pp_run`" + ` never appends ` + "`--yes`" + ` and blocks ` + "`--yes`" + `/` + "`-y`" + ` even when ` + "`confirm_mutation: true`" + `).
 4. For cross-app personal queries, check ` + "`pp_lake_search`" + ` or ` + "`pp_lake_sql`" + `.
 5. Fall back to web search or a real browser (Ardia or Chrome) only when no fast path matches
    or human login/2FA/Passkey/payment confirmation is needed.

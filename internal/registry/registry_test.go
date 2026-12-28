@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -41,10 +42,12 @@ func TestRouteMatchesBuiltinCatalogAndFallback(t *testing.T) {
 		SchemaVersion: 2,
 		Entries: []Entry{
 			{
-				Name:        "instacart",
-				Category:    "commerce",
-				Description: "Instacart GraphQL CLI",
-				Homepage:    "https://www.instacart.com",
+				Name:         "instacart",
+				Category:     "commerce",
+				Description:  "Instacart GraphQL CLI",
+				Homepage:     "https://www.instacart.com",
+				Capabilities: []string{CapabilityShoppingCart},
+				Retailers:    []string{"costco"},
 			},
 			{
 				Name:        "costco",
@@ -135,7 +138,7 @@ func TestRouteMatchesBuiltinCatalogAndFallback(t *testing.T) {
 	skillDir := filepath.Join(ppHome, "skills", "pp-instacart")
 	require.NoError(t, os.MkdirAll(skillDir, 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(
-		"```bash\ninstacart auth login\ninstacart add costco \"2% milk\" \\\n  --yes --json # add\ninstacart cart show costco --json\n```\n",
+		"```bash\ninstacart auth login\ninstacart add costco \"2% milk\" \\\n  --dry-run --json # add\ninstacart delete old --yes --json\ninstacart cart show costco --json\n```\n",
 	), 0o600))
 
 	milkRoute, err := client.Route(context.Background(), "Can you add 2% milk to Costco?")
@@ -145,7 +148,7 @@ func TestRouteMatchesBuiltinCatalogAndFallback(t *testing.T) {
 	assert.True(t, milkRoute.Installed)
 	assert.Contains(t, milkRoute.Alternatives, "costco")
 	assert.Equal(t, []string{
-		`instacart add costco "2% milk" --yes --json`,
+		`instacart add costco "2% milk" --dry-run --json`,
 		`instacart cart show costco --json`,
 	}, milkRoute.Examples)
 
@@ -456,4 +459,170 @@ func TestConcurrentInstallsOfSameAppDoNotCollide(t *testing.T) {
 	leftovers, err := filepath.Glob(filepath.Join(filepath.Dir(binPath), "*.tmp"))
 	require.NoError(t, err)
 	assert.Empty(t, leftovers)
+}
+
+func TestLoadCachedOnlyFallsBackToLocalRepoPath(t *testing.T) {
+	tmp := t.TempDir()
+	localPath := filepath.Join(tmp, "local-registry.json")
+	cachePath := filepath.Join(tmp, "cache-registry.json")
+
+	localCat := Catalog{SchemaVersion: 2, Entries: []Entry{{Name: "local-only"}}}
+	localRaw, err := json.Marshal(localCat)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(localPath, localRaw, 0o600))
+
+	// Missing cache file falls back to LocalRepoPath without network.
+	c := &Client{
+		CachePath:     filepath.Join(tmp, "missing.json"),
+		LocalRepoPath: localPath,
+	}
+	got, err := c.LoadCachedOnly()
+	require.NoError(t, err)
+	require.Len(t, got.Entries, 1)
+	assert.Equal(t, "local-only", got.Entries[0].Name)
+
+	// CachePath takes precedence over LocalRepoPath when both exist.
+	cacheCat := Catalog{SchemaVersion: 2, Entries: []Entry{{Name: "from-cache"}}}
+	cacheRaw, err := json.Marshal(cacheCat)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(cachePath, cacheRaw, 0o600))
+	c.CachePath = cachePath
+	got, err = c.LoadCachedOnly()
+	require.NoError(t, err)
+	require.Len(t, got.Entries, 1)
+	assert.Equal(t, "from-cache", got.Entries[0].Name)
+
+	// Missing both paths returns os.ErrNotExist.
+	empty := &Client{
+		CachePath:     filepath.Join(tmp, "nope-cache.json"),
+		LocalRepoPath: filepath.Join(tmp, "nope-local.json"),
+	}
+	_, err = empty.LoadCachedOnly()
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestRouteCapabilityMetadataDrivesShoppingRouting(t *testing.T) {
+	isolatePP(t)
+
+	cat := Catalog{
+		SchemaVersion: 2,
+		Entries: []Entry{
+			{
+				Name:         "acme-grocer",
+				Category:     "commerce",
+				Description:  "Multi-store grocery cart CLI",
+				Homepage:     "https://acme-grocer.example",
+				SearchTerms:  []string{"pantry", "grocery"},
+				Capabilities: []string{CapabilityShoppingCart},
+				Retailers:    []string{"corner-mart", "fresh-foods"},
+			},
+			{
+				Name:        "corner-mart",
+				Category:    "commerce",
+				Description: "Corner Mart receipt history CLI",
+				Homepage:    "https://corner-mart.example",
+			},
+			{
+				Name:        "tracker",
+				Category:    "productivity",
+				Description: "Issue tracker CLI",
+				Homepage:    "https://tracker.example",
+			},
+		},
+	}
+	catPath := filepath.Join(t.TempDir(), "registry.json")
+	raw, err := json.Marshal(cat)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(catPath, raw, 0o600))
+
+	client := &Client{CachePath: catPath}
+
+	// 1. Retailer relationship + shopping capability routes to acme-grocer with corner-mart as alternative.
+	dec, err := client.Route(context.Background(), "add oat milk to corner-mart")
+	require.NoError(t, err)
+	assert.True(t, dec.Matched)
+	assert.Equal(t, "acme-grocer", dec.App)
+	assert.Equal(t, []string{"corner-mart"}, dec.Alternatives)
+
+	// 2. Hyphenated retailer slug matches spaced natural-language phrase.
+	dec, err = client.Route(context.Background(), "restock apples at fresh foods")
+	require.NoError(t, err)
+	assert.True(t, dec.Matched)
+	assert.Equal(t, "acme-grocer", dec.App)
+
+	// 3. Generic grocery/search-term shopping action routes without naming a retailer.
+	dec, err = client.Route(context.Background(), "buy groceries for dinner")
+	require.NoError(t, err)
+	assert.True(t, dec.Matched)
+	assert.Equal(t, "acme-grocer", dec.App)
+
+	// 4. Non-cart query for the retailer still routes to the retailer CLI.
+	dec, err = client.Route(context.Background(), "show my corner-mart grocery receipts")
+	require.NoError(t, err)
+	assert.True(t, dec.Matched)
+	assert.Equal(t, "corner-mart", dec.App)
+
+	// 5. Unrelated app named alongside a shopping verb/topic is not hijacked.
+	dec, err = client.Route(context.Background(), "add grocery tag to tracker")
+	require.NoError(t, err)
+	assert.True(t, dec.Matched)
+	assert.Equal(t, "tracker", dec.App)
+
+	// 6. Without capability metadata in the catalog, no hardcoded app routing occurs.
+	noCapCat := Catalog{
+		SchemaVersion: 2,
+		Entries: []Entry{
+			{Name: "acme-grocer", Category: "commerce"},
+			{Name: "corner-mart", Category: "commerce"},
+		},
+	}
+	noCapPath := filepath.Join(t.TempDir(), "nocap.json")
+	noCapRaw, err := json.Marshal(noCapCat)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(noCapPath, noCapRaw, 0o600))
+	noCapClient := &Client{CachePath: noCapPath}
+
+	dec, err = noCapClient.Route(context.Background(), "add oat milk to corner-mart")
+	require.NoError(t, err)
+	assert.True(t, dec.Matched)
+	assert.Equal(t, "corner-mart", dec.App)
+}
+
+func TestExtractSkillExamplesRespectsQuotesEscapesAndSkipsYes(t *testing.T) {
+	isolatePP(t)
+
+	ppHome, err := cartridge.HomeDir()
+	require.NoError(t, err)
+	skillDir := filepath.Join(ppHome, "skills", "pp-demo")
+	require.NoError(t, os.MkdirAll(skillDir, 0o700))
+
+	skill := strings.Join([]string{
+		"```bash",
+		`demo search "issue #123" --json`,
+		`demo filter "a | b" --json | jq .`,
+		`demo show 'item #42 | raw' # trailing comment`,
+		`demo path 'dir\' # single-quote backslash is literal`,
+		`demo find "say \"hi #1\"" --json # trailing comment`,
+		`demo tag \#123 \|pipe --json # escaped operators`,
+		`demo note foo\ #123 --json # escaped space before hash`,
+		`demo remove 1 --yes`,
+		`demo purge 2 --yes=true`,
+		`demo drop 3 -y`,
+		`demo nuke 4 -fy`,
+		`demo confirm 5 -- --yes`,
+		"```",
+	}, "\n") + "\n"
+	require.NoError(t, os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(skill), 0o600))
+
+	got := ExtractSkillExamples("demo", 20)
+	assert.Equal(t, []string{
+		`demo search "issue #123" --json`,
+		`demo filter "a | b" --json`,
+		`demo show 'item #42 | raw'`,
+		`demo path 'dir\'`,
+		`demo find "say \"hi #1\"" --json`,
+		`demo tag \#123 \|pipe --json`,
+		`demo note foo\ #123 --json`,
+		`demo confirm 5 -- --yes`,
+	}, got)
 }

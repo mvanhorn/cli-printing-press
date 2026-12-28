@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -459,4 +460,46 @@ func TestEntryMayUseCookiesRequiresMCPMetadataAndCookieEnvVar(t *testing.T) {
 			assert.Equal(t, tc.want, entryMayUseCookies(tc.entry))
 		})
 	}
+}
+
+func TestWriteDefaultPPSkillMatchesMCPConfirmationAndOmitsYesExamples(t *testing.T) {
+	tmp := isolateHome(t)
+	binDir := filepath.Join(tmp, ".pp", "bin")
+	require.NoError(t, os.MkdirAll(binDir, 0o700))
+
+	binSuffix := "-pp-cli"
+	if runtime.GOOS == "windows" {
+		binSuffix += ".exe"
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "mixedapp"+binSuffix), []byte("#!/bin/sh\n"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "yesonly"+binSuffix), []byte("#!/bin/sh\n"), 0o755))
+
+	mixedSkillDir := filepath.Join(tmp, ".pp", "skills", "pp-mixedapp")
+	require.NoError(t, os.MkdirAll(mixedSkillDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(mixedSkillDir, "SKILL.md"), []byte(
+		"```bash\nmixedapp delete 1 --yes\nmixedapp add item --dry-run --json\nmixedapp purge 2 -y\n```\n",
+	), 0o600))
+
+	yesOnlySkillDir := filepath.Join(tmp, ".pp", "skills", "pp-yesonly")
+	require.NoError(t, os.MkdirAll(yesOnlySkillDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(yesOnlySkillDir, "SKILL.md"), []byte(
+		"```bash\nyesonly wipe --yes --json\n```\n",
+	), 0o600))
+
+	outSkill := filepath.Join(tmp, "printing-press-pp", "SKILL.md")
+	require.NoError(t, writeDefaultPPSkill(outSkill))
+	rawSkill, err := os.ReadFile(outSkill)
+	require.NoError(t, err)
+	text := string(rawSkill)
+
+	assert.NotContains(t, text, "which appends `--yes`")
+	assert.Contains(t, text, "never appends `--yes`")
+	assert.Contains(t, text, "blocks `--yes`/`-y`")
+
+	_, cheatSheet, found := strings.Cut(text, "## Installed Apps Cheat Sheet")
+	require.True(t, found, "expected Installed Apps Cheat Sheet section")
+	assert.Contains(t, cheatSheet, "`mixedapp add item --dry-run --json`")
+	assert.NotContains(t, cheatSheet, "--yes")
+	assert.NotContains(t, cheatSheet, "purge 2 -y")
+	assert.Contains(t, cheatSheet, `- `+"`yesonly`"+`: call `+"`pp_run`"+` with `+"`{\"app\": \"yesonly\", \"command\": \"--help\"}`")
 }

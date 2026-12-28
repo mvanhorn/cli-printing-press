@@ -29,6 +29,8 @@ const (
 	maxBinaryOutputBytes = 512 * 1024
 )
 
+var resolveCookieEnvVars = sessionbridge.ResolveCookieEnvVars
+
 // Server exposes all 616+ Printing Press apps and the local Life Lake through
 // exactly 5 lean progressive-discovery MCP tools (~650 tokens total).
 type Server struct {
@@ -583,7 +585,7 @@ func (s *Server) runVerifiedBinaryMCP(ctx context.Context, app, binPath, cmdName
 
 	env := os.Environ()
 	if entry != nil && entry.Homepage != "" && entry.MCP != nil {
-		extra := sessionbridge.ResolveCookieEnvVars(runCtx, sessionbridge.CookieEnvOptions{
+		extra := resolveCookieEnvVars(runCtx, sessionbridge.CookieEnvOptions{
 			Homepage:    entry.Homepage,
 			AuthType:    entry.MCP.AuthType,
 			EnvVarNames: entry.MCP.EnvVars,
@@ -648,6 +650,9 @@ func (s *Server) runVerifiedBinaryMCP(ctx context.Context, app, binPath, cmdName
 }
 
 func lookupCachedCatalogEntry(reg *registry.Client, app string) *registry.Entry {
+	if reg == nil {
+		return nil
+	}
 	cat, err := reg.LoadCachedOnly()
 	if err != nil || cat == nil {
 		return nil
