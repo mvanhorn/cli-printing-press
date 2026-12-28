@@ -83,6 +83,42 @@ func TestResolveCookieEnvVarsSkipsMetaAndCapsLiveTimeout(t *testing.T) {
 	assert.Equal(t, []string{"TEST_APP_COOKIES=sid=stale123"}, got)
 }
 
+func TestResolveCookieEnvVarsAuthTypes(t *testing.T) {
+	t.Setenv("TEST_APP_COOKIES", "")
+
+	for authType, want := range map[string][]string{
+		"cookie":         {"TEST_APP_COOKIES=sid=saved"},
+		"browser_cookie": {"TEST_APP_COOKIES=sid=saved"},
+		"session":        {"TEST_APP_COOKIES=sid=saved"},
+		"composed":       {"TEST_APP_COOKIES=sid=saved"},
+		" Composed ":     {"TEST_APP_COOKIES=sid=saved"},
+		"api_key":        nil,
+		"":               nil,
+	} {
+		t.Run(authType, func(t *testing.T) {
+			got := ResolveCookieEnvVars(context.Background(), CookieEnvOptions{
+				Homepage:    "https://www.example.com",
+				AuthType:    authType,
+				EnvVarNames: []string{"TEST_APP_COOKIES"},
+				ChildArgs:   []string{"search", "milk"},
+				LoadState: func(string) (*pressauth.State, error) {
+					return &pressauth.State{
+						Domain:     "example.com",
+						CapturedAt: time.Now().UTC(),
+						Cookies:    map[string]string{"sid": "saved"},
+					}, nil
+				},
+				SaveState: func(*pressauth.State) error { return nil },
+				ResolveLive: func(context.Context, string) (string, map[string]string, error) {
+					t.Fatal("a fresh snapshot needs no live lookup")
+					return "", nil, nil
+				},
+			})
+			assert.Equal(t, want, got)
+		})
+	}
+}
+
 func TestIsDryRunArgs(t *testing.T) {
 	assert.True(t, IsDryRunArgs([]string{"orders", "--dry-run"}))
 	assert.True(t, IsDryRunArgs([]string{"orders", "--dry-run=true", "--limit", "3"}))

@@ -103,7 +103,9 @@ func ResolveCookieEnvVars(ctx context.Context, opts CookieEnvOptions) []string {
 		return nil
 	}
 	authType := strings.ToLower(strings.TrimSpace(opts.AuthType))
-	if authType != "cookie" && authType != "browser_cookie" && authType != "session" {
+	switch authType {
+	case "cookie", "browser_cookie", "session", "composed":
+	default:
 		return nil
 	}
 	var missingEnvNames []string
