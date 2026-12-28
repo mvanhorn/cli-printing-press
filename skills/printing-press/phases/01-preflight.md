@@ -546,8 +546,10 @@ if [ "$_browser_use_missing" = "true" ] || [ "$_agent_browser_missing" = "true" 
 fi
 
 # --- Codex mode detection (must run as part of setup, not a separate step) ---
-# Codex mode: opt-in only. User must pass "codex" or "--codex" to enable.
-if echo "$ARGUMENTS" | grep -qiE '(^| )(--?codex|codex)( |$)'; then
+# Codex mode: opt-in only. User must pass "--codex" anywhere, or "codex" as the
+# first or last word. A briefing that mentions codex mid-sentence does not opt in.
+if printf '%s\n' "$ARGUMENTS" | tr '\n\t' '  ' \
+  | grep -qiE '(^| )--?codex( |$)|^ *codex( |$)|(^| )codex *$'; then
   CODEX_MODE=true
 else
   CODEX_MODE=false

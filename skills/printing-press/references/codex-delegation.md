@@ -4,7 +4,8 @@
 > Read it when `CODEX_MODE` is true to delegate code-writing and bug-fix tasks to Codex CLI.
 
 Codex mode is opt-in: [preflight](../phases/01-preflight.md) sets `CODEX_MODE` from
-the invocation arguments (`codex` or `--codex`, e.g. `/printing-press Discord codex`)
+the invocation arguments (`--codex` anywhere, or `codex` as the first or last word,
+e.g. `/printing-press Discord codex`; a briefing that mentions codex mid-sentence does not opt in)
 and clears it when the Codex CLI is missing or the run is already inside a Codex
 sandbox. It moves pure code-writing off Claude and leaves judgment on it.
 
