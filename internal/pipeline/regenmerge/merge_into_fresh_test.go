@@ -1148,6 +1148,67 @@ func guardAgainstErrorEnvelope(body []byte) bool { return len(body) > 0 && body[
 	assert.NoError(t, statErr, "the novel helper must survive; the dropped call site is the lie")
 }
 
+func TestClassifyWarnsWhenFreshReemitsRemovedFile(t *testing.T) {
+	t.Parallel()
+
+	snap, fresh := makeMergeFixture(t)
+	rel := filepath.Join("internal", "cli", "import.go")
+	require.NoError(t, os.MkdirAll(filepath.Join(fresh, "internal", "cli"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(fresh, rel), []byte("package cli\n"), 0o644))
+	require.NoError(t, pipeline.EnsurePatchesDir(snap))
+	require.NoError(t, os.WriteFile(filepath.Join(snap, pipeline.PatchesDirName, "drop-import.json"), []byte(`{
+  "schema_version": 2,
+  "id": "drop-import",
+  "removed_files": ["internal/cli/import.go"]
+}
+`), 0o644))
+
+	report, err := Classify(snap, fresh, Options{Force: true})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"internal/cli/import.go"}, report.ReemittedRemovedFiles)
+
+	err = MergeIntoFreshTree(snap, fresh, report, Options{Force: true})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `patch "drop-import"`)
+	assert.Contains(t, err.Error(), `recorded removed file "internal/cli/import.go" still exists`)
+}
+
+func TestClassifyOmitsRemovedFileWarningWhenFileStaysAbsent(t *testing.T) {
+	t.Parallel()
+
+	snap, fresh := makeMergeFixture(t)
+	require.NoError(t, pipeline.EnsurePatchesDir(snap))
+	record := []byte(`{
+  "schema_version": 2,
+  "id": "drop-import",
+  "removed_files": ["internal/cli/import.go"]
+}
+`)
+	require.NoError(t, os.WriteFile(filepath.Join(snap, pipeline.PatchesDirName, "drop-import.json"), record, 0o644))
+
+	report, err := Classify(snap, fresh, Options{Force: true})
+	require.NoError(t, err)
+	assert.Empty(t, report.ReemittedRemovedFiles)
+
+	require.NoError(t, MergeIntoFreshTree(snap, fresh, report, Options{Force: true}))
+	got, err := os.ReadFile(filepath.Join(fresh, pipeline.PatchesDirName, "drop-import.json"))
+	require.NoError(t, err)
+	assert.Equal(t, record, got)
+}
+
+func TestClassifyMalformedPatchRecordFails(t *testing.T) {
+	t.Parallel()
+
+	snap, fresh := makeMergeFixture(t)
+	require.NoError(t, pipeline.EnsurePatchesDir(snap))
+	require.NoError(t, os.WriteFile(filepath.Join(snap, pipeline.PatchesDirName, "broken.json"), []byte("{"), 0o644))
+
+	_, err := Classify(snap, fresh, Options{Force: true})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "checking removed patch files")
+	assert.Contains(t, err.Error(), "broken.json")
+}
+
 func TestMergeIntoFreshTreeHonorsIntactPatchRecords(t *testing.T) {
 	t.Parallel()
 

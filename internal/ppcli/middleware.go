@@ -191,15 +191,16 @@ func newAuthCmd() *cobra.Command {
 					cookieMap = m
 					source = "firefox-family"
 				} else {
+					browserCmd, browserHint := cartridge.DefaultBrowserOpenCommand("https://" + domain)
 					return &cartridge.ExecError{
 						Code:    cartridge.ExitAuth,
 						Class:   cartridge.ClassAuthError,
 						Message: fmt.Sprintf("no active session cookies found for %s in agentcookie, Ardia, or Firefox", domain),
-						Hint:    fmt.Sprintf("sign in via Ardia and retry `pp auth sync %s`, or run Cartridges inside Chrome with `pp run %s <cmd> --via browse`", app, app),
+						Hint:    fmt.Sprintf("%s and retry `pp auth sync %s`, or run Cartridges inside Chrome with `pp run %s <cmd> --via browse`", browserHint, app, app),
 						Handoff: &cartridge.HandoffHint{
 							Action:     "sign_in",
 							URL:        "https://" + domain,
-							BrowserCmd: fmt.Sprintf("ARDIA_BACKGROUND=1 ardia browse open https://%s", domain),
+							BrowserCmd: browserCmd,
 							Reason:     "no local session found for " + domain,
 							ResumeCmd:  fmt.Sprintf("pp auth sync %s", app),
 						},
@@ -535,12 +536,29 @@ func hydrateAndExecLibraryBinary(cmd *cobra.Command, app string, childArgs []str
 	return proc.Run()
 }
 
+func entryCookieEnvVars(entry *registry.Entry) []string {
+	if entry == nil || entry.MCP == nil {
+		return nil
+	}
+	var out []string
+	for _, envName := range entry.MCP.EnvVars {
+		if strings.Contains(strings.ToUpper(envName), "COOKIE") {
+			out = append(out, envName)
+		}
+	}
+	return out
+}
+
 func entryMayUseCookies(entry *registry.Entry) bool {
 	if entry == nil || entry.MCP == nil {
 		return false
 	}
-	authType := strings.ToLower(strings.TrimSpace(entry.MCP.AuthType))
-	return authType == "cookie" || authType == "browser_cookie" || authType == "session"
+	switch strings.ToLower(strings.TrimSpace(entry.MCP.AuthType)) {
+	case "cookie", "browser_cookie", "session", "composed":
+		return len(entryCookieEnvVars(entry)) > 0
+	default:
+		return false
+	}
 }
 
 // mergePressAuthCookies updates stored cookies while preserving any existing
@@ -731,11 +749,9 @@ func newSetupCmd() *cobra.Command {
 				ardiaInstalled = true
 			}
 			ardiaPluginPath := ""
-			if ardiaInstalled {
-				pluginDir := filepath.Join(home, ".config", "ardia", "plugins", "printing-press")
-				if err := installArdiaPlugin(pluginDir); err == nil {
-					ardiaPluginPath = pluginDir
-				}
+			pluginDir := filepath.Join(home, ".config", "ardia", "plugins", "printing-press")
+			if ardiaInstalled && hasDir(pluginDir) {
+				ardiaPluginPath = pluginDir
 			}
 
 			browseInstalled := false
@@ -749,6 +765,14 @@ func newSetupCmd() *cobra.Command {
 			var applied []string
 			var applyErrs []string
 			if apply {
+				if ardiaInstalled {
+					if err := installArdiaPlugin(pluginDir); err != nil {
+						applyErrs = append(applyErrs, fmt.Sprintf("%s: %v", pluginDir, err))
+					} else {
+						ardiaPluginPath = pluginDir
+						applied = append(applied, pluginDir)
+					}
+				}
 				defaultClaudeDir := filepath.Clean(filepath.Join(home, ".claude"))
 				claudeCfgDir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR"))
 				if claudeCfgDir != "" && filepath.Clean(claudeCfgDir) != defaultClaudeDir && hasDir(claudeCfgDir) {
@@ -923,30 +947,7 @@ func isPPExecutableName(base, goos string) bool {
 }
 
 func withConfigFileLock(cfgPath string, fn func() error) error {
-	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
-		return err
-	}
-	lockPath := cfgPath + ".pp.lock"
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err == nil {
-			_ = f.Close()
-			defer func() { _ = os.Remove(lockPath) }()
-			return fn()
-		}
-		if !os.IsExist(err) {
-			return err
-		}
-		if info, sErr := os.Stat(lockPath); sErr == nil && time.Since(info.ModTime()) > 30*time.Second {
-			_ = os.Remove(lockPath)
-			continue
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("timed out waiting for config lock %s", lockPath)
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
+	return cartridge.WithFileLock(cfgPath+".pp.lock", 5*time.Second, fn)
 }
 
 func writeFileAtomicUnique(dstPath string, data []byte, perm os.FileMode) error {

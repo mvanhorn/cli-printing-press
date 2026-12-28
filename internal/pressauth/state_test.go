@@ -455,6 +455,12 @@ func TestFixtureDecrypts(t *testing.T) {
 	if len(key) != aesKeySize {
 		t.Fatalf("fixture key size = %d, want %d", len(key), aesKeySize)
 	}
+	home := useTempHome(t)
+	writeCaptureFile(t, home, wire.Domain, string(data))
+	stubKeyReader(t, wire.Domain, key)
+	if loaded, err := Load(wire.Domain); err != nil || loaded.Cookies["sessionid"] != "fixture-session-1" {
+		t.Fatalf("loading fixture: %v", err)
+	}
 	cookies, err := decryptCookies(key, wire.CookiesEncrypted)
 	if err != nil {
 		t.Fatalf("decrypt fixture: %v", err)
@@ -471,6 +477,40 @@ func TestFixtureDecrypts(t *testing.T) {
 		if cookies[k] != v {
 			t.Errorf("cookie %q did not match fixture", k)
 		}
+	}
+}
+
+func writeCaptureFile(t *testing.T, home, domain, data string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(home, domain+".json"), []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+var errTestDenied = errors.New("test key access denied")
+
+// An empty allowed domain forbids all lookups, even if the caller ignores errors.
+func stubKeyReader(t *testing.T, allowed string, key []byte) {
+	t.Helper()
+	original := readKey
+	t.Cleanup(func() { readKey = original })
+	readKey = func(domain string) ([]byte, error) {
+		if allowed == "" || domain != allowed {
+			t.Errorf("unexpected Keychain lookup for %q", domain)
+			return nil, errTestDenied
+		}
+		if key == nil {
+			return nil, errTestDenied
+		}
+		return key, nil
+	}
+}
+
+func TestSaveRejectsInvalidDomainBeforeKeyLookup(t *testing.T) {
+	useTempHome(t)
+	stubKeyReader(t, "", nil)
+	if err := Save(sampleState("../outside", time.Now())); err == nil {
+		t.Fatal("invalid domain accepted")
 	}
 }
 

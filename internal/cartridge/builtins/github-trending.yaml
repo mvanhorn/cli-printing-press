@@ -4,9 +4,6 @@ version: "2.0.0"
 description: Fast GitHub repository search and rising-star discovery without browser scraping.
 category: developer-tools
 homepage: https://github.com/trending
-domains:
-  - github.com
-  - api.github.com
 trust:
   allowed_hosts:
     - api.github.com

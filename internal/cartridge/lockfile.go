@@ -75,41 +75,42 @@ func UpdateLockfile(path string, fn func(*Lockfile) error) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("creating lockfile dir: %w", err)
 	}
-	unlock, err := acquireFileLock(path+".lock", 10*time.Second)
-	if err != nil {
-		return fmt.Errorf("locking %s: %w", path, err)
-	}
-	defer unlock()
-
-	lf, err := LoadLockfile(path)
-	if err != nil {
-		return err
-	}
-	if err := fn(lf); err != nil {
-		return err
-	}
-	return lf.Save(path)
+	return WithFileLock(path+".lock", 10*time.Second, func() error {
+		lf, err := LoadLockfile(path)
+		if err != nil {
+			return err
+		}
+		if err := fn(lf); err != nil {
+			return err
+		}
+		return lf.Save(path)
+	})
 }
 
-func acquireFileLock(lockPath string, timeout time.Duration) (func(), error) {
+// WithFileLock acquires an advisory OS file lock on lockPath via flock /
+// LockFileEx without ever unlinking another process's lockfile.
+func WithFileLock(lockPath string, timeout time.Duration, fn func() error) error {
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+
 	deadline := time.Now().Add(timeout)
 	for {
-		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err == nil {
-			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
-			_ = f.Close()
-			return func() { _ = os.Remove(lockPath) }, nil
+		locked, err := tryLockFile(f)
+		if err != nil {
+			return err
 		}
-		if !errors.Is(err, os.ErrExist) {
-			return nil, err
-		}
-		// Recover stale lockfiles left by crashed processes (>60s old).
-		if info, statErr := os.Stat(lockPath); statErr == nil && time.Since(info.ModTime()) > 60*time.Second {
-			_ = os.Remove(lockPath)
-			continue
+		if locked {
+			defer func() { _ = unlockFile(f) }()
+			return fn()
 		}
 		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("timed out waiting for lockfile lock %s", lockPath)
+			return fmt.Errorf("timed out waiting for lock %s", lockPath)
 		}
 		time.Sleep(15 * time.Millisecond)
 	}

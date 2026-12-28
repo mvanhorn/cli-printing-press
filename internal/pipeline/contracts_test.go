@@ -441,8 +441,8 @@ func TestSetupContractsStayQuietInHealthyEnvironment(t *testing.T) {
 
 			output, err := runSkillSetupContract(t, skill, setupContractOptions{
 				includeGo:       true,
-				goInstalled:     "1.26.11",
-				goBinary:        "1.26.11",
+				goInstalled:     "1.26.12",
+				goBinary:        "1.26.12",
 				diskAvailableKB: "4194304",
 			})
 
@@ -464,14 +464,14 @@ func TestSetupContractsWarnOnOldGoToolchain(t *testing.T) {
 			output, err := runSkillSetupContract(t, skill, setupContractOptions{
 				includeGo:       true,
 				goInstalled:     "1.25.0",
-				goBinary:        "1.26.11",
+				goBinary:        "1.26.12",
 				diskAvailableKB: "4194304",
 			})
 
 			require.NoError(t, err, output)
 			assert.Contains(t, output, "[go-toolchain-old]")
 			assert.Contains(t, output, "PRESS_GO_INSTALLED=1.25.0")
-			assert.Contains(t, output, "PRESS_GO_REQUIRED=1.26.11")
+			assert.Contains(t, output, "PRESS_GO_REQUIRED=1.26.12")
 		})
 	}
 }
@@ -486,13 +486,13 @@ func TestSetupContractsBlockOldGoWhenToolchainLocal(t *testing.T) {
 			output, err := runSkillSetupContract(t, skill, setupContractOptions{
 				includeGo:       true,
 				goInstalled:     "1.25.0",
-				goBinary:        "1.26.11",
+				goBinary:        "1.26.12",
 				goToolchain:     "local",
 				diskAvailableKB: "4194304",
 			})
 
 			require.Error(t, err, output)
-			assert.Contains(t, output, "[setup-error] Go 1.26.11 or newer is required")
+			assert.Contains(t, output, "[setup-error] Go 1.26.12 or newer is required")
 			assert.NotContains(t, output, "[go-toolchain-old]")
 		})
 	}
@@ -507,8 +507,8 @@ func TestSetupContractsWarnOnLowDisk(t *testing.T) {
 
 			output, err := runSkillSetupContract(t, skill, setupContractOptions{
 				includeGo:       true,
-				goInstalled:     "1.26.11",
-				goBinary:        "1.26.11",
+				goInstalled:     "1.26.12",
+				goBinary:        "1.26.12",
 				diskAvailableKB: "1048576",
 			})
 
@@ -529,8 +529,8 @@ func TestSetupContractsBlockCriticallyLowDisk(t *testing.T) {
 
 			output, err := runSkillSetupContract(t, skill, setupContractOptions{
 				includeGo:       true,
-				goInstalled:     "1.26.11",
-				goBinary:        "1.26.11",
+				goInstalled:     "1.26.12",
+				goBinary:        "1.26.12",
 				diskAvailableKB: "1024",
 			})
 
@@ -1042,6 +1042,16 @@ func TestPublishSkillSkipsCliSkillsMirrorRegen(t *testing.T) {
 	assert.NotContains(t, skill, "New CLIs keep the blank skeletons")
 }
 
+func TestPublishSkillReadsBaseDirDriftBeforeCopy(t *testing.T) {
+	skill := readContractFile(t, filepath.Join("..", "..", "skills", "printing-press-publish", "SKILL.md"))
+	drift := strings.Index(skill, "base_dir_drift")
+	copyIntoLibrary := strings.Index(skill, `cp -R "$STAGED_CLI_DIR/." "$PUBLISH_SWAP_DIR/"`)
+	require.NotEqual(t, -1, drift)
+	require.NotEqual(t, -1, copyIntoLibrary)
+	assert.Less(t, drift, copyIntoLibrary, "operators must see catalog drift before the staged tree replaces the library entry")
+	assert.Contains(t, skill, "Read that list before the copy below")
+}
+
 func TestPublishSkillReconcilesRuntimeVersionLayoutForReprints(t *testing.T) {
 	skill := readContractFile(t, filepath.Join("..", "..", "skills", "printing-press-publish", "SKILL.md"))
 
@@ -1108,7 +1118,7 @@ func TestImportRewriteHandlesCRLFGoMod(t *testing.T) {
 	t.Parallel()
 
 	staging := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(staging, "go.mod"), []byte("module github.com/mvanhorn/printing-press-library/library/productivity/sample\r\n\r\ngo 1.26.11\r\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(staging, "go.mod"), []byte("module github.com/mvanhorn/printing-press-library/library/productivity/sample\r\n\r\ngo 1.26.12\r\n"), 0o644))
 	require.NoError(t, os.MkdirAll(filepath.Join(staging, "internal", "cli"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(staging, "internal", "cli", "root.go"), []byte("package cli\r\n\r\nimport \"github.com/mvanhorn/printing-press-library/library/productivity/sample/internal/client\"\r\n\r\nvar _ = client.New\r\n"), 0o644))
 
@@ -1202,6 +1212,8 @@ func TestPublishSkillDocumentsPatchesIndexContract(t *testing.T) {
 	assert.Contains(t, block, "`publish validate` reads the records")
 	assert.Contains(t, block, "`files[]` is required for every `call_sites`")
 	assert.Contains(t, block, "Needles are checked only in those recorded files")
+	assert.Contains(t, block, "`removed_files` is optional")
+	assert.Contains(t, block, "a typo in `files` still")
 }
 
 func TestAmendSkillRequiresUpstreamBreadcrumbsForTemporaryPatches(t *testing.T) {
@@ -2019,7 +2031,7 @@ func runSkillSetupContract(t *testing.T, skill setupSkill, opts setupContractOpt
 	t.Helper()
 
 	if opts.goInstalled == "" {
-		opts.goInstalled = "1.26.11"
+		opts.goInstalled = "1.26.12"
 	}
 	if opts.goBinary == "" {
 		opts.goBinary = opts.goInstalled
@@ -2055,16 +2067,16 @@ echo "fake 9999999 0 ${PP_FAKE_DF_AVAIL_KB:-4194304} 0% /"
 case "$1" in
   env)
     if [ "$2" = "GOVERSION" ]; then
-      echo "go${PP_FAKE_GO_INSTALLED:-1.26.11}"
+      echo "go${PP_FAKE_GO_INSTALLED:-1.26.12}"
       exit 0
     fi
     exit 0
     ;;
   version)
     if [ "$#" -ge 2 ]; then
-      echo "$2: go${PP_FAKE_GO_BINARY:-1.26.11}"
+      echo "$2: go${PP_FAKE_GO_BINARY:-1.26.12}"
     else
-      echo "go version go${PP_FAKE_GO_INSTALLED:-1.26.11} test/amd64"
+      echo "go version go${PP_FAKE_GO_INSTALLED:-1.26.12} test/amd64"
     fi
     exit 0
     ;;

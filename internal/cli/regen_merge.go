@@ -231,6 +231,14 @@ func printHumanRegenReport(w io.Writer, report *regenmerge.MergeReport, applied 
 		fmt.Fprintln(w)
 	}
 
+	if len(report.ReemittedRemovedFiles) > 0 {
+		fmt.Fprintln(w, "warning: generator re-emitted files a patch record lists in removed_files:")
+		for _, rel := range report.ReemittedRemovedFiles {
+			fmt.Fprintf(w, "  %s\n", rel)
+		}
+		fmt.Fprintln(w)
+	}
+
 	// go.mod summary.
 	if report.GoMod != nil {
 		fmt.Fprintln(w, "go.mod:")

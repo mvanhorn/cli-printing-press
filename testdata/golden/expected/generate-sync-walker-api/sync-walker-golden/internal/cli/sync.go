@@ -790,7 +790,7 @@ func syncResource(ctx context.Context, c interface {
 		}
 
 		if len(items) == 0 && !cursorPageHasContinuation(pageSize.cursorType, hasMore, nextCursor) {
-			if isEmptyPageResponse(data, responsePathForResource(resource, path)...) {
+			if isEmptyPageResponseForCursor(data, pageSize.nextCursorPath, responsePathForResource(resource, path)...) {
 				// Natural end: the API legitimately returned an empty page.
 				outcome.complete = true
 				break
@@ -1622,6 +1622,12 @@ func extractPageItemsWithPagination(data json.RawMessage, cursorParam, nextCurso
 	for _, responsePath := range responsePaths {
 		pathData, ok := responsePayloadAtPath(data, responsePath)
 		if !ok {
+			// Omitted repeated field. Keep the token, but hasMore stays
+			// false so a fresh token on every empty page cannot loop.
+			if isProtoJSONEmptyListEnvelope(envelope, responsePath, nextCursorPath) {
+				nextCursor, _ := extractPaginationFromEnvelope(envelope, cursorParam, nextCursorPath)
+				return []json.RawMessage{}, nextCursor, false
+			}
 			continue
 		}
 		pathItems, found := extractJSONItemsArray(pathData)
@@ -1855,6 +1861,10 @@ func extractObjectArray(raw json.RawMessage) ([]json.RawMessage, bool) {
 }
 
 func isEmptyPageResponse(data json.RawMessage, responsePaths ...string) bool {
+	return isEmptyPageResponseForCursor(data, "", responsePaths...)
+}
+
+func isEmptyPageResponseForCursor(data json.RawMessage, nextCursorPath string, responsePaths ...string) bool {
 	var direct []json.RawMessage
 	if err := json.Unmarshal(data, &direct); err == nil && !isJSONNull(data) {
 		return len(direct) == 0
@@ -1872,6 +1882,9 @@ func isEmptyPageResponse(data json.RawMessage, responsePaths ...string) bool {
 	for _, responsePath := range responsePaths {
 		pathData, ok := responsePayloadAtPath(data, responsePath)
 		if !ok {
+			if isProtoJSONEmptyListEnvelope(envelope, responsePath, nextCursorPath) {
+				return true
+			}
 			continue
 		}
 		if isJSONNull(pathData) {
@@ -2085,6 +2098,14 @@ func extractPaginationFromEnvelope(envelope map[string]json.RawMessage, cursorPa
 				nextCursor = c
 				break
 			}
+			// HubSpot CRM v3 nests the cursor one level deeper:
+			// {"paging":{"next":{"after":"10","link":"...?after=10"}}}.
+			// findCursorInMap skips "next" there because its value is an
+			// object, so without this the walk stops after the first page.
+			if c := cursorFromNextObject(inner, cursorParam, cursorKeys); c != "" {
+				nextCursor = c
+				break
+			}
 		}
 	}
 
@@ -2172,6 +2193,42 @@ func envelopeExplicitHasMore(envelope map[string]json.RawMessage) (bool, bool) {
 // whose key matches one of cursorKeys. Used by extractPaginationFromEnvelope
 // to scan both the top-level envelope and well-known wrapper objects with
 // the same name-match rules — extracted so the two scans can't drift.
+// cursorFromNextObject reads a cursor from a "next" object inside a
+// pagination wrapper: the request's own cursor param name first ("after"),
+// then the common cursor names, then the object's "link" URL. A "next" that
+// is a string is left to findCursorInMap and the URL followers.
+func cursorFromNextObject(wrapper map[string]json.RawMessage, cursorParam string, cursorKeys []string) string {
+	raw, ok := wrapper["next"]
+	if !ok {
+		return ""
+	}
+	var next map[string]json.RawMessage
+	if json.Unmarshal(raw, &next) != nil {
+		return ""
+	}
+	if cursorParam != "" {
+		if v, ok := next[cursorParam]; ok {
+			if c := cursorValue(v); c != "" {
+				return c
+			}
+		}
+	}
+	if c := findCursorInMap(next, cursorKeys); c != "" {
+		return c
+	}
+	for _, key := range []string{"link", "href", "url"} {
+		if v, ok := next[key]; ok {
+			var link string
+			if json.Unmarshal(v, &link) == nil && isFollowableNextURL(link) {
+				if c := cursorFromNextURL(link, cursorParam); c != "" {
+					return c
+				}
+			}
+		}
+	}
+	return ""
+}
+
 func findCursorInMap(m map[string]json.RawMessage, cursorKeys []string) string {
 	for _, key := range cursorKeys {
 		raw, ok := m[key]
@@ -2850,7 +2907,7 @@ func syncOneParent(
 		}
 
 		if len(items) == 0 && !cursorPageHasContinuation(pageSize.cursorType, hasMore, nextCursor) {
-			if isEmptyPageResponse(data, responsePathForResource(dep.Name, path)...) {
+			if isEmptyPageResponseForCursor(data, pageSize.nextCursorPath, responsePathForResource(dep.Name, path)...) {
 				outcome.complete = true // parent legitimately has zero children
 			} else {
 				outcome.reason = "empty_non_list_response"

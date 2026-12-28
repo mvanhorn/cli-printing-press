@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -32,6 +33,24 @@ func IsMetaOrHelpArgs(args []string) bool {
 		return true
 	}
 	return false
+}
+
+// IsDryRunArgs reports whether child CLI arguments ask for a preview. Like
+// pflag, it ignores tokens after "--" and lets the last --dry-run win.
+func IsDryRunArgs(args []string) bool {
+	dryRun := false
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "--dry-run" {
+			dryRun = true
+		} else if v, ok := strings.CutPrefix(a, "--dry-run="); ok {
+			b, err := strconv.ParseBool(v)
+			dryRun = err != nil || b
+		}
+	}
+	return dryRun
 }
 
 // MergePressAuthCookies updates stored cookies while preserving any existing
@@ -77,7 +96,8 @@ type CookieEnvOptions struct {
 // ResolveCookieEnvVars returns extra `KEY=VALUE` env pairs to inject for a
 // cookie-auth library binary. It skips meta/help invocations and non-cookie
 // apps completely, prefers fresh (<24h) press-auth snapshots in ~1ms, and caps
-// opportunistic Ardia CDP lookups at 5 seconds.
+// opportunistic Ardia CDP lookups at 5 seconds. A dry run only reads saved
+// cookies: it skips the live lookup, so it never writes a session file.
 func ResolveCookieEnvVars(ctx context.Context, opts CookieEnvOptions) []string {
 	if IsMetaOrHelpArgs(opts.ChildArgs) {
 		return nil
@@ -124,7 +144,7 @@ func ResolveCookieEnvVars(ctx context.Context, opts CookieEnvOptions) []string {
 	switch {
 	case freshCached:
 		cookieHeader = JoinCookies(existingState.Cookies)
-	case strings.TrimSpace(os.Getenv("PP_NO_ARDIA_COOKIES")) != "1":
+	case !IsDryRunArgs(opts.ChildArgs) && strings.TrimSpace(os.Getenv("PP_NO_ARDIA_COOKIES")) != "1":
 		syncCtx, cancel := context.WithTimeout(ctx, timeout)
 		hdr, cookieMap, aerr := resolveFn(syncCtx, dom)
 		cancel()

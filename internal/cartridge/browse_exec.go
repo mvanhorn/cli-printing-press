@@ -103,8 +103,14 @@ func executeViaOpenCodeBrowse(ctx context.Context, c *Cartridge, cmdName string,
 		bodyStr = string(encoded)
 		headers["Content-Type"] = "application/json"
 	} else if strings.TrimSpace(cmd.Body) != "" {
-		bodyStr = renderTemplate(cmd.Body, params, false)
-		headers["Content-Type"] = "application/json"
+		renderedBody, berr := renderJSONBodyTemplate(cmd.Body, params)
+		if berr != nil {
+			return nil, 0, "", &ExecError{Code: ExitUsage, Class: ClassUsage, Message: berr.Error()}
+		}
+		if renderedBody != "" {
+			bodyStr = renderedBody
+			headers["Content-Type"] = "application/json"
+		}
 	}
 	for k, v := range cmd.Headers {
 		headers[k] = renderTemplate(v, params, false)

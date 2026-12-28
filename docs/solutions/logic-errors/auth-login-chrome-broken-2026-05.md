@@ -1,6 +1,7 @@
 ---
 title: "Generated auth login --chrome could not capture session cookies from a daily-driver Chrome"
 date: 2026-05-12
+last_updated: 2026-12-13
 category: logic-errors
 module: generator/templates/auth_browser
 problem_type: bug
@@ -13,6 +14,7 @@ tags:
   - cookies
   - capture
   - press-auth
+  - keychain
   - macos
   - cookie-auth
   - composed-auth
@@ -126,8 +128,11 @@ flags pre-filled when the spec carries the hints.
 - chromedp's `network.GetAllCookies()` returns the in-memory cookie jar of the
   controlled Chrome, including session cookies, because press-auth is the one
   controlling that Chrome.
-- Storage is per-domain and per-keychain-entry, so multi-CLI users (many
-  printed CLIs on the same machine) don't have cross-domain coupling.
+- Each domain has its own Keychain item. Use `press-auth status <domain>` to
+  check one capture. Older versions of `press-auth list` decrypted every
+  capture before printing the first row, so even `list | head` could prompt
+  for unrelated sites. Keep inventory limited to saved dates. Test that it
+  never requests a key, since macOS can grant access without showing a dialog.
 - The template fallback is unchanged, so users without press-auth installed
   experience exactly the legacy behavior. No flag-day migration. No new
   hard dependency on press-auth.

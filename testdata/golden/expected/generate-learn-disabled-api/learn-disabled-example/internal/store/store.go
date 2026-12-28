@@ -54,11 +54,12 @@ func IsUUID(s string) bool {
 
 // StoreSchemaVersion is the on-disk schema version this binary understands.
 // It is stamped into SQLite's PRAGMA user_version on fresh databases and
-// checked on every open. Non-learn CLIs advance to v8 to record the checkpoint scope
-// beside each resource, on top of v7's parent-key storage-id migration,
-// v6's trigram resources_fts rebuild, v5's latest-sync-attempt completion
+// checked on every open. Non-learn CLIs advance to v9 to rewrite pre-4.18 exponent numeric ids
+// into the decimal form ResourceIDString stores, on top of v8's checkpoint
+// scope beside each resource, v7's parent-key storage-id migration, v6's
+// trigram resources_fts rebuild, v5's latest-sync-attempt completion
 // marker, and v4's resources_fts content extraction.
-const StoreSchemaVersion = 8
+const StoreSchemaVersion = 9
 
 // resourcesFTSContentSchemaVersion pins the schema bump that rewrote
 // resources_fts content from raw JSON to searchable leaf values. Keep this
@@ -74,6 +75,14 @@ const resourcesFTSContentSchemaVersion = 4
 // past v4 when the tokenizer landed, and a v4 pin would skip the rebuild and
 // leave porter tokens in place.
 const resourcesFTSTokenizerSchemaVersion = 6
+
+// numericIDCanonicalSchemaVersion is the bump that rewrites pre-4.18
+// exponent numeric ids. Pinned here so a later additive bump does not
+// rescan every row. The rewrite is not a text search for "e+": a stored
+// value changes only when it equals the legacy fmt %v form of a number in
+// that row's own JSON (or, for an injected parent id, of a number in some
+// row's JSON). A string id such as a branch named "1e+06" is left alone.
+const numericIDCanonicalSchemaVersion = 9
 
 const resourcesFTSCreateSQL = `CREATE VIRTUAL TABLE IF NOT EXISTS resources_fts USING fts5(
 	id, resource_type, content, tokenize='trigram'
@@ -659,6 +668,16 @@ func (s *Store) migrate(ctx context.Context) error {
 		if err := s.migrateParentKeyStorageIDs(ctx, conn); err != nil {
 			return fmt.Errorf("migrating parent-key storage ids: %w", err)
 		}
+		// After parent-key storage ids. That pass can embed a still-exponent
+		// parent id into a composite key in this same transaction; this pass
+		// then rewrites those segments from the stored JSON. Gated on the
+		// pin so a store that never held exponent ids pays one probe on the
+		// upgrade and nothing after.
+		if current < numericIDCanonicalSchemaVersion {
+			if err := s.migrateCanonicalNumericIDs(ctx, conn); err != nil {
+				return fmt.Errorf("migrating canonical numeric ids: %w", err)
+			}
+		}
 		// Stamp the schema version. On a fresh DB this writes the current
 		// StoreSchemaVersion; on an already-stamped DB this is a no-op
 		// write of the same value.
@@ -797,43 +816,66 @@ func resourcesTableHasCompositeKey(ctx context.Context, conn *sql.Conn) (bool, e
 	return pk["resource_type"] == 1 && pk["id"] == 2, nil
 }
 
+// rebuildResourcesFTS rewrites the generic search index in pages. Holding
+// every payload at once makes a one-row id repair retain the whole store.
 func rebuildResourcesFTS(ctx context.Context, conn *sql.Conn) error {
-	rows, err := conn.QueryContext(ctx, `SELECT id, resource_type, data FROM resources`)
-	if err != nil {
-		return fmt.Errorf("querying resources: %w", err)
-	}
+	var afterType, afterID string
+	hasCursor := false
+	for {
+		query := `SELECT id, resource_type, data FROM resources`
+		args := make([]any, 0, 4)
+		if hasCursor {
+			// Row comparison seeks the primary key. The OR form only
+			// constrains resource_type, so each later page rereads earlier ids.
+			query += ` WHERE (resource_type, id) > (?, ?)`
+			args = append(args, afterType, afterID)
+		}
+		query += ` ORDER BY resource_type, id LIMIT ?`
+		args = append(args, parentKeyLegacyBatchSize)
+		rows, err := conn.QueryContext(ctx, query, args...)
+		if err != nil {
+			return fmt.Errorf("querying resources: %w", err)
+		}
 
-	type resourceRow struct {
-		id           string
-		resourceType string
-		data         string
-	}
-	var resources []resourceRow
-	for rows.Next() {
-		var r resourceRow
-		if err := rows.Scan(&r.id, &r.resourceType, &r.data); err != nil {
+		type resourceRow struct {
+			id           string
+			resourceType string
+			data         string
+		}
+		batch := make([]resourceRow, 0, parentKeyLegacyBatchSize)
+		for rows.Next() {
+			var r resourceRow
+			if err := rows.Scan(&r.id, &r.resourceType, &r.data); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("scanning resource: %w", err)
+			}
+			batch = append(batch, r)
+		}
+		if err := rows.Err(); err != nil {
 			_ = rows.Close()
-			return fmt.Errorf("scanning resource: %w", err)
+			return fmt.Errorf("reading resource rows: %w", err)
 		}
-		resources = append(resources, r)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return fmt.Errorf("reading resource rows: %w", err)
-	}
-	if err := rows.Close(); err != nil {
-		return fmt.Errorf("closing resource rows: %w", err)
-	}
-
-	for _, r := range resources {
-		if _, err := conn.ExecContext(ctx,
-			`INSERT INTO resources_fts (rowid, id, resource_type, content) VALUES (?, ?, ?, ?)`,
-			ftsRowID(r.resourceType, r.id), r.id, r.resourceType, searchableResourceContent(json.RawMessage(r.data)),
-		); err != nil {
-			return fmt.Errorf("indexing resource %s/%s: %w", r.resourceType, r.id, err)
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("closing resource rows: %w", err)
+		}
+		if len(batch) == 0 {
+			return nil
+		}
+		for _, r := range batch {
+			if _, err := conn.ExecContext(ctx,
+				`INSERT INTO resources_fts (rowid, id, resource_type, content) VALUES (?, ?, ?, ?)`,
+				ftsRowID(r.resourceType, r.id), r.id, r.resourceType, searchableResourceContent(json.RawMessage(r.data)),
+			); err != nil {
+				return fmt.Errorf("indexing resource %s/%s: %w", r.resourceType, r.id, err)
+			}
+		}
+		last := batch[len(batch)-1]
+		afterType, afterID = last.resourceType, last.id
+		hasCursor = true
+		if len(batch) < parentKeyLegacyBatchSize {
+			return nil
 		}
 	}
-	return nil
 }
 
 // parentKeyLegacyBatchSize bounds how many bare resource payloads are held
@@ -1132,6 +1174,791 @@ func migrateParentKeyTypedTableID(ctx context.Context, conn *sql.Conn, table, ba
 		fmt.Sprintf(`UPDATE %s SET id = ? WHERE id = ?`, quoted), storageID, bareID,
 	); err != nil {
 		return fmt.Errorf("re-keying typed row %s/%s: %w", table, bareID, err)
+	}
+	return nil
+}
+
+// numericIDLegacyBatchSize bounds how many resource payloads are decoded
+// while exponent numeric ids are rewritten. The pass runs once per store,
+// on the schema bump, and only after the probe below finds a candidate.
+const numericIDLegacyBatchSize = 64
+
+// numericIDResourceProbe matches rows that might still carry a pre-4.18
+// exponent id. It is only a skip: the rewrite itself compares a value to
+// the legacy fmt %v of a JSON number and never treats "e+" as an id.
+const numericIDResourceProbe = `(instr(id, 'e+') > 0 OR instr(id, 'e-') > 0 OR instr(data, 'e+') > 0 OR instr(data, 'e-') > 0)`
+
+func (s *Store) migrateCanonicalNumericIDs(ctx context.Context, conn *sql.Conn) error {
+	present, err := numericIDExponentPresent(ctx, conn)
+	if err != nil || !present {
+		return err
+	}
+	subs, err := collectNumericIDSubstitutions(ctx, conn)
+	if err != nil {
+		return err
+	}
+	if err := rewriteTypedParentIDColumns(ctx, conn, subs); err != nil {
+		return err
+	}
+	changed, err := rewriteNumericIDResourceRows(ctx, conn, subs)
+	if err != nil {
+		return err
+	}
+	if err := rewriteLeftoverTypedNumericIDs(ctx, conn, subs); err != nil {
+		return err
+	}
+	if !changed {
+		return nil
+	}
+	return rebuildResourcesFTSAfterNumericIDs(ctx, conn)
+}
+
+func numericIDExponentPresent(ctx context.Context, conn *sql.Conn) (bool, error) {
+	exists, err := tableExists(ctx, conn, "resources")
+	if err != nil || !exists {
+		return false, err
+	}
+	var one int
+	err = conn.QueryRowContext(ctx, `SELECT 1 FROM resources WHERE `+numericIDResourceProbe+` LIMIT 1`).Scan(&one)
+	if err == nil {
+		return true, nil
+	}
+	if err != sql.ErrNoRows {
+		return false, fmt.Errorf("probing exponent numeric ids: %w", err)
+	}
+	return typedNumericIDExponentPresent(ctx, conn)
+}
+
+func typedNumericIDExponentPresent(ctx context.Context, conn *sql.Conn) (bool, error) {
+	for resourceType, table := range typedListTableByResource {
+		cols, err := numericIDTextColumns(ctx, conn, table)
+		if err != nil {
+			return false, err
+		}
+		for _, col := range cols {
+			if col.name != "id" && !isInjectedParentIDKey(resourceType, col.name) {
+				continue
+			}
+			quoted, err := quoteNumericIDTable(table)
+			if err != nil {
+				return false, err
+			}
+			colQuoted, err := quoteNumericIDIdent(col.name)
+			if err != nil {
+				return false, err
+			}
+			var one int
+			query := fmt.Sprintf(`SELECT 1 FROM %s WHERE instr(%s, 'e+') > 0 OR instr(%s, 'e-') > 0 LIMIT 1`, quoted, colQuoted, colQuoted)
+			err = conn.QueryRowContext(ctx, query).Scan(&one)
+			if err == nil {
+				return true, nil
+			}
+			if err != sql.ErrNoRows {
+				return false, fmt.Errorf("probing typed exponent ids in %s.%s: %w", table, col.name, err)
+			}
+		}
+	}
+	return false, nil
+}
+
+type numericIDColumn struct {
+	name string
+	pk   bool
+}
+
+func numericIDTextColumns(ctx context.Context, conn *sql.Conn, table string) ([]numericIDColumn, error) {
+	exists, err := tableExists(ctx, conn, table)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, nil
+	}
+	quoted, err := quoteNumericIDTable(table)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := conn.QueryContext(ctx, fmt.Sprintf(`SELECT name, pk, hidden FROM pragma_table_xinfo(%s)`, quoted))
+	if err != nil {
+		return nil, fmt.Errorf("reading columns of %s: %w", table, err)
+	}
+	defer rows.Close()
+	var cols []numericIDColumn
+	for rows.Next() {
+		var name string
+		var pk, hidden int
+		if err := rows.Scan(&name, &pk, &hidden); err != nil {
+			return nil, fmt.Errorf("scanning columns of %s: %w", table, err)
+		}
+		// hidden >= 2 is a generated column (bare_id). Writing it fails.
+		if hidden != 0 || name == "bare_id" {
+			continue
+		}
+		cols = append(cols, numericIDColumn{name: name, pk: pk > 0})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("reading columns of %s: %w", table, err)
+	}
+	return cols, nil
+}
+
+func quoteNumericIDIdent(name string) (string, error) {
+	// Generated table names can be digits ("0"). Quote the way safeSQLName
+	// does instead of requiring a letter. A NUL would truncate the statement.
+	if name == "" || strings.ContainsRune(name, 0) {
+		return "", fmt.Errorf("refusing numeric-id migration for unsafe identifier %q", name)
+	}
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`, nil
+}
+
+func quoteNumericIDTable(name string) (string, error) {
+	return quoteNumericIDIdent(name)
+}
+
+type numericIDSub struct {
+	canonical string
+	conflict  bool
+}
+
+func collectNumericIDSubstitutions(ctx context.Context, conn *sql.Conn) (map[string]string, error) {
+	subs := map[string]*numericIDSub{}
+	// A real string id that happens to look like an exponent ("1e+06")
+	// blocks using that spelling as a parent-id substitution. The numeric
+	// row's own key is still rewritten from its own JSON below.
+	literals := map[string]struct{}{}
+	err := scanResourceRows(ctx, conn, "", func(id, resourceType, data string) error {
+		if data == "" {
+			return nil
+		}
+		legacy, canonical, numeric, ok := classifyStoredNumericID(resourceType, []byte(data))
+		if !ok || canonical == "" {
+			return nil
+		}
+		if numeric {
+			entry := subs[legacy]
+			if entry == nil {
+				subs[legacy] = &numericIDSub{canonical: canonical}
+				return nil
+			}
+			if entry.canonical != canonical {
+				entry.conflict = true
+			}
+			return nil
+		}
+		bare := BareResourceID(id)
+		if bare != "" {
+			literals[bare] = struct{}{}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(subs))
+	for legacy, entry := range subs {
+		if entry.conflict || legacy == "" || legacy == entry.canonical {
+			continue
+		}
+		if _, blocked := literals[legacy]; blocked {
+			continue
+		}
+		out[legacy] = entry.canonical
+	}
+	return out, nil
+}
+
+// classifyStoredNumericID reports the legacy %v id and the ResourceIDString
+// id of this payload's own identity. numeric is false when the identity is
+// not a float64 (a string id, including one that contains "e+"). ok is false
+// when the payload is not an object.
+func classifyStoredNumericID(resourceType string, data []byte) (legacy, canonical string, numeric, ok bool) {
+	numbered, err := DecodeJSONObject(json.RawMessage(data))
+	if err != nil {
+		return "", "", false, false
+	}
+	var floated map[string]any
+	if err := json.Unmarshal(data, &floated); err != nil {
+		return "", "", false, false
+	}
+	canonical = ExtractResourceID(resourceType, numbered)
+	if canonical == "" {
+		return "", "", false, true
+	}
+	legacy = legacyFormOfCanonicalID(resourceType, numbered, floated, canonical)
+	if legacy == "" || legacy == canonical {
+		return "", canonical, false, true
+	}
+	return legacy, canonical, true, true
+}
+
+func legacyFormOfCanonicalID(resourceType string, numbered, floated map[string]any, canonical string) string {
+	if override, has := resourceIDFieldOverrides[resourceType]; has && strings.Contains(override, "+") {
+		if composite := canonicalCompositeIDFromOverride(numbered, override); composite == canonical {
+			return legacyCompositeID(floated, override)
+		}
+	}
+	key := identityFieldKey(resourceType, numbered, canonical)
+	if key == "" {
+		return ""
+	}
+	raw, found := lookupRawFieldValue(floated, key)
+	if !found {
+		return ""
+	}
+	return legacyFloatID(raw)
+}
+
+func legacyFloatID(v any) string {
+	var f float64
+	switch t := v.(type) {
+	case float64:
+		f = t
+	case float32:
+		f = float64(t)
+	default:
+		return ""
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return ""
+	}
+	return fmt.Sprintf("%v", f)
+}
+
+func legacyCompositeID(obj map[string]any, override string) string {
+	parts := splitResourceIDFieldOverride(override)
+	if len(parts) < 2 {
+		return ""
+	}
+	values := make([]string, 0, len(parts))
+	for _, key := range parts {
+		raw, found := lookupRawFieldValue(obj, key)
+		if !found {
+			return ""
+		}
+		part := legacyFloatID(raw)
+		if part == "" {
+			part = strings.TrimSpace(ResourceIDString(raw))
+		}
+		if part == "" || part == "<nil>" {
+			return ""
+		}
+		if f, err := strconv.ParseFloat(part, 64); err == nil && f == 0 {
+			return ""
+		}
+		values = append(values, part)
+	}
+	return joinCompositeResourceID(values)
+}
+
+func identityFieldKey(resourceType string, obj map[string]any, canonical string) string {
+	if override, ok := resourceIDFieldOverrides[resourceType]; ok && override != "" && !strings.Contains(override, "+") {
+		if canonicalIDFromKey(obj, override) == canonical {
+			return override
+		}
+	}
+	for _, key := range genericIDFieldFallbacks {
+		if canonicalIDFromKey(obj, key) == canonical {
+			return key
+		}
+	}
+	if key, value := suffixIDFieldAndName(resourceType, obj); key != "" && value == canonical {
+		return key
+	}
+	for _, key := range genericDescriptiveIDFieldFallbacks {
+		if canonicalIDFromKey(obj, key) == canonical {
+			return key
+		}
+	}
+	if mapKeyIDFallback(obj) == canonical {
+		return MapKeyIDField
+	}
+	return ""
+}
+
+func scanResourceRows(ctx context.Context, conn *sql.Conn, where string, fn func(id, resourceType, data string) error) error {
+	var afterType, afterID string
+	hasCursor := false
+	for {
+		batch, err := loadNumericIDResourceBatch(ctx, conn, where, afterType, afterID, hasCursor)
+		if err != nil {
+			return err
+		}
+		if len(batch) == 0 {
+			return nil
+		}
+		for _, row := range batch {
+			if err := fn(row.id, row.resourceType, row.data); err != nil {
+				return err
+			}
+		}
+		last := batch[len(batch)-1]
+		afterType, afterID = last.resourceType, last.id
+		hasCursor = true
+		if len(batch) < numericIDLegacyBatchSize {
+			return nil
+		}
+	}
+}
+
+type numericIDResourceRow struct {
+	id           string
+	resourceType string
+	data         string
+}
+
+func loadNumericIDResourceBatch(ctx context.Context, conn *sql.Conn, where, afterType, afterID string, hasCursor bool) ([]numericIDResourceRow, error) {
+	query := `SELECT id, resource_type, data FROM resources`
+	args := make([]any, 0, 4)
+	var conds []string
+	if where != "" {
+		conds = append(conds, where)
+	}
+	if hasCursor {
+		conds = append(conds, `(resource_type > ? OR (resource_type = ? AND id > ?))`)
+		args = append(args, afterType, afterType, afterID)
+	}
+	if len(conds) > 0 {
+		query += ` WHERE ` + strings.Join(conds, ` AND `)
+	}
+	query += ` ORDER BY resource_type, id LIMIT ?`
+	args = append(args, numericIDLegacyBatchSize)
+	rows, err := conn.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("querying resources for numeric ids: %w", err)
+	}
+	batch := make([]numericIDResourceRow, 0, numericIDLegacyBatchSize)
+	for rows.Next() {
+		var row numericIDResourceRow
+		var data sql.NullString
+		if err := rows.Scan(&row.id, &row.resourceType, &data); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("scanning resource for numeric ids: %w", err)
+		}
+		if data.Valid {
+			row.data = data.String
+		}
+		batch = append(batch, row)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, fmt.Errorf("reading resources for numeric ids: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("closing resources for numeric ids: %w", err)
+	}
+	return batch, nil
+}
+
+func rewriteNumericIDResourceRows(ctx context.Context, conn *sql.Conn, subs map[string]string) (bool, error) {
+	changed := false
+	err := scanResourceRows(ctx, conn, numericIDResourceProbe, func(id, resourceType, data string) error {
+		rowChanged, err := applyCanonicalNumericResource(ctx, conn, resourceType, id, data, subs)
+		if err != nil {
+			return err
+		}
+		if rowChanged {
+			changed = true
+		}
+		return nil
+	})
+	return changed, err
+}
+
+func applyCanonicalNumericResource(ctx context.Context, conn *sql.Conn, resourceType, id, data string, subs map[string]string) (bool, error) {
+	ownLegacy, ownCanonical := "", ""
+	if data != "" {
+		if legacy, canonical, numeric, ok := classifyStoredNumericID(resourceType, []byte(data)); ok && numeric {
+			ownLegacy, ownCanonical = legacy, canonical
+		}
+	}
+	newData, dataChanged, err := rewriteParentIDJSON(resourceType, data, subs)
+	if err != nil {
+		return false, err
+	}
+	newID, idChanged := canonicalNumericStorageID(id, ownLegacy, ownCanonical, subs)
+	if !idChanged && !dataChanged {
+		return false, nil
+	}
+	dataOut := data
+	if dataChanged {
+		dataOut = newData
+	}
+	if !idChanged {
+		if err := updateNumericResourceData(ctx, conn, resourceType, id, dataOut); err != nil {
+			return false, err
+		}
+		if err := updateTypedNumericData(ctx, conn, resourceType, id, dataOut); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	if err := relocateNumericResource(ctx, conn, resourceType, id, newID, dataOut); err != nil {
+		return false, err
+	}
+	if err := relocateTypedNumericID(ctx, conn, resourceType, id, newID, dataOut); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// canonicalNumericStorageID rewrites a resources.id, including the NUL
+// composite form parent-key migration writes. The bare segment changes only
+// when it equals this row's own legacy id. The parent segment changes when
+// it equals a legacy id computed from some row's JSON.
+func canonicalNumericStorageID(storageID, ownLegacy, ownCanonical string, subs map[string]string) (string, bool) {
+	bare, parent, hasParent := strings.Cut(storageID, "\x00")
+	changed := false
+	if ownLegacy != "" && bare == ownLegacy && ownCanonical != "" && ownCanonical != bare {
+		bare = ownCanonical
+		changed = true
+	}
+	if hasParent {
+		if canon, ok := subs[parent]; ok && canon != "" && canon != parent {
+			parent = canon
+			changed = true
+		}
+	}
+	if !changed {
+		return storageID, false
+	}
+	if hasParent {
+		return bare + "\x00" + parent, true
+	}
+	return bare, true
+}
+
+func isInjectedParentIDKey(resourceType, key string) bool {
+	if key == "id" || key == "bare_id" || key == "" {
+		return false
+	}
+	for _, col := range resourceParentKeyColumns[resourceType] {
+		if key == col {
+			return true
+		}
+	}
+	for _, col := range injectedParentIDKeys[resourceType] {
+		if key == col {
+			return true
+		}
+	}
+	return false
+}
+
+func rewriteParentIDJSON(resourceType, data string, subs map[string]string) (string, bool, error) {
+	if data == "" || len(subs) == 0 {
+		return data, false, nil
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(data), &obj); err != nil {
+		return data, false, nil
+	}
+	identityKey := ""
+	if numbered, err := DecodeJSONObject(json.RawMessage(data)); err == nil {
+		if canonical := ExtractResourceID(resourceType, numbered); canonical != "" {
+			identityKey = identityFieldKey(resourceType, numbered, canonical)
+		}
+	}
+	changed := false
+	for key, raw := range obj {
+		if key == identityKey || !isInjectedParentIDKey(resourceType, key) {
+			continue
+		}
+		var current string
+		if err := json.Unmarshal(raw, &current); err != nil {
+			continue
+		}
+		canon, ok := subs[current]
+		if !ok || canon == current {
+			continue
+		}
+		encoded, err := json.Marshal(canon)
+		if err != nil {
+			return data, false, fmt.Errorf("encoding canonical parent id: %w", err)
+		}
+		obj[key] = encoded
+		changed = true
+	}
+	if !changed {
+		return data, false, nil
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(obj); err != nil {
+		return data, false, fmt.Errorf("encoding resource data: %w", err)
+	}
+	return string(bytes.TrimRight(buf.Bytes(), "\n")), true, nil
+}
+
+func updateNumericResourceData(ctx context.Context, conn *sql.Conn, resourceType, id, data string) error {
+	res, err := conn.ExecContext(ctx, `UPDATE resources SET data = ? WHERE resource_type = ? AND id = ?`, data, resourceType, id)
+	if err != nil {
+		return fmt.Errorf("updating resource data %s/%s: %w", resourceType, id, err)
+	}
+	return numericIDRowsAffected(res, "updating resource data", resourceType, id)
+}
+
+func relocateNumericResource(ctx context.Context, conn *sql.Conn, resourceType, oldID, newID, data string) error {
+	var existing string
+	err := conn.QueryRowContext(ctx, `SELECT data FROM resources WHERE resource_type = ? AND id = ?`, resourceType, newID).Scan(&existing)
+	switch {
+	case err == nil:
+		// The decimal row is the one current writers maintain. Drop the
+		// exponent duplicate instead of overwriting that payload.
+		res, err := conn.ExecContext(ctx, `DELETE FROM resources WHERE resource_type = ? AND id = ?`, resourceType, oldID)
+		if err != nil {
+			return fmt.Errorf("deleting duplicate resource %s/%s: %w", resourceType, oldID, err)
+		}
+		return numericIDRowsAffected(res, "deleting duplicate resource", resourceType, oldID)
+	case err != nil && err != sql.ErrNoRows:
+		return fmt.Errorf("checking canonical resource %s/%s: %w", resourceType, newID, err)
+	}
+	res, err := conn.ExecContext(ctx, `UPDATE resources SET id = ?, data = ? WHERE resource_type = ? AND id = ?`, newID, data, resourceType, oldID)
+	if err != nil {
+		return fmt.Errorf("re-keying resource %s/%s: %w", resourceType, oldID, err)
+	}
+	return numericIDRowsAffected(res, "re-keying resource", resourceType, oldID)
+}
+
+func numericIDRowsAffected(res sql.Result, action, resourceType, id string) error {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("%s %s/%s: %w", action, resourceType, id, err)
+	}
+	if n != 1 {
+		return fmt.Errorf("%s %s/%s changed %d rows", action, resourceType, id, n)
+	}
+	return nil
+}
+
+func rewriteTypedParentIDColumns(ctx context.Context, conn *sql.Conn, subs map[string]string) error {
+	if len(subs) == 0 {
+		return nil
+	}
+	for resourceType, table := range typedListTableByResource {
+		cols, err := numericIDTextColumns(ctx, conn, table)
+		if err != nil {
+			return err
+		}
+		quoted, err := quoteNumericIDTable(table)
+		if err != nil {
+			return err
+		}
+		for _, col := range cols {
+			if col.pk || !isInjectedParentIDKey(resourceType, col.name) {
+				continue
+			}
+			colQuoted, err := quoteNumericIDIdent(col.name)
+			if err != nil {
+				return err
+			}
+			for legacy, canon := range subs {
+				query := fmt.Sprintf(`UPDATE %s SET %s = ? WHERE %s = ?`, quoted, colQuoted, colQuoted)
+				if _, err := conn.ExecContext(ctx, query, canon, legacy); err != nil {
+					return fmt.Errorf("rewriting %s.%s: %w", table, col.name, err)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func updateTypedNumericData(ctx context.Context, conn *sql.Conn, resourceType, id, data string) error {
+	table, quoted, ok, err := numericIDTypedTable(resourceType)
+	if err != nil || !ok {
+		return err
+	}
+	hasData, err := typedNumericDataColumn(ctx, conn, table)
+	if err != nil || !hasData {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf(`UPDATE %s SET data = ? WHERE id = ?`, quoted), data, id); err != nil {
+		return fmt.Errorf("updating typed data %s/%s: %w", table, id, err)
+	}
+	return nil
+}
+
+func relocateTypedNumericID(ctx context.Context, conn *sql.Conn, resourceType, oldID, newID, data string) error {
+	table, quoted, ok, err := numericIDTypedTable(resourceType)
+	if err != nil || !ok {
+		return err
+	}
+	hasData, err := typedNumericDataColumn(ctx, conn, table)
+	if err != nil {
+		return err
+	}
+	var count int
+	if err := conn.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE id = ?`, quoted), newID).Scan(&count); err != nil {
+		return fmt.Errorf("checking typed canonical row %s/%s: %w", table, newID, err)
+	}
+	if count > 0 {
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE id = ?`, quoted), oldID); err != nil {
+			return fmt.Errorf("deleting typed duplicate %s/%s: %w", table, oldID, err)
+		}
+		return nil
+	}
+	var res sql.Result
+	if hasData {
+		res, err = conn.ExecContext(ctx, fmt.Sprintf(`UPDATE %s SET id = ?, data = ? WHERE id = ?`, quoted), newID, data, oldID)
+	} else {
+		res, err = conn.ExecContext(ctx, fmt.Sprintf(`UPDATE %s SET id = ? WHERE id = ?`, quoted), newID, oldID)
+	}
+	if err != nil {
+		return fmt.Errorf("re-keying typed row %s/%s: %w", table, oldID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("re-keying typed row %s/%s: %w", table, oldID, err)
+	}
+	if n > 1 {
+		return fmt.Errorf("re-keying typed row %s/%s changed %d rows", table, oldID, n)
+	}
+	return nil
+}
+
+func numericIDTypedTable(resourceType string) (table, quoted string, ok bool, err error) {
+	table, ok = typedListTableByResource[resourceType]
+	if !ok {
+		return "", "", false, nil
+	}
+	quoted, err = quoteNumericIDTable(table)
+	if err != nil {
+		return "", "", false, err
+	}
+	return table, quoted, true, nil
+}
+
+func typedNumericDataColumn(ctx context.Context, conn *sql.Conn, table string) (bool, error) {
+	cols, err := numericIDTextColumns(ctx, conn, table)
+	if err != nil {
+		return false, err
+	}
+	for _, col := range cols {
+		if col.name == "data" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func rewriteLeftoverTypedNumericIDs(ctx context.Context, conn *sql.Conn, subs map[string]string) error {
+	resourceByTable := make(map[string]string, len(typedListTableByResource))
+	for resourceType, table := range typedListTableByResource {
+		resourceByTable[table] = resourceType
+	}
+	for table, resourceType := range resourceByTable {
+		if err := rewriteLeftoverTypedTable(ctx, conn, table, resourceType, subs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func rewriteLeftoverTypedTable(ctx context.Context, conn *sql.Conn, table, resourceType string, subs map[string]string) error {
+	quoted, err := quoteNumericIDTable(table)
+	if err != nil {
+		return err
+	}
+	hasData, err := typedNumericDataColumn(ctx, conn, table)
+	if err != nil {
+		return err
+	}
+	if !hasData {
+		return nil
+	}
+	var afterID string
+	hasCursor := false
+	for {
+		query := fmt.Sprintf(`SELECT id, data FROM %s WHERE (instr(id, 'e+') > 0 OR instr(id, 'e-') > 0)`, quoted)
+		args := make([]any, 0, 2)
+		if hasCursor {
+			query += ` AND id > ?`
+			args = append(args, afterID)
+		}
+		query += ` ORDER BY id LIMIT ?`
+		args = append(args, numericIDLegacyBatchSize)
+		rows, err := conn.QueryContext(ctx, query, args...)
+		if err != nil {
+			return fmt.Errorf("querying typed numeric ids in %s: %w", table, err)
+		}
+		type typedIDRow struct {
+			id   string
+			data string
+		}
+		batch := make([]typedIDRow, 0, numericIDLegacyBatchSize)
+		for rows.Next() {
+			var row typedIDRow
+			var data sql.NullString
+			if err := rows.Scan(&row.id, &data); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("scanning typed numeric id in %s: %w", table, err)
+			}
+			if data.Valid {
+				row.data = data.String
+			}
+			batch = append(batch, row)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("reading typed numeric ids in %s: %w", table, err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("closing typed numeric ids in %s: %w", table, err)
+		}
+		if len(batch) == 0 {
+			return nil
+		}
+		for _, row := range batch {
+			if err := applyLeftoverTypedNumericID(ctx, conn, resourceType, row.id, row.data, subs); err != nil {
+				return err
+			}
+		}
+		afterID = batch[len(batch)-1].id
+		hasCursor = true
+		if len(batch) < numericIDLegacyBatchSize {
+			return nil
+		}
+	}
+}
+
+func applyLeftoverTypedNumericID(ctx context.Context, conn *sql.Conn, resourceType, id, data string, subs map[string]string) error {
+	ownLegacy, ownCanonical := "", ""
+	if data != "" {
+		if legacy, canonical, numeric, ok := classifyStoredNumericID(resourceType, []byte(data)); ok && numeric {
+			ownLegacy, ownCanonical = legacy, canonical
+		}
+	}
+	newData, dataChanged, err := rewriteParentIDJSON(resourceType, data, subs)
+	if err != nil {
+		return err
+	}
+	newID, idChanged := canonicalNumericStorageID(id, ownLegacy, ownCanonical, subs)
+	if !idChanged && !dataChanged {
+		return nil
+	}
+	dataOut := data
+	if dataChanged {
+		dataOut = newData
+	}
+	if !idChanged {
+		return updateTypedNumericData(ctx, conn, resourceType, id, dataOut)
+	}
+	return relocateTypedNumericID(ctx, conn, resourceType, id, newID, dataOut)
+}
+
+func rebuildResourcesFTSAfterNumericIDs(ctx context.Context, conn *sql.Conn) error {
+	exists, err := tableExists(ctx, conn, "resources_fts")
+	if err != nil || !exists {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `DROP TABLE IF EXISTS resources_fts`); err != nil {
+		return fmt.Errorf("dropping resources_fts after numeric ids: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, resourcesFTSCreateSQL); err != nil {
+		return fmt.Errorf("creating resources_fts after numeric ids: %w", err)
+	}
+	if err := rebuildResourcesFTS(ctx, conn); err != nil {
+		return fmt.Errorf("rebuilding resources_fts after numeric ids: %w", err)
 	}
 	return nil
 }
@@ -2400,6 +3227,11 @@ var resourceIDBaseOverrides = map[string]string{}
 // many-to-many sub-collections collapse every parent association onto the
 // child's bare id and silently keep only the last synced parent.
 var resourceParentKeyColumns = map[string][]string{}
+
+// injectedParentIDKeys is the parent-reference fields dependent sync writes
+// (parent_id, the parent FK column, and the path param). Other *_id fields
+// stay literal: a string external_id can equal some other row's legacy %v form.
+var injectedParentIDKeys = map[string][]string{}
 
 // ExtractResourceID resolves the bare resource id field that UpsertBatch
 // extracts from a resource item. For dependent resource types, UpsertBatch

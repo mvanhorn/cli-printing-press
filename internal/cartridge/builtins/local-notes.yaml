@@ -11,15 +11,16 @@ auth:
   strategy: none
 commands:
   search:
-    description: Search local Markdown documents matching a glob pattern (defaults to ~/Documents/Last30Days/*.md).
+    description: Search local Markdown documents under ~/Documents matching a relative glob pattern (defaults to *.md).
     driver: local-files
+    root: "~/Documents"
     glob: "{glob}"
     format: markdown
     params:
       glob:
         type: string
-        default: "~/Documents/Last30Days/*.md"
-        description: File glob pattern to scan
+        default: "*.md"
+        description: Relative file glob pattern under ~/Documents to scan
       query:
         type: string
         default: ""

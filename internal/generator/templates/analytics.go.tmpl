@@ -333,7 +333,12 @@ func runGroupBy(out io.Writer, db *store.Store, resourceType, field string, limi
 	if nullCount > 0 {
 		sorted = append(sorted, kv{Value: nil, Count: nullCount})
 	}
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Count > sorted[j].Count })
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].Count != sorted[j].Count {
+			return sorted[i].Count > sorted[j].Count
+		}
+		return groupByKeyLess(sorted[i].Value, sorted[j].Value)
+	})
 	if limit > 0 && len(sorted) > limit {
 		sorted = sorted[:limit]
 	}
@@ -351,6 +356,13 @@ func runGroupBy(out io.Writer, db *store.Store, resourceType, field string, limi
 }
 
 const missingGroupLabel = "(none)"
+
+func groupByKeyLess(a, b any) bool {
+	if a == nil || b == nil {
+		return a != nil && b == nil
+	}
+	return fmt.Sprint(a) < fmt.Sprint(b)
+}
 
 func formatGroupByValue(v any) string {
 	if v == nil {

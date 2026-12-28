@@ -2,8 +2,12 @@ package reachability
 
 import (
 	"context"
+	"crypto/x509"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -295,4 +299,150 @@ func TestProbe_RealHTTPTestServer(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, ModeStandardHTTP, result.Mode)
 	assert.Equal(t, 200, result.Probes[0].Status)
+}
+
+func clearProxyEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy", "REQUEST_METHOD"} {
+		t.Setenv(k, "")
+	}
+}
+
+func TestBuildClient_SurfChromeUsesUTLSTransport(t *testing.T) {
+	client, err := buildClient(TransportSurfChrome, Options{Timeout: 7 * time.Second})
+	require.NoError(t, err)
+	assert.Equal(t, 7*time.Second, client.Timeout)
+	assert.NotNil(t, client.Jar)
+
+	headers, ok := client.Transport.(chromeHeaderTripper)
+	require.True(t, ok, "chrome client must send Chrome headers, got %T", client.Transport)
+	ct, ok := headers.next.(*chromeTransport)
+	require.True(t, ok, "chrome client must use the uTLS transport, got %T", headers.next)
+	require.NotNil(t, ct.h2, "HTTP/2 transport is required")
+	assert.NotNil(t, ct.h2.DialTLSContext, "HTTP/2 must dial through uTLS")
+	require.NotNil(t, ct.h1)
+	assert.NotNil(t, ct.h1.DialTLSContext, "HTTP/1.1 fallback must dial through uTLS")
+	assert.Nil(t, ct.h1.Proxy, "proxying is done inside the uTLS dialer")
+	assert.Empty(t, ct.h1.TLSNextProto, "HTTP/1.1 fallback must not upgrade to h2 through crypto/tls")
+	assert.Equal(t, 7*time.Second, ct.h1.ResponseHeaderTimeout)
+}
+
+func tlsTestServer(t *testing.T, h2 bool, handler http.HandlerFunc) (*httptest.Server, *chromeDialOptions) {
+	t.Helper()
+	srv := httptest.NewUnstartedServer(handler)
+	srv.EnableHTTP2 = h2
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	// The httptest certificate is issued for example.com.
+	return srv, &chromeDialOptions{pool: pool, serverName: "example.com"}
+}
+
+func chromeTestClient(t *testing.T, roots *chromeDialOptions) (*http.Client, *chromeTransport) {
+	t.Helper()
+	ct, err := newChromeTransport(5*time.Second, roots)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		ct.h1.CloseIdleConnections()
+		ct.h2.CloseIdleConnections()
+	})
+	return &http.Client{Timeout: 5 * time.Second, Transport: chromeHeaderTripper{next: ct}}, ct
+}
+
+func TestChromeTransport_NegotiatesHTTP2WithChromeHeaders(t *testing.T) {
+	clearProxyEnv(t)
+	var gotProto int
+	var gotHeaders http.Header
+	srv, roots := tlsTestServer(t, true, func(w http.ResponseWriter, r *http.Request) {
+		gotProto = r.ProtoMajor
+		gotHeaders = r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	})
+	client, ct := chromeTestClient(t, roots)
+
+	resp, err := client.Get(srv.URL)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+
+	assert.Equal(t, 2, resp.ProtoMajor)
+	assert.Equal(t, 2, gotProto)
+	assert.Equal(t, chromeUserAgent, gotHeaders.Get("User-Agent"))
+	assert.Equal(t, chromeSecCHUA, gotHeaders.Get("sec-ch-ua"))
+	assert.Equal(t, chromeAcceptLanguage, gotHeaders.Get("Accept-Language"))
+	assert.Empty(t, ct.h1Hosts, "an h2 server must not be marked HTTP/1.1-only")
+}
+
+func TestChromeTransport_FallsBackToHTTP1(t *testing.T) {
+	clearProxyEnv(t)
+	var gotProto int
+	srv, roots := tlsTestServer(t, false, func(w http.ResponseWriter, r *http.Request) {
+		gotProto = r.ProtoMajor
+		w.WriteHeader(http.StatusOK)
+	})
+	client, ct := chromeTestClient(t, roots)
+
+	for range 2 {
+		resp, err := client.Get(srv.URL)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		assert.Equal(t, 1, resp.ProtoMajor)
+	}
+	assert.Equal(t, 1, gotProto)
+	assert.True(t, ct.h1Hosts[strings.TrimPrefix(srv.URL, "https://")], "HTTP/1.1-only host must be remembered")
+}
+
+func TestChromeTransport_VerifiesCertificates(t *testing.T) {
+	clearProxyEnv(t)
+	srv, _ := tlsTestServer(t, true, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	// No root pool: the system roots do not trust the httptest certificate.
+	client, _ := chromeTestClient(t, nil)
+
+	resp, err := client.Get(srv.URL)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	require.Error(t, err, "an untrusted certificate must fail the handshake")
+}
+
+func TestProbe_SurfChromeRungReportsTLSFailure(t *testing.T) {
+	clearProxyEnv(t)
+	srv, _ := tlsTestServer(t, true, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	result, err := Probe(context.Background(), srv.URL, Options{ProbeOnly: ProbeOnlySurf, Timeout: 5 * time.Second})
+	require.NoError(t, err)
+	require.Len(t, result.Probes, 1)
+	assert.Equal(t, TransportSurfChrome, result.Probes[0].Transport)
+	assert.Equal(t, 0, result.Probes[0].Status)
+	assert.Contains(t, result.Probes[0].Error, "request:")
+	assert.Equal(t, ModeUnknown, result.Mode)
+}
+
+// The probe must impersonate the identity printed CLIs ship, so a probe pass
+// predicts what the printed transport sees.
+func TestChromeIdentityMatchesPrintedProfile(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "generator", "templates", "chrome_profile.go.tmpl"))
+	require.NoError(t, err)
+	tmpl := string(raw)
+
+	m := regexp.MustCompile(`chromeMajor = "(\d+)"`).FindStringSubmatch(tmpl)
+	require.Len(t, m, 2, "chromeMajor not found in chrome_profile.go.tmpl")
+	assert.Equal(t, m[1], chromeMajor)
+
+	for _, want := range []string{
+		"utls.HelloChrome_Auto",
+		"chromeAccept          = \"" + chromeAccept + "\"",
+		"chromeAcceptLanguage  = \"" + chromeAcceptLanguage + "\"",
+		"chromeSecCHUAMobile   = \"" + chromeSecCHUAMobile + "\"",
+		"chromeSecCHUAPlatform = `" + chromeSecCHUAPlatform + "`",
+		"chromeHeaderTableSize = 65536",
+		`chromeUserAgent       = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + chromeMajor + ".0.0.0 Safari/537.36"`,
+		"chromeSecCHUA         = `\"Not:A-Brand\";v=\"99\", \"Google Chrome\";v=\"` + chromeMajor + `\", \"Chromium\";v=\"` + chromeMajor + `\"`",
+	} {
+		assert.Contains(t, tmpl, want)
+	}
 }

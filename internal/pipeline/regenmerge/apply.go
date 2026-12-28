@@ -230,6 +230,8 @@ func Apply(report *MergeReport, opts Options) error {
 		return fmt.Errorf("refreshing CLI manifest provenance: %w", err)
 	}
 
+	// removed_files that the fresh tree re-emitted fail here. Dry-run names
+	// them on the report; apply does not keep the file.
 	if err := pipeline.ValidatePatchRecords(tempDir); err != nil {
 		cleanup()
 		return fmt.Errorf("recorded patches no longer match the merged tree: %w", err)

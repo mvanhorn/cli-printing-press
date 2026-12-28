@@ -53,13 +53,6 @@ func RewriteModulePathReferences(dir, oldPath, newPath string) error {
 		return nil
 	}
 
-	// Replace known non-Go subpath references, plus Go import declarations.
-	// This avoids corrupting command Use strings, User-Agent headers,
-	// config paths, and other runtime literals that contain the CLI name.
-	replacements := []struct{ old, new string }{
-		{oldPath + "/internal/", newPath + "/internal/"}, // Go imports, goreleaser ldflags
-	}
-
 	return filepath.WalkDir(dir, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -77,35 +70,76 @@ func RewriteModulePathReferences(dir, oldPath, newPath string) error {
 			return fmt.Errorf("reading %s: %w", path, err)
 		}
 
-		result := string(content)
-		if strings.HasSuffix(path, ".go") {
-			result = rewriteGoImportModulePaths(result, oldPath, newPath)
+		updated, err := rewriteModulePathFileContent(path, content, oldPath, newPath)
+		if err != nil {
+			return err
 		}
-		for _, r := range replacements {
-			result = replaceModulePathToken(result, r.old, r.new)
+		if string(updated) == string(content) {
+			return nil
 		}
-		result = rewriteModuleInstallPaths(result, oldPath, newPath)
-		result = rewriteGitHubRepoURLs(result, oldPath, newPath)
-		if result == string(content) {
-			return nil // no changes needed
-		}
-
-		// Reformat rewritten Go source. Swapping the module path changes
-		// import-path length and alphabetical order, so a string-only
-		// replace leaves the import block out of gofmt order. Without this
-		// pass every published CLI's imports drift from gofmt-clean — the
-		// generator emits clean code, but the publish-time rewrite undoes
-		// it. Reformatting here keeps published output clean by construction.
-		if strings.HasSuffix(path, ".go") {
-			formatted, ferr := format.Source([]byte(result))
-			if ferr != nil {
-				return fmt.Errorf("gofmt after module-path rewrite of %s: %w", path, ferr)
-			}
-			result = string(formatted)
-		}
-
-		return os.WriteFile(path, []byte(result), 0o644)
+		return os.WriteFile(path, updated, 0o644)
 	})
+}
+
+// rewriteModulePathFileContent applies the publish module-path rewrite to one
+// file. Go files that change are gofmt'd, matching RewriteModulePathReferences.
+func rewriteModulePathFileContent(path string, content []byte, oldPath, newPath string) ([]byte, error) {
+	result, changed := rewriteModulePathText(path, string(content), oldPath, newPath)
+	if !changed {
+		return content, nil
+	}
+	if strings.HasSuffix(path, ".go") {
+		// Swapping the module path changes import-path length and
+		// alphabetical order, so a string-only replace leaves the import
+		// block out of gofmt order.
+		formatted, err := format.Source([]byte(result))
+		if err != nil {
+			return nil, fmt.Errorf("gofmt after module-path rewrite of %s: %w", path, err)
+		}
+		return formatted, nil
+	}
+	return []byte(result), nil
+}
+
+// rewriteModulePathText rewrites import-style module references. Command Use
+// strings, User-Agent headers, and config paths that merely contain the CLI
+// name are left untouched.
+func rewriteModulePathText(path, content, oldPath, newPath string) (string, bool) {
+	if oldPath == "" || oldPath == newPath {
+		return content, false
+	}
+	slash := filepath.ToSlash(path)
+	if slash == "go.mod" || strings.HasSuffix(slash, "/go.mod") {
+		updated := strings.Replace(content, "module "+oldPath, "module "+newPath, 1)
+		return updated, updated != content
+	}
+	if !hasRewriteExtension(path) {
+		return content, false
+	}
+	result := content
+	if strings.HasSuffix(path, ".go") {
+		result = rewriteGoImportModulePaths(result, oldPath, newPath)
+	}
+	result = replaceModulePathToken(result, oldPath+"/internal/", newPath+"/internal/")
+	result = rewriteModuleInstallPaths(result, oldPath, newPath)
+	result = rewriteGitHubRepoURLs(result, oldPath, newPath)
+	return result, result != content
+}
+
+// NormalizePublishCompareContent rewrites module-path references the way
+// publish package does, then gofmts Go source. Catalog drift compares this
+// form so the rewrite and the formatting it introduces are not drift.
+func NormalizePublishCompareContent(rel string, content []byte, oldPath, newPath string) []byte {
+	updated := content
+	if text, changed := rewriteModulePathText(rel, string(content), oldPath, newPath); changed {
+		updated = []byte(text)
+	}
+	if strings.HasSuffix(filepath.ToSlash(rel), ".go") {
+		if formatted, err := format.Source(updated); err == nil {
+			return formatted
+		}
+	}
+	return updated
 }
 
 func rewriteGoImportModulePaths(content, oldPath, newPath string) string {

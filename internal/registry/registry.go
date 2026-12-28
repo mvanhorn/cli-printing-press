@@ -155,6 +155,49 @@ func (c *Client) Load(ctx context.Context, forceRefresh bool) (*Catalog, error) 
 	return &Catalog{SchemaVersion: 2}, nil
 }
 
+func (c *Client) loadCachedCatalog() *Catalog {
+	if c.CachePath != "" {
+		if cat, err := readCatalogFile(c.CachePath); err == nil {
+			return cat
+		}
+	}
+	if c.LocalRepoPath != "" {
+		if cat, err := readCatalogFile(c.LocalRepoPath); err == nil {
+			return cat
+		}
+	}
+	return nil
+}
+
+func catalogRouteDecision(trimmed, host string, match *Entry, alternatives []string, fallback string) *RouteDecision {
+	_, isInstalled := InstalledBinaryPath(match.Name)
+	var examples []string
+	if isInstalled {
+		examples = ExtractSkillExamples(match.Name, 4)
+	}
+	return &RouteDecision{
+		Matched:         true,
+		Input:           trimmed,
+		Host:            host,
+		App:             match.Name,
+		Mode:            "prebuilt-binary",
+		Installed:       isInstalled,
+		Description:     match.Description,
+		Examples:        examples,
+		Alternatives:    alternatives,
+		MCPCall:         map[string]any{"tool": "pp_run", "arguments": map[string]any{"app": match.Name, "command": "--help"}},
+		RecommendedCmd:  fmt.Sprintf("pp run %s --help", match.Name),
+		InstallCmd:      fmt.Sprintf("pp use %s", match.Name),
+		BrowserFallback: fallback,
+		EstimatedSavings: &SavingsEstimate{
+			BrowserMS:     4500,
+			PPMS:          180,
+			BrowserTokens: 12000,
+			PPTokens:      180,
+		},
+	}
+}
+
 // Search ranks catalog entries matching query and optional category.
 func (c *Client) Search(cat *Catalog, query, category string, limit int) []Entry {
 	if cat == nil {
@@ -313,42 +356,15 @@ func (c *Client) Route(ctx context.Context, input string) (*RouteDecision, error
 		}
 	}
 
-	// 3. Check 616+ Printing Press Library registry entries.
-	cat, _ := c.Load(ctx, false)
-	if cat != nil {
+	// 3a. Check locally cached/repo registry entries without hitting the network.
+	if cat := c.loadCachedCatalog(); cat != nil {
 		if match, alts := matchCatalogEntry(cat, trimmed, host); match != nil {
-			_, isInstalled := InstalledBinaryPath(match.Name)
-			recCmd := fmt.Sprintf("pp run %s --help", match.Name)
-			var examples []string
-			if isInstalled {
-				examples = ExtractSkillExamples(match.Name, 4)
-			}
-			return &RouteDecision{
-				Matched:         true,
-				Input:           trimmed,
-				Host:            host,
-				App:             match.Name,
-				Mode:            "prebuilt-binary",
-				Installed:       isInstalled,
-				Description:     match.Description,
-				Examples:        examples,
-				Alternatives:    alts,
-				MCPCall:         map[string]any{"tool": "pp_run", "arguments": map[string]any{"app": match.Name, "command": "--help"}},
-				RecommendedCmd:  recCmd,
-				InstallCmd:      fmt.Sprintf("pp use %s", match.Name),
-				BrowserFallback: fallback,
-				EstimatedSavings: &SavingsEstimate{
-					BrowserMS:     4500,
-					PPMS:          180,
-					BrowserTokens: 12000,
-					PPTokens:      180,
-				},
-			}, nil
+			return catalogRouteDecision(trimmed, host, match, alts, fallback), nil
 		}
 	}
 
-	// 4. Only after no explicit app name or domain matched anywhere, check
-	// topic aliases on installed and built-in cartridges.
+	// 3b. Check topic aliases on installed and built-in cartridges before
+	// blocking on a cold network fetch.
 	if host == "" {
 		for _, cart := range installed {
 			if matchCartridgeAlias(cart, trimmed) {
@@ -359,6 +375,14 @@ func (c *Client) Route(ctx context.Context, input string) (*RouteDecision, error
 			if matchCartridgeAlias(cart, trimmed) {
 				return buildCartridgeDecision(trimmed, host, cart, true, fallback), nil
 			}
+		}
+	}
+
+	// 4. Cold-cache network lookup against the full Printing Press Library.
+	cat, _ := c.Load(ctx, false)
+	if cat != nil {
+		if match, alts := matchCatalogEntry(cat, trimmed, host); match != nil {
+			return catalogRouteDecision(trimmed, host, match, alts, fallback), nil
 		}
 	}
 
@@ -792,15 +816,12 @@ func (c *Client) Install(ctx context.Context, slug string) (*InstallResult, erro
 		return nil, fmt.Errorf("app %q not found in catalog (try `pp search %s` or `pp record <url>`)", clean, clean)
 	}
 
+	// Releases in printing-press-library publish binaries named `<slug>-pp-cli`,
+	// even when entry.Release.CLIName omits a suffix from the slug.
 	cliName := clean + "-pp-cli"
 	version := "current"
-	if entry.Release != nil {
-		if entry.Release.CLIName != "" {
-			cliName = entry.Release.CLIName
-		}
-		if entry.Release.Version != "" {
-			version = entry.Release.Version
-		}
+	if entry.Release != nil && entry.Release.Version != "" {
+		version = entry.Release.Version
 	}
 
 	assetName := releaseAssetName(cliName, runtime.GOOS, runtime.GOARCH)
@@ -836,20 +857,31 @@ func (c *Client) Install(ctx context.Context, slug string) (*InstallResult, erro
 		localName += ".exe"
 	}
 	destPath := filepath.Join(binDir, localName)
-	tmpPath := destPath + ".tmp"
-	if err := os.WriteFile(tmpPath, binBytes, 0o755); err != nil {
-		return nil, err
+
+	// Best-effort focused SKILL.md download (network, outside the app lock).
+	var skillBytes []byte
+	if c.SkillBaseURL != "" {
+		skillURL := fmt.Sprintf("%s/pp-%s/SKILL.md", strings.TrimRight(c.SkillBaseURL, "/"), clean)
+		if b, err := c.downloadBytes(ctx, skillURL, 2<<20); err == nil && len(b) > 0 {
+			skillBytes = b
+		}
 	}
-	if err := os.Rename(tmpPath, destPath); err != nil {
-		_ = os.Remove(tmpPath)
+
+	lockPath, err := cartridge.LockfilePath()
+	if err != nil {
 		return nil, err
 	}
 
-	// Best-effort focused SKILL.md download.
+	// Hold a per-app lock while publishing the binary, its skill and its pin so
+	// concurrent installs of the same app cannot interleave: the binary on disk
+	// and the lockfile pin always come from the same install.
 	skillPath := ""
-	if c.SkillBaseURL != "" {
-		skillURL := fmt.Sprintf("%s/pp-%s/SKILL.md", strings.TrimRight(c.SkillBaseURL, "/"), clean)
-		if skillBytes, err := c.downloadBytes(ctx, skillURL, 2<<20); err == nil && len(skillBytes) > 0 {
+	installLock := filepath.Join(home, "locks", "install-"+clean+".lock")
+	err = cartridge.WithFileLock(installLock, 2*time.Minute, func() error {
+		if err := writeExecutableAtomic(binDir, destPath, binBytes); err != nil {
+			return err
+		}
+		if len(skillBytes) > 0 {
 			skillDir := filepath.Join(home, "skills", "pp-"+clean)
 			if os.MkdirAll(skillDir, 0o700) == nil {
 				target := filepath.Join(skillDir, "SKILL.md")
@@ -858,23 +890,19 @@ func (c *Client) Install(ctx context.Context, slug string) (*InstallResult, erro
 				}
 			}
 		}
-	}
-
-	lockPath, err := cartridge.LockfilePath()
-	if err != nil {
-		return nil, err
-	}
-	if err := cartridge.UpdateLockfile(lockPath, func(lf *cartridge.Lockfile) error {
-		lf.Pin(cartridge.LockEntry{
-			Kind:    "binary",
-			Name:    clean,
-			Version: version,
-			SHA256:  actualHash,
-			Path:    destPath,
-			Source:  assetURL,
+		return cartridge.UpdateLockfile(lockPath, func(lf *cartridge.Lockfile) error {
+			lf.Pin(cartridge.LockEntry{
+				Kind:    "binary",
+				Name:    clean,
+				Version: version,
+				SHA256:  actualHash,
+				Path:    destPath,
+				Source:  assetURL,
+			})
+			return nil
 		})
-		return nil
-	}); err != nil {
+	})
+	if err != nil {
 		return nil, err
 	}
 
@@ -887,6 +915,35 @@ func (c *Client) Install(ctx context.Context, slug string) (*InstallResult, erro
 		SkillPath: skillPath,
 		ZeroGo:    true,
 	}, nil
+}
+
+// writeExecutableAtomic writes data to a uniquely named temp file in dir and
+// renames it over destPath, so a concurrent writer never shares the temp path.
+func writeExecutableAtomic(dir, destPath string, data []byte) error {
+	f, err := os.CreateTemp(dir, "."+filepath.Base(destPath)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := f.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		cleanup()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0o755); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
 }
 
 // InstalledBinaryPath locates a previously installed prebuilt PPL binary under ~/.pp/bin/.
