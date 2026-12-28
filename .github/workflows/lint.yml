@@ -140,12 +140,18 @@ jobs:
     runs-on: ubuntu-latest
     needs: test-changes
     if: needs.test-changes.outputs.needs_tests == 'true'
-    timeout-minutes: 10
+    timeout-minutes: 15
+    # The generator suite does not fit one job, so scripts/generator_test_shards.py
+    # splits it by measured cost, as in main-ci.yml. Keep the generator-N entries
+    # in step with shard_total below; the planner's unit test enforces it.
     strategy:
       fail-fast: false
       matrix:
         include:
-          - shard: generator
+          - shard: generator-0
+          - shard: generator-1
+          - shard: generator-2
+          - shard: generator-3
           - shard: pipeline
           - shard: cli
           - shard: rest
@@ -163,9 +169,15 @@ jobs:
         run: |
           set -o pipefail
 
+          run_partition=false
+
           case "${{ matrix.shard }}" in
-            generator)
-              packages=(./internal/generator/...)
+            generator-*)
+              packages=(./internal/generator)
+              run_partition=true
+              shard_index="${{ matrix.shard }}"
+              shard_index="${shard_index#generator-}"
+              shard_total=4
               ;;
             pipeline)
               packages=(./internal/pipeline/...)
@@ -185,8 +197,29 @@ jobs:
           printf 'Testing packages:\n'
           printf '  %s\n' "${packages[@]}"
 
-          go test -short -json -timeout 12m "${packages[@]}" 2>&1 | tee /tmp/go-test.json
-          status=${PIPESTATUS[0]}
+          if [[ "$run_partition" == "true" ]]; then
+            test_list=/tmp/go-test-list.txt
+            selected_list=/tmp/go-test-selected.txt
+            go test -list '^(Test|Example|Fuzz)' "${packages[0]}" > "$test_list"
+            python3 scripts/generator_test_shards.py select --total "$shard_total" --index "$shard_index" < "$test_list" > "$selected_list"
+            pattern="$(
+              python3 -c 'import re, sys; names = [line.strip() for line in sys.stdin if line.strip()]; print("^(" + "|".join(re.escape(name) for name in names) + ")$")' < "$selected_list"
+            )"
+            echo "Selected $(wc -l < "$selected_list") top-level tests for shard ${{ matrix.shard }}."
+            set +e
+            go test -short -json -timeout 12m -run "$pattern" "${packages[@]}" 2>&1 | tee /tmp/go-test.json
+            status=${PIPESTATUS[0]}
+            set -e
+            # Only a green run can prove coverage; a failed run keeps its own exit status.
+            if [[ "$status" -eq 0 ]]; then
+              python3 scripts/generator_test_shards.py verify --selected "$selected_list" --events /tmp/go-test.json || status=$?
+            fi
+          else
+            set +e
+            go test -short -json -timeout 12m "${packages[@]}" 2>&1 | tee /tmp/go-test.json
+            status=${PIPESTATUS[0]}
+            set -e
+          fi
 
           python3 - /tmp/go-test.json <<'PY'
           import json

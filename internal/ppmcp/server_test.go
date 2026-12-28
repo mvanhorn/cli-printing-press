@@ -75,6 +75,9 @@ func TestMCPHandshakeToolsListAndRoute(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(firstContent["text"].(string)), &decision))
 	assert.Equal(t, "espn", decision["app"])
 	assert.Equal(t, "pp run espn scoreboard --compact", decision["recommended_cmd"])
+	assert.NotEmpty(t, decision["mcp_hint"])
+	assert.NotNil(t, decision["mcp_call"])
+	assert.Contains(t, decision["commands"], "schedule")
 
 	// pp_discover must include local cartridges with their commands.
 	discResp := srv.Handle(context.Background(), rpcRequest{
@@ -108,7 +111,7 @@ func TestMCPRunVerifiedBinaryGuardsConfirmationBooleansAndOverflow(t *testing.T)
 	binDir := filepath.Join(ppHome, "bin")
 	require.NoError(t, os.MkdirAll(binDir, 0o700))
 	binPath := filepath.Join(binDir, "demo-pp-cli")
-	script := []byte("#!/bin/sh\nif [ \"$1\" = \"flood\" ]; then s=aaaaaaaaaaaaaaaa; while [ ${#s} -lt 600000 ]; do s=$s$s; done; printf '%s' $s; exit 0; fi\nprintf '%s\\n' \"$*\"\n")
+	script := []byte("#!/bin/sh\nif [ \"$1\" = \"flood\" ]; then s=aaaaaaaaaaaaaaaa; while [ ${#s} -lt 600000 ]; do s=$s$s; done; printf '%s' $s; exit 0; fi\nif [ \"$1\" = \"authfail\" ]; then echo 'Not authenticated. Run demo auth login' >&2; exit 1; fi\nprintf '%s\\n' \"$*\"\n")
 	require.NoError(t, os.WriteFile(binPath, script, 0o755))
 
 	sum := sha256.Sum256(script)
@@ -149,6 +152,19 @@ func TestMCPRunVerifiedBinaryGuardsConfirmationBooleansAndOverflow(t *testing.T)
 	txt := resMap["content"].([]map[string]any)[0]["text"].(string)
 	assert.Contains(t, txt, "--json=false")
 
+	// Flags must land before "--", or the child reads them as positional
+	// arguments and runs the command for real.
+	sepResp := srv.Handle(context.Background(), rpcRequest{
+		JSONRPC: "2.0",
+		ID:      15,
+		Method:  "tools/call",
+		Params:  json.RawMessage(`{"name":"pp_run","arguments":{"app":"demo","command":"items create","args":["--","-name"],"params":{"json":true},"dry_run":true,"limit":5}}`),
+	})
+	sepMap := sepResp.Result.(map[string]any)
+	assert.Nil(t, sepMap["isError"])
+	sepTxt := sepMap["content"].([]map[string]any)[0]["text"].(string)
+	assert.Contains(t, sepTxt, "items create --json=true --dry-run --limit 5 -- -name")
+
 	// 3. Output exceeding 512 KiB budget must return an explicit error.
 	floodResp := srv.Handle(context.Background(), rpcRequest{
 		JSONRPC: "2.0",
@@ -160,6 +176,32 @@ func TestMCPRunVerifiedBinaryGuardsConfirmationBooleansAndOverflow(t *testing.T)
 	assert.Equal(t, true, floodMap["isError"])
 	floodTxt := floodMap["content"].([]map[string]any)[0]["text"].(string)
 	assert.Contains(t, floodTxt, "exceeded")
+
+	// 4. via_browse=true on a prebuilt binary must return a structured handoff error.
+	viaResp := srv.Handle(context.Background(), rpcRequest{
+		JSONRPC: "2.0",
+		ID:      13,
+		Method:  "tools/call",
+		Params:  json.RawMessage(`{"name":"pp_run","arguments":{"app":"demo","command":"list","via_browse":true}}`),
+	})
+	viaMap := viaResp.Result.(map[string]any)
+	assert.Equal(t, true, viaMap["isError"])
+	viaTxt := viaMap["content"].([]map[string]any)[0]["text"].(string)
+	assert.Contains(t, viaTxt, "via_browse is only supported for HTTP/GraphQL Cartridges")
+	assert.Contains(t, viaTxt, `"handoff"`)
+
+	// 5. Auth failures from a prebuilt binary must return a structured auth handoff.
+	authResp := srv.Handle(context.Background(), rpcRequest{
+		JSONRPC: "2.0",
+		ID:      14,
+		Method:  "tools/call",
+		Params:  json.RawMessage(`{"name":"pp_run","arguments":{"app":"demo","command":"authfail"}}`),
+	})
+	authMap := authResp.Result.(map[string]any)
+	assert.Equal(t, true, authMap["isError"])
+	authTxt := authMap["content"].([]map[string]any)[0]["text"].(string)
+	assert.Contains(t, authTxt, `"class": "auth_error"`)
+	assert.Contains(t, authTxt, `"handoff"`)
 }
 
 func TestToolDefinitionsIncludeSafetyAnnotations(t *testing.T) {
@@ -252,12 +294,12 @@ func TestMCPRunVerifiedBinarySecurityGates(t *testing.T) {
 	}
 	for _, tc := range blockedCases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, callErr := runVerifiedBinaryMCP(context.Background(), "demo", binPath, tc.cmd, tc.args)
+			_, callErr := (&Server{}).runVerifiedBinaryMCP(context.Background(), "demo", binPath, tc.cmd, tc.args)
 			assert.Error(t, callErr)
 		})
 	}
 
-	payload, err := runVerifiedBinaryMCP(context.Background(), "demo", binPath, "items delete", map[string]any{
+	payload, err := (&Server{}).runVerifiedBinaryMCP(context.Background(), "demo", binPath, "items delete", map[string]any{
 		"args":             []any{"--force"},
 		"confirm_mutation": true,
 	})
@@ -273,7 +315,7 @@ func TestMCPRunVerifiedBinarySecurityGates(t *testing.T) {
 		assert.NotEqual(t, "--yes", tok)
 	}
 
-	_, err = runVerifiedBinaryMCP(context.Background(), "demo", binPath, "profile show", map[string]any{
+	_, err = (&Server{}).runVerifiedBinaryMCP(context.Background(), "demo", binPath, "profile show", map[string]any{
 		"args":   []any{"-HContent-Type: application/json"},
 		"params": map[string]any{"json": false},
 	})
