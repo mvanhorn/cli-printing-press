@@ -10072,22 +10072,26 @@ func endpointHasRequestParams(endpoint spec.Endpoint) bool {
 }
 
 // endpointReplaySafe returns the ReplaySafeHeader marker value the
-// generated command sends for a mutating endpoint: "false" when the client
-// must not replay it after a transport error or 5xx, "true" when the spec
-// or the upload default marked it, and "" otherwise. Ambiguous-failure
+// generated command sends: "false" when the client must not replay the
+// request after a transport error or 5xx, "true" when the spec or the
+// upload default marked a write, and "" otherwise. Ambiguous-failure
 // replay itself stays limited to GET, HEAD, OPTIONS, and explicit read
-// intent; "false" still wins over read intent. An explicit
-// x-pp-replay-safe wins. Without one, only file uploads to an
-// upload-named endpoint are marked true. A file-carrying POST that starts
-// billable work (transcription, generation) is not upload-named.
+// intent; "false" still wins over read intent, so an explicit false is
+// emitted for reads as well as writes. An explicit x-pp-replay-safe wins.
+// Without one, only file uploads to an upload-named endpoint are marked
+// true. A file-carrying POST that starts billable work (transcription,
+// generation) is not upload-named.
 func endpointReplaySafe(endpoint spec.Endpoint) string {
-	switch strings.ToUpper(strings.TrimSpace(endpoint.Method)) {
-	case "POST", "PUT", "PATCH", "DELETE":
-	default:
-		return ""
-	}
 	if value, set := endpoint.ReplaySafeOverride(); set {
-		return strconv.FormatBool(value)
+		if !value {
+			return "false"
+		}
+		switch strings.ToUpper(strings.TrimSpace(endpoint.Method)) {
+		case "POST", "PUT", "PATCH", "DELETE":
+			return "true"
+		default:
+			return ""
+		}
 	}
 	method := strings.ToUpper(strings.TrimSpace(endpoint.Method))
 	if (method == "POST" || method == "PATCH") && endpointCarriesFile(endpoint) && endpointLooksLikeUpload(endpoint) {

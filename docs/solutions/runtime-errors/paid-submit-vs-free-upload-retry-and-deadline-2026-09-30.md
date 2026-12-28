@@ -66,8 +66,12 @@ The generator now emits the same split for every printed CLI:
   otherwise only file-carrying endpoints with an `upload`/`uploads` path
   segment are marked. Ambiguous-failure replay is limited to GET, HEAD,
   OPTIONS, or explicit read intent. An explicit `false` still forbids
-  replay. HTTP method conventions and a caller-supplied `Idempotency-Key`
-  do not establish provider-side deduplication. A general "multipart is
+  replay, including on GET, HEAD, and OPTIONS, and the generated command
+  emits that marker for those reads. HTTP method conventions and a
+  caller-supplied `Idempotency-Key` do not establish provider-side
+  deduplication. Writes that must not replay also disable Go Transport's
+  reused-connection resend, which otherwise treats `Idempotency-Key` as
+  proof that a POST may be sent again inside `Do`. A general "multipart is
   safe" rule would be wrong: a file-carrying transcription or generation
   POST is billed.
 - Requests that carry a file get `--timeout + size / 128 KiB/s` per attempt

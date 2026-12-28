@@ -170,6 +170,8 @@ func TestEndpointReplaySafeClassification(t *testing.T) {
 	optedOut.ReplaySafe = new(false)
 	optedIn := jsonSubmit
 	optedIn.ReplaySafe = new(true)
+	getOptOut := uploaderRead
+	getOptOut.ReplaySafe = new(false)
 
 	cases := map[string]struct {
 		endpoint spec.Endpoint
@@ -182,6 +184,7 @@ func TestEndpointReplaySafeClassification(t *testing.T) {
 		"GET keeps default":                   {uploaderRead, ""},
 		"explicit opt-out wins over upload":   {optedOut, "false"},
 		"explicit opt-in wins for JSON POSTs": {optedIn, "true"},
+		"explicit GET opt-out is emitted":     {getOptOut, "false"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

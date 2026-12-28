@@ -1687,7 +1687,8 @@ Rules:
 - Applies only at the operation level.
 - Set `false` on any endpoint that starts billable work (a generation or
   transcription submit), even when it is upload-shaped. A replayed paid
-  submit can start and bill the same job more than once.
+  submit can start and bill the same job more than once. The generated
+  command and MCP tool emit the false marker for reads as well as writes.
 - Set `true` as a marker that the request is free to repeat. Ambiguous-failure
   retry stays on GET, HEAD, OPTIONS, and explicit read intent.
 - Internal YAML uses the same boolean as `replay_safe:`.

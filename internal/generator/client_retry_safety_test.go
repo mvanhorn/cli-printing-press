@@ -25,6 +25,7 @@ func TestGeneratedClientRetrySafety(t *testing.T) {
 	require.Contains(t, clientSrc, "timed out waiting %s for rate-limit budget to refill")
 	require.Contains(t, clientSrc, "const maxRateLimitRefills = 1")
 	require.Contains(t, clientSrc, "canRetryAmbiguousFailure := readOnlyIntent || (!mutationIntent && (method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions))")
+	require.Contains(t, clientSrc, "httpClient = clientWithoutAmbiguousTransportReplay(httpClient)")
 	require.Contains(t, clientSrc, "canRetryRejectedRequest := readOnlyIntent || (!mutationIntent && platform.CanRetryRequest(method, requestIdempotencyKey(c.Config, headerOverrides)))")
 	require.Contains(t, clientSrc, "if canRetryRejectedRequest && maxRetries > 0 && attempt >= maxRetries && rateLimitRefills < maxRateLimitRefills {")
 	require.NotContains(t, clientSrc, "canRetryAmbiguousFailure = true")
@@ -48,8 +49,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -167,6 +170,101 @@ func TestRetrySafety_ReplaySafeFalseBlocksGETServerError(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("GET replay-safe=false calls = %d, want 1", calls)
+	}
+}
+
+func TestRetrySafety_KeyedPOSTNotResentOnReusedConnection(t *testing.T) {
+	var mu sync.Mutex
+	posts := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/warm" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(` + "`{}`" + `))
+			return
+		}
+		mu.Lock()
+		posts++
+		mu.Unlock()
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Errorf("response writer cannot hijack")
+			return
+		}
+		conn, _, err := hj.Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		_ = conn.Close()
+	}))
+	defer srv.Close()
+
+	c := New(&config.Config{
+		BaseURL: srv.URL,
+		Path:    filepath.Join(t.TempDir(), "config.toml"),
+		Headers: map[string]string{"Idempotency-Key": "synthetic-operation"},
+	}, 2*time.Second, 0)
+	c.NoCache = true
+	c.HTTPClient = srv.Client()
+
+	if _, _, err := c.do(context.Background(), http.MethodGet, "/warm", nil, nil, nil); err != nil {
+		t.Fatalf("warm GET: %v", err)
+	}
+	if _, _, err := c.do(context.Background(), http.MethodPost, "/write", nil, map[string]string{"name": "one"}, nil); err == nil {
+		t.Fatal("POST = nil error; want transport failure after the server closed the connection")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if posts != 1 {
+		t.Fatalf("keyed POST calls = %d, want 1", posts)
+	}
+}
+
+func TestRetrySafety_GETOptOutNotResentOnReusedConnection(t *testing.T) {
+	var mu sync.Mutex
+	reads := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/warm" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(` + "`{}`" + `))
+			return
+		}
+		mu.Lock()
+		reads++
+		mu.Unlock()
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Errorf("response writer cannot hijack")
+			return
+		}
+		conn, _, err := hj.Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		_ = conn.Close()
+	}))
+	defer srv.Close()
+
+	c := New(&config.Config{
+		BaseURL: srv.URL,
+		Path:    filepath.Join(t.TempDir(), "config.toml"),
+	}, 2*time.Second, 0)
+	c.NoCache = true
+	c.HTTPClient = srv.Client()
+
+	if _, _, err := c.do(context.Background(), http.MethodGet, "/warm", nil, nil, nil); err != nil {
+		t.Fatalf("warm GET: %v", err)
+	}
+	if _, _, err := c.do(context.Background(), http.MethodGet, "/items", nil, nil, map[string]string{ReplaySafeHeader: "false"}); err == nil {
+		t.Fatal("GET replay-safe=false = nil error; want transport failure")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if reads != 1 {
+		t.Fatalf("GET replay-safe=false calls = %d, want 1", reads)
 	}
 }
 
@@ -779,6 +877,23 @@ func TestRetrySafety_LimiterWaitHonorsTimeout(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(outputDir, "internal", "client", "retry_safety_test.go"), []byte(runtimeTest), 0o644))
 
 	runGoCommand(t, outputDir, "test", "./internal/client", "-run", "^TestRetrySafety_", "-count=1")
+}
+
+func TestGeneratedGETReplaySafeFalseEmitsMarker(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := minimalSpec("get-replay-opt-out")
+	list := apiSpec.Resources["items"].Endpoints["list"]
+	list.ReplaySafe = new(false)
+	apiSpec.Resources["items"].Endpoints["list"] = list
+
+	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
+	require.NoError(t, New(apiSpec, outputDir).Generate())
+
+	commandSrc := readGeneratedCLIFileContaining(t, outputDir, `"pp:path": "/items"`)
+	require.Contains(t, commandSrc, `"X-Printing-Press-Replay-Safe": "false"`)
+	mcpSrc := readGeneratedFile(t, outputDir, "internal", "mcp", "tools.go")
+	require.Contains(t, mcpSrc, `client.ReplaySafeHeader: "false"`)
 }
 
 func TestGeneratedReadOnlyPutPatchDispatchUsesQueryHelpers(t *testing.T) {
