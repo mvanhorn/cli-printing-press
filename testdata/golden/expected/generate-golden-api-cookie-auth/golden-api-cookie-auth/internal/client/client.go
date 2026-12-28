@@ -45,10 +45,9 @@ import (
 const BinaryResponseHeader = "X-Printing-Press-Binary-Response"
 
 // ReplaySafeHeader is an internal per-request marker, never sent on the
-// wire. "true" lets doInternal replay a mutating request (a free media
-// upload) after a transport error or 5xx; "false" forbids replay even for
-// verbs that are normally safe. Requests that start billable work must
-// never carry "true": an ambiguous failure may already have been accepted.
+// wire. "false" forbids replay after a transport error or 5xx, including
+// for reads. Ambiguous-failure replay stays limited to GET, HEAD, OPTIONS,
+// and explicit read intent.
 const ReplaySafeHeader = "X-Printing-Press-Replay-Safe"
 
 // uploadBytesPerSecond is the conservative throughput floor used to scale
@@ -1512,8 +1511,7 @@ func (c *Client) wantsBinaryResponse(headers map[string]string) bool {
 	return binaryResponse
 }
 
-// declared separates "no marker" from an explicit "false": without a
-// marker the verb/idempotency-key default applies, while "false" must win
+// declared separates "no marker" from an explicit "false": "false" must win
 // even over read intent because the spec says the request can be billed.
 func replaySafeHeaderValue(headers map[string]string) (value bool, declared bool) {
 	for k, v := range headers {
@@ -2258,19 +2256,11 @@ func (c *Client) doInternal(ctx context.Context, method, path string, params map
 	// Retry only operations that are safe to replay after an ambiguous
 	// transport failure or server error; a write may already have committed
 	// remotely even when its wire method is GET.
-	canRetryAmbiguousFailure := readOnlyIntent || (!mutationIntent && platform.CanRetryRequest(method, requestIdempotencyKey(c.Config, headerOverrides)))
-	// The spec can declare replay safety per endpoint. Free uploads opt in
-	// so a stalled socket does not lose the file; requests that start
-	// billable work opt out so an ambiguous failure is never resubmitted.
-	// An explicit opt-out wins over read intent; an idempotency key still
-	// makes an opted-out request safe to replay.
-	if replaySafe, declared := replaySafeHeaderValue(headerOverrides); declared {
-		if replaySafe {
-			canRetryAmbiguousFailure = true
-		} else {
-			canRetryAmbiguousFailure = requestIdempotencyKey(c.Config, headerOverrides) != ""
-		}
-	}
+	canRetryAmbiguousFailure := readOnlyIntent || (!mutationIntent && (method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions))
+	// Preserve bounded recovery from explicit rate-limit rejection separately.
+	canRetryRejectedRequest := readOnlyIntent || (!mutationIntent && platform.CanRetryRequest(method, requestIdempotencyKey(c.Config, headerOverrides)))
+	replaySafe, replaySafeDeclared := replaySafeHeaderValue(headerOverrides)
+	replaySafeOptOut := replaySafeDeclared && !replaySafe
 	endpointClass := safeEndpointClass(method, path)
 	retryPolicy, err := c.platformRetryPolicy(endpointClass)
 	if err != nil {
@@ -2451,7 +2441,7 @@ func (c *Client) doInternal(ctx context.Context, method, path string, params map
 			// timeout). Back off before retrying — same exponential schedule as
 			// the 5xx path below — so a brief outage does not burn every attempt
 			// in a tight loop. ctx cancellation breaks out of the wait at once.
-			if attempt < maxRetries && canRetryAmbiguousFailure && !isPermanentDNSError(err) && !isCertificateVerificationError(err) {
+			if attempt < maxRetries && canRetryAmbiguousFailure && !replaySafeOptOut && !isPermanentDNSError(err) && !isCertificateVerificationError(err) {
 				wait := time.Duration(math.Pow(2, float64(attempt))) * time.Second
 				if !retryWithinBudget(wait) {
 					return nil, 0, lastErr
@@ -2557,7 +2547,7 @@ func (c *Client) doInternal(ctx context.Context, method, path string, params map
 		if resp.StatusCode == http.StatusTooManyRequests {
 			c.limiter.OnRateLimit()
 			wait := platform.RetryAfterDelay(resp.Header.Get("Retry-After"), attempt, time.Now().UTC(), nil)
-			if attempt < maxRetries && canRetryAmbiguousFailure && retryWithinBudget(wait) {
+			if attempt < maxRetries && canRetryRejectedRequest && retryWithinBudget(wait) {
 				if c.platformSession != nil {
 					c.platformSession.RecordRateLimitRetry(wait)
 				}
@@ -2568,7 +2558,7 @@ func (c *Client) doInternal(ctx context.Context, method, path string, params map
 				lastErr = apiErr
 				continue
 			}
-			if canRetryAmbiguousFailure && maxRetries > 0 && attempt >= maxRetries && rateLimitRefills < maxRateLimitRefills {
+			if canRetryRejectedRequest && maxRetries > 0 && attempt >= maxRetries && rateLimitRefills < maxRateLimitRefills {
 				rateLimitRefills++
 				if c.platformSession != nil {
 					c.platformSession.RecordRateLimitWait(wait)
@@ -2602,7 +2592,7 @@ func (c *Client) doInternal(ctx context.Context, method, path string, params map
 		}
 
 		// Server error - retry with backoff
-		if resp.StatusCode >= 500 && attempt < maxRetries && canRetryAmbiguousFailure {
+		if resp.StatusCode >= 500 && attempt < maxRetries && canRetryAmbiguousFailure && !replaySafeOptOut {
 			wait := time.Duration(math.Pow(2, float64(attempt))) * time.Second
 			if !retryWithinBudget(wait) {
 				return nil, resp.StatusCode, apiErr

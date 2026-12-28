@@ -121,6 +121,55 @@ func TestRetrySafety_POSTWithIdempotencyKeyDoesNotRetryServerError(t *testing.T)
 	}
 }
 
+func TestRetrySafety_PATCHWithIdempotencyKeyDoesNotRetryServerError(t *testing.T) {
+	var calls int
+	c := newRetrySafetyClient(t, retryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		return retryResponse(req, http.StatusServiceUnavailable), nil
+	}))
+	c.Config.Headers = map[string]string{"Idempotency-Key": "synthetic-operation"}
+
+	_, status, err := c.do(context.Background(), http.MethodPatch, "/items", nil, map[string]string{"name": "one"}, nil)
+	if err == nil || status != http.StatusServiceUnavailable {
+		t.Fatalf("PATCH = status %d, error %v; want HTTP 503 error", status, err)
+	}
+	if calls != 1 {
+		t.Fatalf("PATCH with idempotency key calls = %d, want 1", calls)
+	}
+}
+
+func TestRetrySafety_ReplaySafeTrueDoesNotRetryPOSTServerError(t *testing.T) {
+	var calls int
+	c := newRetrySafetyClient(t, retryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		return retryResponse(req, http.StatusServiceUnavailable), nil
+	}))
+
+	_, status, err := c.do(context.Background(), http.MethodPost, "/items", nil, map[string]string{"name": "one"}, map[string]string{ReplaySafeHeader: "true"})
+	if err == nil || status != http.StatusServiceUnavailable {
+		t.Fatalf("POST replay-safe=true = status %d, error %v; want HTTP 503 error", status, err)
+	}
+	if calls != 1 {
+		t.Fatalf("POST replay-safe=true calls = %d, want 1", calls)
+	}
+}
+
+func TestRetrySafety_ReplaySafeFalseBlocksGETServerError(t *testing.T) {
+	var calls int
+	c := newRetrySafetyClient(t, retryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		return retryResponse(req, http.StatusServiceUnavailable), nil
+	}))
+
+	_, status, err := c.do(context.Background(), http.MethodGet, "/items", nil, nil, map[string]string{ReplaySafeHeader: "false"})
+	if err == nil || status != http.StatusServiceUnavailable {
+		t.Fatalf("GET replay-safe=false = status %d, error %v; want HTTP 503 error", status, err)
+	}
+	if calls != 1 {
+		t.Fatalf("GET replay-safe=false calls = %d, want 1", calls)
+	}
+}
+
 func TestRetrySafety_SafeMethodsRetryServerError(t *testing.T) {
 	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions} {
 		t.Run(method, func(t *testing.T) {
