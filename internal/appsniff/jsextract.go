@@ -495,14 +495,14 @@ func (a *extractorAccumulator) scanJS(fileName, content, source string) {
 		if len(bodyKeys) > 0 && method == "GET" {
 			method = "POST"
 		}
-		a.addCandidateURLOrPath(method, fc.target, source, ConfidenceHigh, bodyKeys, fileHeaders, "")
+		a.addCandidateURLOrPath(method, fc.target, source, ConfidenceHigh, nil, bodyKeys, fileHeaders, "")
 	}
 
 	// 4. axios.get/post/put/patch/delete(...) calls.
 	for _, m := range reAxiosMethod.FindAllStringSubmatch(content, 512) {
 		method := strings.ToUpper(m[1])
 		rawTarget := m[2]
-		a.addCandidateURLOrPath(method, rawTarget, source, ConfidenceHigh, nil, fileHeaders, "")
+		a.addCandidateURLOrPath(method, rawTarget, source, ConfidenceHigh, nil, nil, fileHeaders, "")
 	}
 
 	// 5. Dot-RPC calls (e.g. Slack web-client methods).
@@ -551,7 +551,7 @@ func (a *extractorAccumulator) scanJS(fileName, content, source string) {
 
 	// 9. Relative API path literals.
 	for _, m := range reRelativeAPIPath.FindAllStringSubmatch(content, 1024) {
-		a.addCandidateURLOrPath("GET", m[1], source, ConfidenceLow, nil, nil, "")
+		a.addCandidateURLOrPath("GET", m[1], source, ConfidenceLow, nil, nil, nil, "")
 	}
 
 	// 10. Pinning references.
@@ -671,7 +671,7 @@ func (a *extractorAccumulator) ingestAbsoluteURL(raw, source string, conf Confid
 	}
 }
 
-func (a *extractorAccumulator) addCandidateURLOrPath(method, raw, source string, conf ConfidenceLevel, bodyKeys, headers []string, reqContentType string) {
+func (a *extractorAccumulator) addCandidateURLOrPath(method, raw, source string, conf ConfidenceLevel, params []EndpointParam, bodyKeys, headers []string, reqContentType string) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return
@@ -695,6 +695,7 @@ func (a *extractorAccumulator) addCandidateURLOrPath(method, raw, source string,
 			Protocol:           classifyProtocol(u.Path),
 			Source:             source,
 			Confidence:         conf,
+			Params:             params,
 			BodyKeys:           bodyKeys,
 			HeaderNames:        headers,
 			RequestContentType: reqContentType,
@@ -720,6 +721,7 @@ func (a *extractorAccumulator) addCandidateURLOrPath(method, raw, source string,
 		Protocol:           classifyProtocol(trimmed),
 		Source:             source,
 		Confidence:         conf,
+		Params:             params,
 		BodyKeys:           bodyKeys,
 		HeaderNames:        headers,
 		RequestContentType: reqContentType,

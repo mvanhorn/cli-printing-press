@@ -16,6 +16,12 @@ const (
 	maxDEXSingleStringBytes = 64 * 1024
 	maxDEXTotalStringBytes  = 32 * 1024 * 1024
 
+	// Guard against crafted DEX files where many classes reach the same (or
+	// overlapping) annotation data. Real files hold at most 65,536 methods.
+	maxDEXAnnotationWork   = 8 * 1024 * 1024
+	maxDEXRetrofitRecords  = 256 * 1024
+	maxDEXHeaderNameLength = 256
+
 	// DEX encoded_value types (Dalvik Executable Format spec).
 	dexValueByte       = 0x00
 	dexValueShort      = 0x02
@@ -51,6 +57,22 @@ type RetrofitMethodAnnotation struct {
 	Params             []EndpointParam
 	HeaderNames        []string
 	RequestContentType string
+}
+
+// errDEXAnnotationLimit reports that annotation parsing stopped at its work or
+// record limit. The endpoints and strings returned with it are still valid.
+var errDEXAnnotationLimit = errors.New("dex annotation limit reached; Retrofit endpoints may be incomplete")
+
+// dexWork is the parsing budget shared by every class in one DEX file.
+type dexWork struct{ left int }
+
+func (w *dexWork) spend(n int) bool {
+	if n < 0 || n > w.left {
+		w.left = 0
+		return false
+	}
+	w.left -= n
+	return true
 }
 
 // IsDEX returns true if data starts with a valid Dalvik Executable magic header.
@@ -109,6 +131,8 @@ func ExtractDEXStrings(data []byte) ([]string, error) {
 // Because Retrofit uses @Retention(RUNTIME), R8/ProGuard must retain these
 // annotations even in heavily obfuscated release APKs, giving exact HTTP
 // methods, paths, and query/path/header parameter names without running jadx.
+// Work and results are capped per file; hitting a cap returns the partial
+// results with errDEXAnnotationLimit.
 func ExtractDEXRetrofitEndpoints(data []byte) ([]RetrofitMethodAnnotation, []string, error) {
 	stringsTable, err := ExtractDEXStrings(data)
 	if err != nil {
@@ -147,13 +171,17 @@ func ExtractDEXRetrofitEndpoints(data []byte) ([]RetrofitMethodAnnotation, []str
 	}
 
 	var results []RetrofitMethodAnnotation
+	work := &dexWork{left: maxDEXAnnotationWork}
+	records := 0
+	seenDirs := make(map[int]bool)
 
 	for i := range classDefsSize {
 		cdOff := classDefsOff + i*32
 		annDirOff := int(binary.LittleEndian.Uint32(data[cdOff+20 : cdOff+24]))
-		if annDirOff <= 0 || annDirOff+16 > len(data) {
+		if annDirOff <= 0 || annDirOff+16 > len(data) || seenDirs[annDirOff] {
 			continue
 		}
+		seenDirs[annDirOff] = true
 
 		// annotations_directory_item:
 		//   [0..3]  class_annotations_off
@@ -173,6 +201,10 @@ func ExtractDEXRetrofitEndpoints(data []byte) ([]RetrofitMethodAnnotation, []str
 			continue
 		}
 
+		if !work.spend(methodsSize + paramsSize) {
+			return results, stringsTable, errDEXAnnotationLimit
+		}
+
 		// Index parameter annotations by method_idx for this class.
 		paramAnnByMethod := make(map[uint32]int, paramsSize)
 		for p := range paramsSize {
@@ -187,17 +219,24 @@ func ExtractDEXRetrofitEndpoints(data []byte) ([]RetrofitMethodAnnotation, []str
 			mIdx := binary.LittleEndian.Uint32(data[mOff : mOff+4])
 			annSetOff := int(binary.LittleEndian.Uint32(data[mOff+4 : mOff+8]))
 
-			parsed := parseMethodRetrofitAnnotationSet(data, annSetOff, typeDesc, stringAt)
+			parsed := parseMethodRetrofitAnnotationSet(data, annSetOff, typeDesc, stringAt, work)
+			if work.left == 0 {
+				return results, stringsTable, errDEXAnnotationLimit
+			}
 			if parsed == nil {
 				continue
 			}
 
 			if refListOff, ok := paramAnnByMethod[mIdx]; ok && refListOff > 0 {
-				parsedParams, hasFormField := parseParamAnnotationSetRefList(data, refListOff, typeDesc, stringAt)
+				parsedParams, hasFormField := parseParamAnnotationSetRefList(data, refListOff, typeDesc, stringAt, work)
 				parsed.Params = append(parsed.Params, parsedParams...)
 				if hasFormField && parsed.RequestContentType == "" {
 					parsed.RequestContentType = "application/x-www-form-urlencoded"
 				}
+			}
+			records += 1 + len(parsed.Params) + len(parsed.HeaderNames)
+			if records > maxDEXRetrofitRecords {
+				return results, stringsTable, errDEXAnnotationLimit
 			}
 			results = append(results, *parsed)
 		}
@@ -211,6 +250,7 @@ func parseMethodRetrofitAnnotationSet(
 	annSetOff int,
 	typeDesc func(uint32) string,
 	stringAt func(uint32) string,
+	work *dexWork,
 ) *RetrofitMethodAnnotation {
 	if annSetOff <= 0 || annSetOff+4 > len(data) {
 		return nil
@@ -229,7 +269,7 @@ func parseMethodRetrofitAnnotationSet(
 			continue
 		}
 		// annotation_item: visibility (1 byte) + encoded_annotation.
-		annType, fields, ok := parseEncodedAnnotation(data, itemOff+1, typeDesc, stringAt)
+		annType, fields, ok := parseEncodedAnnotation(data, itemOff+1, typeDesc, stringAt, work)
 		if !ok {
 			continue
 		}
@@ -265,7 +305,7 @@ func parseMethodRetrofitAnnotationSet(
 		case "Lretrofit2/http/Headers;", "Lretrofit/http/Headers;":
 			for _, h := range fields["value"] {
 				// Record only header name, never literal header values.
-				if colon := strings.IndexByte(h, ':'); colon > 0 {
+				if colon := strings.IndexByte(h, ':'); colon > 0 && colon <= maxDEXHeaderNameLength {
 					hName := strings.ToLower(strings.TrimSpace(h[:colon]))
 					if hName != "" {
 						headers = append(headers, hName)
@@ -291,6 +331,7 @@ func parseParamAnnotationSetRefList(
 	refListOff int,
 	typeDesc func(uint32) string,
 	stringAt func(uint32) string,
+	work *dexWork,
 ) ([]EndpointParam, bool) {
 	if refListOff <= 0 || refListOff+4 > len(data) {
 		return nil, false
@@ -316,7 +357,7 @@ func parseParamAnnotationSetRefList(
 			if itemOff <= 0 || itemOff+2 >= len(data) {
 				continue
 			}
-			annType, fields, ok := parseEncodedAnnotation(data, itemOff+1, typeDesc, stringAt)
+			annType, fields, ok := parseEncodedAnnotation(data, itemOff+1, typeDesc, stringAt, work)
 			if !ok {
 				continue
 			}
@@ -331,7 +372,7 @@ func parseParamAnnotationSetRefList(
 					out = append(out, EndpointParam{Name: val, In: ParamInPath, Type: "string", Required: true})
 				}
 			case "Lretrofit2/http/Header;", "Lretrofit/http/Header;":
-				if val != "" {
+				if val != "" && len(val) <= maxDEXHeaderNameLength {
 					out = append(out, EndpointParam{Name: strings.ToLower(val), In: ParamInHeader, Type: "string"})
 				}
 			case "Lretrofit2/http/Field;", "Lretrofit/http/Field;":
@@ -358,6 +399,7 @@ func parseEncodedAnnotation(
 	pos int,
 	typeDesc func(uint32) string,
 	stringAt func(uint32) string,
+	work *dexWork,
 ) (string, map[string][]string, bool) {
 	typeIdx, pos, ok := readULEB128(data, pos)
 	if !ok {
@@ -380,7 +422,7 @@ func parseEncodedAnnotation(
 		}
 		pos = nextPos
 		fieldName := stringAt(nameIdx)
-		vals, nextPos, ok := decodeEncodedValue(data, pos, stringAt, 0)
+		vals, nextPos, ok := decodeEncodedValue(data, pos, stringAt, 0, work)
 		if !ok {
 			return desc, fields, true
 		}
@@ -392,8 +434,8 @@ func parseEncodedAnnotation(
 	return desc, fields, true
 }
 
-func decodeEncodedValue(data []byte, pos int, stringAt func(uint32) string, depth int) ([]string, int, bool) {
-	if pos >= len(data) || depth > 4 {
+func decodeEncodedValue(data []byte, pos int, stringAt func(uint32) string, depth int, work *dexWork) ([]string, int, bool) {
+	if pos >= len(data) || depth > 4 || !work.spend(1) {
 		return nil, pos, false
 	}
 	header := data[pos]
@@ -432,7 +474,7 @@ func decodeEncodedValue(data []byte, pos int, stringAt func(uint32) string, dept
 		pos = nextPos
 		var out []string
 		for range count {
-			vals, nextPos, ok := decodeEncodedValue(data, pos, stringAt, depth+1)
+			vals, nextPos, ok := decodeEncodedValue(data, pos, stringAt, depth+1, work)
 			if !ok {
 				return out, pos, false
 			}
@@ -456,7 +498,7 @@ func decodeEncodedValue(data []byte, pos int, stringAt func(uint32) string, dept
 			if !ok {
 				return nil, pos, false
 			}
-			_, nextPos, ok = decodeEncodedValue(data, nextPos, stringAt, depth+1)
+			_, nextPos, ok = decodeEncodedValue(data, nextPos, stringAt, depth+1, work)
 			if !ok {
 				return nil, pos, false
 			}

@@ -352,6 +352,9 @@ func decodePlistElement(dec *xml.Decoder, start xml.StartElement) (any, error) {
 	}
 }
 
+// maxInfoPlistBytes bounds bundle-controlled Info.plist reads.
+const maxInfoPlistBytes = 2 * 1024 * 1024
+
 // DiscoverDesktopApp analyzes a macOS .app bundle, standalone .asar file, or
 // source directory, and optionally inspects the matching Electron Service Worker
 // CacheStorage directory for thin-shell desktop apps.
@@ -392,7 +395,11 @@ func DiscoverDesktopApp(targetPath string, opts Options) (*DiscoveryResult, erro
 	case info.IsDir() && strings.HasSuffix(strings.ToLower(absPath), ".app"):
 		res.Meta.AppName = strings.TrimSuffix(filepath.Base(absPath), ".app")
 		plistPath := filepath.Join(absPath, "Contents", "Info.plist")
-		if plistBytes, err := os.ReadFile(plistPath); err == nil {
+		plistBytes, err := readBoundedRegularFile(plistPath, maxInfoPlistBytes)
+		if err != nil && !os.IsNotExist(err) {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("skipped Info.plist: %v", err))
+		}
+		if err == nil {
 			if pinfo, perr := ParseInfoPlist(plistBytes); perr == nil {
 				if pinfo.AppName != "" {
 					res.Meta.AppName = pinfo.AppName
@@ -558,6 +565,23 @@ func readBoundedFile(path string, limit int64) ([]byte, error) {
 	}
 	defer func() { _ = f.Close() }()
 	return io.ReadAll(io.LimitReader(f, limit))
+}
+
+// readBoundedRegularFile reads a file whose content the inspected bundle
+// controls. It refuses symlinks, devices, and pipes, and rejects files over
+// limit instead of truncating them.
+func readBoundedRegularFile(path string, limit int64) ([]byte, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", filepath.Base(path))
+	}
+	if fi.Size() > limit {
+		return nil, fmt.Errorf("%s is %d bytes, over the %d byte limit", filepath.Base(path), fi.Size(), limit)
+	}
+	return readBoundedFile(path, limit)
 }
 
 func uniqueNonEmpty(vals ...string) []string {

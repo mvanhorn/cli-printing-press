@@ -33,20 +33,8 @@ func ReconcileWithHAR(res *DiscoveryResult, harPath string, opts Options) error 
 		return fmt.Errorf("loading reconciliation HAR %s: %w", harPath, err)
 	}
 
-	// Index static endpoints by (origin + canonical path), plus a separate
-	// fallback index ONLY for static endpoints whose origin is genuinely empty.
-	byOriginCanon := make(map[string][]int, len(res.Endpoints))
-	byHostlessCanon := make(map[string][]int)
-	for i := range res.Endpoints {
-		res.Endpoints[i].ReconcileState = ReconcileStaticOnly
-		canon := canonicalizePathForMatch(res.Endpoints[i].Path)
-		origin := normalizeOrigin(res.Endpoints[i].BaseURL)
-		if origin != "" {
-			byOriginCanon[origin+" "+canon] = append(byOriginCanon[origin+" "+canon], i)
-		} else {
-			byHostlessCanon[canon] = append(byHostlessCanon[canon], i)
-		}
-	}
+	restIndex := newEndpointIndex(res.Endpoints)
+	grpcIndex := newEndpointIndex(res.GRPCEndpoints)
 
 	type obsGroup struct {
 		method       string
@@ -137,55 +125,19 @@ func ReconcileWithHAR(res *DiscoveryResult, harPath string, opts Options) error 
 		sort.Ints(grp.statuses)
 		sort.Strings(grp.observedAuth)
 
-		// Route observed gRPC calls into GRPCEndpoints so default gRPC
-		// exclusion holds even when --har is passed.
+		// Keep observed gRPC calls in GRPCEndpoints so default gRPC exclusion
+		// holds even when --har is passed.
+		endpoints, index, protocol := &res.Endpoints, restIndex, classifyProtocol(grp.path)
 		if grp.isGRPC {
-			res.GRPCEndpoints = append(res.GRPCEndpoints, Endpoint{
-				Method:         grp.method,
-				Path:           grp.path,
-				Host:           grp.host,
-				BaseURL:        grp.baseURL,
-				Protocol:       ProtocolGRPC,
-				Source:         "har-observed",
-				Confidence:     ConfidenceHigh,
-				ObservedAuth:   grp.observedAuth,
-				ReconcileState: ReconcileObservedOnly,
-				Statuses:       grp.statuses,
-				SampleCount:    grp.sampleCount,
-			})
-			observedOnly++
-			continue
+			endpoints, index, protocol = &res.GRPCEndpoints, grpcIndex, ProtocolGRPC
 		}
 
-		// Prefer exact origin + canonical path match; only fall back to
-		// hostless static entries when no exact origin match exists.
-		indices := byOriginCanon[grp.baseURL+" "+grp.canon]
-		if len(indices) == 0 {
-			indices = byHostlessCanon[grp.canon]
-		}
-
-		matchedIdx := -1
-		for _, idx := range indices {
-			if res.Endpoints[idx].Method == grp.method {
-				matchedIdx = idx
-				break
-			}
-		}
-		if matchedIdx < 0 {
-			for _, idx := range indices {
-				if res.Endpoints[idx].Confidence != ConfidenceHigh && res.Endpoints[idx].Method == "GET" {
-					matchedIdx = idx
-					res.Endpoints[idx].Method = grp.method
-					break
-				}
-			}
-		}
-
-		if matchedIdx >= 0 {
-			ep := &res.Endpoints[matchedIdx]
+		if matchedIdx := index.match(*endpoints, grp.method, grp.baseURL, grp.canon); matchedIdx >= 0 {
+			ep := &(*endpoints)[matchedIdx]
 			if ep.ReconcileState != ReconcileConfirmed {
 				confirmed++
 			}
+			ep.Method = grp.method
 			ep.ReconcileState = ReconcileConfirmed
 			ep.Confidence = ConfidenceHigh
 			ep.SampleCount += grp.sampleCount
@@ -205,12 +157,12 @@ func ReconcileWithHAR(res *DiscoveryResult, harPath string, opts Options) error 
 		}
 
 		observedOnly++
-		res.Endpoints = append(res.Endpoints, Endpoint{
+		*endpoints = append(*endpoints, Endpoint{
 			Method:         grp.method,
 			Path:           grp.path,
 			Host:           grp.host,
 			BaseURL:        grp.baseURL,
-			Protocol:       classifyProtocol(grp.path),
+			Protocol:       protocol,
 			Source:         "har-observed",
 			Confidence:     ConfidenceHigh,
 			Params:         mergeParams(extractPathParams(grp.path), grp.params),
@@ -237,6 +189,48 @@ func ReconcileWithHAR(res *DiscoveryResult, harPath string, opts Options) error 
 		StaticOnly:   staticOnly,
 	}
 	return nil
+}
+
+// endpointIndex finds static endpoints by origin and canonical path. Endpoints
+// with no known origin are indexed separately and used only as a fallback.
+type endpointIndex struct {
+	byOrigin map[string][]int
+	hostless map[string][]int
+}
+
+// newEndpointIndex indexes eps and marks each one static-only until matched.
+func newEndpointIndex(eps []Endpoint) endpointIndex {
+	idx := endpointIndex{byOrigin: make(map[string][]int, len(eps)), hostless: make(map[string][]int)}
+	for i := range eps {
+		eps[i].ReconcileState = ReconcileStaticOnly
+		canon := canonicalizePathForMatch(eps[i].Path)
+		if origin := normalizeOrigin(eps[i].BaseURL); origin != "" {
+			idx.byOrigin[origin+" "+canon] = append(idx.byOrigin[origin+" "+canon], i)
+		} else {
+			idx.hostless[canon] = append(idx.hostless[canon], i)
+		}
+	}
+	return idx
+}
+
+// match returns the index of the static endpoint an observed call confirms, or
+// -1. A GET below high confidence is a guessed method, so any method matches it.
+func (x endpointIndex) match(eps []Endpoint, method, origin, canon string) int {
+	indices := x.byOrigin[origin+" "+canon]
+	if len(indices) == 0 {
+		indices = x.hostless[canon]
+	}
+	for _, i := range indices {
+		if eps[i].Method == method {
+			return i
+		}
+	}
+	for _, i := range indices {
+		if eps[i].Confidence != ConfidenceHigh && eps[i].Method == "GET" {
+			return i
+		}
+	}
+	return -1
 }
 
 func normalizeObservedPath(raw string) string {

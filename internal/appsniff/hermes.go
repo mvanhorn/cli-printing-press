@@ -13,53 +13,121 @@ func IsHermesBytecode(data []byte) bool {
 	return len(data) >= 64 && binary.LittleEndian.Uint64(data[0:8]) == hermesMagic
 }
 
-// ExtractHermesStrings extracts strings from a React Native Hermes HBC bundle
-// using the HBC string table when layout bounds match, plus a bounded printable
-// ASCII fallback for newer HBC format versions.
+const (
+	hermesHeaderSize          = 128
+	hermesSmallFuncHeaderSize = 16
+	// Versions whose header, section order, and string table entries match the
+	// layout parsed below.
+	hermesMinTableVersion = 76
+	hermesMaxTableVersion = 96
+	// Small string table entries with this length point into the overflow table.
+	hermesOverflowLength = 0xff
+
+	minHermesStringLength    = 4
+	maxHermesStringLength    = 300
+	maxHermesTotalStringSize = 32 * 1024 * 1024
+)
+
+// ExtractHermesStrings extracts strings from a React Native Hermes HBC bundle.
+// It reads the HBC string table, which holds the only string boundaries (string
+// storage packs strings together with no separator). Unsupported versions and
+// inconsistent tables fall back to a bounded printable-run scan.
 func ExtractHermesStrings(data []byte) []string {
 	if !IsHermesBytecode(data) {
 		return nil
 	}
-	// Hermes header (v74-v96):
-	//   0..7:   magic
-	//   8..11:  version
-	//   12..31: sourceHash (20 bytes)
-	//   32..35: fileLength
-	//   36..39: globalCodeIndex
-	//   40..43: functionCount
-	//   44..47: stringKindCount
-	//   48..51: identifierCount
-	//   52..55: stringCount
-	//   56..59: overflowStringCount
-	//   60..63: stringStorageSize
-	stringCount := int(binary.LittleEndian.Uint32(data[52:56]))
-	stringStorageSize := int(binary.LittleEndian.Uint32(data[60:64]))
+	if out, ok := parseHermesStringTable(data); ok {
+		return out
+	}
 
-	// Always run bounded printable ASCII extraction; Hermes stores UTF-8 string
-	// storage contiguously, so printable runs reliably recover every URL, path,
-	// and header name across all HBC versions without depending on version-specific
-	// small-string-table bitfield shifts.
 	seen := make(map[string]bool)
 	var out []string
 	add := func(s string) {
-		if len(s) < 4 || len(s) > 300 || seen[s] {
+		if len(s) < minHermesStringLength || len(s) > maxHermesStringLength || seen[s] {
 			return
 		}
 		seen[s] = true
 		out = append(out, s)
 	}
-
 	for _, s := range extractPrintableStrings(data, 5, 256, 200000) {
 		add(s)
 	}
-
-	// Also attempt UTF-16LE URL extraction when string storage indicates wide strings.
-	if stringCount > 0 && stringStorageSize > 0 && len(data) < 64*1024*1024 {
+	if len(data) < 64*1024*1024 {
 		for _, s := range extractUTF16HTTPStrings(data, 5000) {
 			add(s)
 		}
 	}
 	return out
+}
+
+// parseHermesStringTable decodes every string of a supported HBC file. It
+// returns false when the version is unsupported or any section or entry falls
+// outside the file, so a misread layout never yields partial garbage.
+//
+// Header fields (little-endian uint32):
+//
+//	8 version, 40 functionCount, 44 stringKindCount, 48 identifierCount,
+//	52 stringCount, 56 overflowStringCount, 60 stringStorageSize
+//
+// Sections after the 128-byte header: function headers, string kinds,
+// identifier hashes, small string table, overflow string table, string storage.
+func parseHermesStringTable(data []byte) ([]string, bool) {
+	if len(data) < hermesHeaderSize {
+		return nil, false
+	}
+	u32 := func(off int64) int64 { return int64(binary.LittleEndian.Uint32(data[off:])) }
+	if v := u32(8); v < hermesMinTableVersion || v > hermesMaxTableVersion {
+		return nil, false
+	}
+	stringCount, overflowCount, storageSize := u32(52), u32(56), u32(60)
+	smallOff := hermesHeaderSize + u32(40)*hermesSmallFuncHeaderSize + u32(44)*4 + u32(48)*4
+	overflowOff := smallOff + stringCount*4
+	storageOff := overflowOff + overflowCount*8
+	if stringCount == 0 || storageOff+storageSize > int64(len(data)) {
+		return nil, false
+	}
+	storage := data[storageOff : storageOff+storageSize]
+
+	seen := make(map[string]bool)
+	var out []string
+	total := 0
+	for i := range stringCount {
+		// Bit 0 is isUTF16, bits 1-23 the offset, bits 24-31 the length.
+		entry := u32(smallOff + i*4)
+		isUTF16 := entry&1 != 0
+		offset, length := (entry>>1)&0x7fffff, entry>>24
+		if length == hermesOverflowLength {
+			if offset >= overflowCount {
+				return nil, false
+			}
+			offset, length = u32(overflowOff+offset*8), u32(overflowOff+offset*8+4)
+		}
+		size := length
+		if isUTF16 {
+			size *= 2
+		}
+		if offset+size > storageSize {
+			return nil, false
+		}
+		if length < minHermesStringLength || length > maxHermesStringLength || total >= maxHermesTotalStringSize {
+			continue
+		}
+		raw := storage[offset : offset+size]
+		s := string(raw)
+		if isUTF16 {
+			units := make([]uint16, length)
+			for u := range units {
+				units[u] = binary.LittleEndian.Uint16(raw[u*2:])
+			}
+			s = string(utf16.Decode(units))
+		}
+		if !seen[s] {
+			seen[s] = true
+			total += len(s)
+			out = append(out, s)
+		}
+	}
+	return out, true
 }
 
 func extractPrintableStrings(data []byte, minLen, maxLen, maxCount int) []string {

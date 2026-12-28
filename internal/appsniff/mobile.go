@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -223,6 +224,7 @@ func scanAPKArchiveFile(apkPath string, opts Options, res *DiscoveryResult, acc 
 
 func scanAPKZipReader(zr *zip.Reader, archiveLabel string, opts Options, res *DiscoveryResult, acc *extractorAccumulator) {
 	maxFile := opts.maxFileBytes()
+	isAAB := strings.HasSuffix(strings.ToLower(archiveLabel), ".aab")
 	var dexFiles []*zip.File
 
 	for _, f := range zr.File {
@@ -232,6 +234,13 @@ func scanAPKZipReader(zr *zip.Reader, archiveLabel string, opts Options, res *Di
 		name := filepath.ToSlash(f.Name)
 		lower := strings.ToLower(name)
 		base := filepath.Base(lower)
+		// App Bundles nest each module's assets, e.g. base/assets/public/app.js.
+		assetPath := lower
+		if isAAB {
+			if _, rest, ok := strings.Cut(lower, "/"); ok && strings.HasPrefix(rest, "assets/") {
+				assetPath = rest
+			}
+		}
 
 		switch {
 		case strings.HasSuffix(lower, ".dex") && (strings.HasPrefix(base, "classes") || strings.Contains(lower, "/dex/")):
@@ -248,7 +257,7 @@ func scanAPKZipReader(zr *zip.Reader, archiveLabel string, opts Options, res *Di
 				}
 			}
 
-		case base == "index.android.bundle" || strings.HasSuffix(lower, ".hbc") || (strings.HasPrefix(lower, "assets/") && (strings.HasSuffix(lower, ".js") || strings.HasSuffix(lower, ".jsbundle"))):
+		case base == "index.android.bundle" || strings.HasSuffix(lower, ".hbc") || (strings.HasPrefix(assetPath, "assets/") && (strings.HasSuffix(lower, ".js") || strings.HasSuffix(lower, ".jsbundle"))):
 			if data, err := readZipEntryBounded(f, maxFile); err == nil {
 				res.Stats.FilesScanned++
 				if IsHermesBytecode(data) {
@@ -264,14 +273,14 @@ func scanAPKZipReader(zr *zip.Reader, archiveLabel string, opts Options, res *Di
 				}
 			}
 
-		case strings.HasPrefix(lower, "assets/public/") && isScannableCodeAsset(lower):
+		case strings.HasPrefix(assetPath, "assets/public/") && isScannableCodeAsset(lower):
 			res.Meta.Framework = FrameworkCapacitor
 			if data, err := readZipEntryBounded(f, maxFile); err == nil {
 				res.Stats.FilesScanned++
 				acc.scanJS(base, string(data), "capacitor:"+name)
 			}
 
-		case strings.HasPrefix(lower, "assets/") && strings.HasSuffix(lower, ".json"):
+		case strings.HasPrefix(assetPath, "assets/") && strings.HasSuffix(lower, ".json"):
 			if data, err := readZipEntryBounded(f, min(maxFile, 4*1024*1024)); err == nil {
 				res.Stats.FilesScanned++
 				acc.scanJS(base, string(data), "android-asset:"+name)
@@ -307,31 +316,36 @@ func scanAPKZipReader(zr *zip.Reader, archiveLabel string, opts Options, res *Di
 		res.Stats.DEXFilesParsed++
 		res.Stats.FilesScanned++
 
-		retrofitAnns, strs, err := ExtractDEXRetrofitEndpoints(data)
-		if err != nil {
+		ingestDEX(data, "dex:"+archiveLabel+":"+f.Name, res, acc)
+	}
+}
+
+// ingestDEX records the Retrofit endpoints and strings of one DEX file.
+func ingestDEX(data []byte, source string, res *DiscoveryResult, acc *extractorAccumulator) {
+	anns, strs, err := ExtractDEXRetrofitEndpoints(data)
+	if errors.Is(err, errDEXAnnotationLimit) {
+		acc.addWarning(fmt.Sprintf("%s: %v", source, err))
+	} else if err != nil {
+		return
+	}
+	for _, ann := range anns {
+		res.Stats.RetrofitMethods++
+		if strings.HasPrefix(ann.Path, "https://") {
+			acc.addCandidateURLOrPath(ann.Method, ann.Path, "dex-retrofit", ConfidenceHigh, ann.Params, nil, ann.HeaderNames, ann.RequestContentType)
 			continue
 		}
-		for _, ann := range retrofitAnns {
-			res.Stats.RetrofitMethods++
-			epPath := ann.Path
-			if strings.HasPrefix(epPath, "https://") {
-				epPath = reTemplateExpr.ReplaceAllString(epPath, "{param}")
-				acc.addCandidateURLOrPath(ann.Method, epPath, "dex-retrofit", ConfidenceHigh, nil, ann.HeaderNames, ann.RequestContentType)
-				continue
-			}
-			acc.addEndpoint(Endpoint{
-				Method:             ann.Method,
-				Path:               epPath,
-				Protocol:           classifyProtocol(epPath),
-				Source:             "dex-retrofit",
-				Confidence:         ConfidenceHigh,
-				Params:             ann.Params,
-				HeaderNames:        ann.HeaderNames,
-				RequestContentType: ann.RequestContentType,
-			})
-		}
-		acc.scanStringSlice(strs, "dex:"+archiveLabel+":"+f.Name)
+		acc.addEndpoint(Endpoint{
+			Method:             ann.Method,
+			Path:               ann.Path,
+			Protocol:           classifyProtocol(ann.Path),
+			Source:             "dex-retrofit",
+			Confidence:         ConfidenceHigh,
+			Params:             ann.Params,
+			HeaderNames:        ann.HeaderNames,
+			RequestContentType: ann.RequestContentType,
+		})
 	}
+	acc.scanStringSlice(strs, source)
 }
 
 func scanUnpackedAndroidDir(dir string, opts Options, res *DiscoveryResult, acc *extractorAccumulator) error {
@@ -352,23 +366,7 @@ func scanUnpackedAndroidDir(dir string, opts Options, res *DiscoveryResult, acc 
 			if data, rerr := readBoundedFile(path, maxFile); rerr == nil && IsDEX(data) {
 				res.Stats.DEXFilesParsed++
 				res.Stats.FilesScanned++
-				anns, strs, derr := ExtractDEXRetrofitEndpoints(data)
-				if derr == nil {
-					for _, ann := range anns {
-						res.Stats.RetrofitMethods++
-						acc.addEndpoint(Endpoint{
-							Method:             ann.Method,
-							Path:               ann.Path,
-							Protocol:           classifyProtocol(ann.Path),
-							Source:             "dex-retrofit",
-							Confidence:         ConfidenceHigh,
-							Params:             ann.Params,
-							HeaderNames:        ann.HeaderNames,
-							RequestContentType: ann.RequestContentType,
-						})
-					}
-					acc.scanStringSlice(strs, "dex:"+filepath.Base(path))
-				}
+				ingestDEX(data, "dex:"+filepath.Base(path), res, acc)
 			}
 		case filepath.Base(lower) == "resources.arsc":
 			if data, rerr := readBoundedFile(path, maxFile); rerr == nil {
@@ -541,7 +539,7 @@ func scanUnpackedIOSApp(appDir string, opts Options, res *DiscoveryResult, acc *
 	maxFile := opts.maxFileBytes()
 	var execName string
 	plistPath := filepath.Join(appDir, "Info.plist")
-	if data, err := readBoundedFile(plistPath, 2*1024*1024); err == nil {
+	if data, err := readBoundedRegularFile(plistPath, maxInfoPlistBytes); err == nil {
 		res.Stats.FilesScanned++
 		if pinfo, perr := ParseInfoPlist(data); perr == nil {
 			applyIOSPlistInfo(res, acc, pinfo)

@@ -13,6 +13,9 @@ import (
 var (
 	reCLIVersionLit    = regexp.MustCompile(`(?i)(?:ClientVersion|AppVersion|UserAgent|x-client-version|x-app-version)[^"\n]{0,40}"[^"\n]*?(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)"`)
 	reCodeOrchEntry    = regexp.MustCompile(`Path:\s*"([^"]+)"`)
+	reRouteLiteralInGo = regexp.MustCompile(`"(/[^"\s]{1,200})"`)
+	// Narrower than reRouteLiteralInGo: MCP parity reports every client path it
+	// finds, so unrelated literals such as file paths must stay out.
 	reEndpointPathInGo = regexp.MustCompile(`"(/(?:api|v\d+(?:\.\d+)?|graphql|trpc|rpc|oauth2?|auth)(?:/[^"\s]{1,180})?)"`)
 )
 
@@ -80,15 +83,16 @@ func AuditCLI(cliDir string, res *DiscoveryResult) (*AuditReport, error) {
 		}
 
 		relSlash := filepath.ToSlash(path)
-		for _, m := range reEndpointPathInGo.FindAllStringSubmatch(text, 512) {
-			canon := canonicalizePathForMatch(m[1])
-			coveredPaths[canon] = true
-			if strings.Contains(relSlash, "/internal/client/") {
-				clientGoPaths[canon] = true
+		for _, m := range reRouteLiteralInGo.FindAllStringSubmatch(text, -1) {
+			coveredPaths[canonicalizePathForMatch(m[1])] = true
+		}
+		if strings.Contains(relSlash, "/internal/client/") {
+			for _, m := range reEndpointPathInGo.FindAllStringSubmatch(text, -1) {
+				clientGoPaths[canonicalizePathForMatch(m[1])] = true
 			}
 		}
 		if strings.Contains(relSlash, "/internal/mcp/") && strings.Contains(text, "codeOrchEndpoints") {
-			for _, m := range reCodeOrchEntry.FindAllStringSubmatch(text, 512) {
+			for _, m := range reCodeOrchEntry.FindAllStringSubmatch(text, -1) {
 				mcpPaths[canonicalizePathForMatch(m[1])] = true
 			}
 		}

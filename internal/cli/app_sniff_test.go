@@ -33,6 +33,12 @@ func TestAppSniffCommandEndToEndAndSchemaValid(t *testing.T) {
 		}
 	`), 0o644))
 
+	// An authenticated HAR makes the sidecar carry observed_auth.
+	harPath := filepath.Join(t.TempDir(), "auth.har")
+	require.NoError(t, os.WriteFile(harPath, []byte(`{"log":{"entries":[
+		{"request":{"method":"GET","url":"https://api.example-widget.test/v1/widgets","headers":[{"name":"Authorization","value":"Bearer x"}]},"response":{"status":200,"content":{"mimeType":"application/json","text":"[]"}}}
+	]}}`), 0o644))
+
 	outDir := t.TempDir()
 	specPath := filepath.Join(outDir, "widget-spec.yaml")
 	analysisPath := filepath.Join(outDir, "traffic-analysis.json")
@@ -42,6 +48,7 @@ func TestAppSniffCommandEndToEndAndSchemaValid(t *testing.T) {
 	cmd := newAppSniffCmdWithOptions(appSniffOptions{stdout: &stdout, stderr: &stderr})
 	cmd.SetArgs([]string{
 		"--app", srcDir,
+		"--har", harPath,
 		"--name", "Example Widget",
 		"--output", specPath,
 		"--analysis-output", analysisPath,
@@ -81,6 +88,7 @@ func TestAppSniffCommandEndToEndAndSchemaValid(t *testing.T) {
 
 	analysisRaw, err := os.ReadFile(analysisPath)
 	require.NoError(t, err)
+	assert.Contains(t, string(analysisRaw), `"observed_auth"`)
 	analysisDoc, err := jsonschema.UnmarshalJSON(bytes.NewReader(analysisRaw))
 	require.NoError(t, err)
 	require.NoError(t, compiledSchema.Validate(analysisDoc), "emitted traffic-analysis.json must satisfy schema")
