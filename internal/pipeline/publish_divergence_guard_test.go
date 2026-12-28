@@ -60,10 +60,14 @@ func TestPublishDivergenceGuard(t *testing.T) {
 		unrecorded bool
 		// review is work someone else pushed to the PR branch; nil means none.
 		review map[string]string
+		// reviewDeletes are files the same review work deletes.
+		reviewDeletes []string
 		// amend means review rewrote the publish commit instead of following it.
 		amend bool
-		// earlier is an update pushed after review, before the one under test.
-		earlier map[string]string
+		// earlier are updates pushed after review, before the one under test.
+		earlier []map[string]string
+		// laterDeletes are files a second review deletes after the first of them.
+		laterDeletes []string
 		// update is the newly packaged tree.
 		update map[string]string
 		holds  []string
@@ -79,7 +83,7 @@ func TestPublishDivergenceGuard(t *testing.T) {
 		},
 		{
 			name:    "second update with only the skill's commits",
-			earlier: map[string]string{"main.go": "second\n"},
+			earlier: []map[string]string{{"main.go": "second\n"}},
 			update:  map[string]string{"main.go": "third\n"},
 		},
 		{
@@ -115,9 +119,50 @@ func TestPublishDivergenceGuard(t *testing.T) {
 		{
 			name:    "review edit an earlier update kept and this one drops",
 			review:  map[string]string{"main.go": fixed},
-			earlier: map[string]string{"main.go": fixed, "old.go": "old\n"},
+			earlier: []map[string]string{{"main.go": fixed, "old.go": "old\n"}},
 			update:  map[string]string{"main.go": published, "old.go": "old\n"},
 			holds:   []string{"main.go"},
+		},
+		{
+			name:          "review deletion the update restores",
+			reviewDeletes: []string{"old.go"},
+			update:        map[string]string{"main.go": published, "old.go": "old\n"},
+			holds:         []string{"old.go"},
+		},
+		{
+			name:          "review deletion amended into the publish commit",
+			reviewDeletes: []string{"old.go"},
+			amend:         true,
+			update:        map[string]string{"main.go": published, "old.go": "old\n"},
+			holds:         []string{"old.go"},
+		},
+		{
+			name:          "review deletion an earlier update kept and this one restores",
+			reviewDeletes: []string{"old.go"},
+			earlier:       []map[string]string{{"main.go": published}},
+			update:        map[string]string{"main.go": published, "old.go": "old\n"},
+			holds:         []string{"old.go"},
+		},
+		{
+			name:          "review deletion two earlier updates kept and this one restores",
+			reviewDeletes: []string{"old.go"},
+			earlier:       []map[string]string{{"main.go": published}, {"main.go": published, "new.go": "new\n"}},
+			update:        map[string]string{"main.go": published, "new.go": "new\n", "old.go": "old\n"},
+			holds:         []string{"old.go"},
+		},
+		{
+			name:         "second review's deletion an earlier update kept and this one restores",
+			review:       map[string]string{"main.go": fixed},
+			earlier:      []map[string]string{{"main.go": fixed, "old.go": "old\n"}, {"main.go": fixed}},
+			laterDeletes: []string{"old.go"},
+			update:       map[string]string{"main.go": fixed, "old.go": "old\n"},
+			holds:        []string{"old.go"},
+		},
+		{
+			name:          "review deletion every update keeps",
+			reviewDeletes: []string{"old.go"},
+			earlier:       []map[string]string{{"main.go": published}},
+			update:        map[string]string{"main.go": published, "new.go": "new\n"},
 		},
 	}
 
@@ -198,24 +243,35 @@ func TestPublishDivergenceGuard(t *testing.T) {
 				if tt.unrecorded {
 					git(clone, "update-ref", "-d", "refs/printing-press-published/demo")
 				}
-				if tt.review != nil {
+				// reviewPR changes the PR branch from another clone.
+				reviewPR := func(files map[string]string, deletes []string, amend bool) {
+					t.Helper()
 					git(others, "fetch", "-q", "origin")
-					git(others, "checkout", "-q", "feat/demo")
-					write(others, tt.review)
+					git(others, "checkout", "-q", "-B", "feat/demo", "origin/feat/demo")
+					write(others, files)
+					for _, name := range deletes {
+						git(others, "rm", "-q", dir+name)
+					}
 					git(others, "add", "-A")
-					if tt.amend {
+					if amend {
 						git(others, "commit", "-q", "--amend", "--no-edit")
 					} else {
 						git(others, "commit", "-q", "-m", "fix(demo): review fix")
 					}
 					git(others, "push", "-q", "--force", "origin", "feat/demo")
 				}
+				if tt.review != nil || tt.reviewDeletes != nil {
+					reviewPR(tt.review, tt.reviewDeletes, tt.amend)
+				}
 				advanceMain()
-				if tt.earlier != nil {
-					pack(tt.earlier)
+				for i, earlier := range tt.earlier {
+					pack(earlier)
 					out, err := run(clone, "7", shell, "-c", guard)
-					require.NoError(t, err, "guard held the earlier update:\n%s", out)
+					require.NoError(t, err, "guard held earlier update %d:\n%s", i+1, out)
 					publish("7")
+					if i == 0 && tt.laterDeletes != nil {
+						reviewPR(nil, tt.laterDeletes, false)
+					}
 					advanceMain()
 				}
 				pack(tt.update)

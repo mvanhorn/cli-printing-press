@@ -1432,10 +1432,13 @@ git diff --stat "$UPDATE_BASE_REF" -- "library/<category>/<api-slug>/"
 # Compare against the commit this skill last pushed for this CLI, recorded after
 # each push below, so files the skill wrote itself do not count as branch-only
 # work. An amended or rebased publish is no longer that commit, and a PR
-# published before the record existed has none: both use origin/main.
+# published before the record existed has none: both use origin/main. So does a
+# branch that ever held someone else's commits, which REVIEWED_REF marks.
 PUBLISHED_REF="refs/printing-press-published/<api-slug>"
+REVIEWED_REF="refs/printing-press-reviewed/<api-slug>"
 PUBLISH_BASE=origin/main
-if git merge-base --is-ancestor "$PUBLISHED_REF" "$UPDATE_BASE_REF" 2>/dev/null; then
+if ! git rev-parse -q --verify "$REVIEWED_REF" >/dev/null &&
+  git merge-base --is-ancestor "$PUBLISHED_REF" "$UPDATE_BASE_REF" 2>/dev/null; then
   PUBLISH_BASE=$PUBLISHED_REF
 fi
 
@@ -1466,7 +1469,19 @@ BRANCH_ONLY_EDITS=$(git diff --name-only --no-renames "$PUBLISH_BASE" "$UPDATE_B
   fi
 done | sort -u)
 
-if [ -n "$BRANCH_ONLY_PATHS$BRANCH_ONLY_EDITS" ]; then
+# origin/main cannot show a file that was published and then deleted in review.
+# Those are the paths REVIEWED_REF lists plus any the last publish had and the
+# PR branch lacks. The new package must not bring one back.
+RESTORED_PATHS=$({
+  git cat-file blob "$REVIEWED_REF" 2>/dev/null
+  git diff --name-only --no-renames --diff-filter=D "$PUBLISHED_REF" "$UPDATE_BASE_REF" -- "library/<category>/<api-slug>/" 2>/dev/null
+} | sort -u | while IFS= read -r deleted_file; do
+  if [ -e "$deleted_file" ] && ! git cat-file -e "$UPDATE_BASE_REF:$deleted_file" 2>/dev/null; then
+    printf '%s\n' "$deleted_file"
+  fi
+done)
+
+if [ -n "$BRANCH_ONLY_PATHS$BRANCH_ONLY_EDITS$RESTORED_PATHS" ]; then
   echo "HOLD: updating PR #$EXISTING_PR_NUMBER would overwrite branch-only changes."
   if [ -n "$BRANCH_ONLY_PATHS" ]; then
     echo "Files present on the PR branch but missing from the new package:"
@@ -1476,7 +1491,11 @@ if [ -n "$BRANCH_ONLY_PATHS$BRANCH_ONLY_EDITS" ]; then
     echo "Files edited on the PR branch and changed again by the new package:"
     printf '%s\n' "$BRANCH_ONLY_EDITS" | sed 's/^/- /'
   fi
-  echo "Do not push yet. Reconcile by restoring the branch-only fixes onto the new tree, or ask the user for explicit overwrite confirmation after showing the paths above."
+  if [ -n "$RESTORED_PATHS" ]; then
+    echo "Files deleted on the PR branch and restored by the new package:"
+    printf '%s\n' "$RESTORED_PATHS" | sed 's/^/- /'
+  fi
+  echo "Do not push yet. Reconcile by restoring the branch-only fixes onto the new tree and removing the restored files, or ask the user for explicit overwrite confirmation after showing the paths above."
   exit 1
 fi
 ```
@@ -1484,7 +1503,7 @@ fi
 If the guard exits, offer the user two choices via `AskUserQuestion`:
 
 - **Reconcile first** — restore the named branch-only files or edits onto the
-  new packaged tree, keep or add matching `.printing-press-patches/<id>.json`
+  new packaged tree, delete the files review had deleted, keep or add matching `.printing-press-patches/<id>.json`
   records for code-level fixes, rerun Step 6 verification, then rerun this
   divergence guard.
 - **Overwrite intentionally** — only after the user confirms the listed paths
@@ -1613,15 +1632,24 @@ After any of the pushes above, record the commit for the next update's divergenc
 
 ```bash
 PUBLISHED_REF="refs/printing-press-published/<api-slug>"
+REVIEWED_REF="refs/printing-press-reviewed/<api-slug>"
 UPDATE_BASE_REF="refs/printing-press-update-base/<api-slug>"
-if [ -z "$EXISTING_PR_NUMBER" ] ||
-  [ "$(git rev-parse -q --verify "$PUBLISHED_REF")" = "$(git rev-parse -q --verify "$UPDATE_BASE_REF")" ]; then
-  git update-ref "$PUBLISHED_REF" HEAD
-else
+if [ -z "$EXISTING_PR_NUMBER" ]; then
+  git update-ref -d "$REVIEWED_REF"
+elif git rev-parse -q --verify "$REVIEWED_REF" >/dev/null ||
+  [ "$(git rev-parse -q --verify "$PUBLISHED_REF")" != "$(git rev-parse -q --verify "$UPDATE_BASE_REF")" ]; then
   # The PR branch held commits this skill did not push. This publish may carry
-  # their fixes, so leave the next update comparing against origin/main.
-  git update-ref -d "$PUBLISHED_REF"
+  # their fixes, so the next update compares against origin/main. Keep the list
+  # of files review deleted, less any this publish restored on purpose.
+  REVIEW_DELETED_BLOB=$({
+    git cat-file blob "$REVIEWED_REF" 2>/dev/null
+    git diff --name-only --no-renames --diff-filter=D "$PUBLISHED_REF" "$UPDATE_BASE_REF" -- "library/<category>/<api-slug>/" 2>/dev/null
+  } | sort -u | while IFS= read -r deleted_file; do
+    git cat-file -e "HEAD:$deleted_file" 2>/dev/null || printf '%s\n' "$deleted_file"
+  done | git hash-object -w --stdin)
+  git update-ref "$REVIEWED_REF" "$REVIEW_DELETED_BLOB"
 fi
+git update-ref "$PUBLISHED_REF" HEAD
 ```
 
 ### Capture the pushed commit SHA
