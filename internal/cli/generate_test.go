@@ -6141,3 +6141,87 @@ func TestGenerateProjectAppliesMCPDescriptionOverridesFromOutputDir(t *testing.T
 	assert.Contains(t, cliHelp, "List items")
 	assert.NotContains(t, cliHelp, generateMCPOverrideText)
 }
+
+func TestGenerateCmdForceKeepsArchivedMultiSpecDescriptions(t *testing.T) {
+	dir := t.TempDir()
+	coreSpecPath := filepath.Join(dir, "core.yaml")
+	wikiSpecPath := filepath.Join(dir, "wiki.yaml")
+	outputDir := filepath.Join(dir, "combo")
+	require.NoError(t, os.WriteFile(coreSpecPath, []byte(`name: core
+description: Core API
+version: 0.1.0
+base_url: https://tenant.example.com
+auth:
+  type: none
+resources:
+  projects:
+    description: Projects
+    endpoints:
+      list:
+        method: GET
+        path: /projects
+        description: List projects
+`), 0o644))
+	require.NoError(t, os.WriteFile(wikiSpecPath, []byte(`name: wiki
+description: Wiki API
+version: 0.1.0
+base_url: https://tenant.example.com/wiki/api/v2
+auth:
+  type: none
+resources:
+  pages:
+    description: Pages
+    endpoints:
+      list:
+        method: GET
+        path: /pages
+        description: List pages
+`), 0o644))
+
+	cmd := newGenerateCmd()
+	cmd.SetArgs([]string{
+		"--spec", coreSpecPath,
+		"--spec", wikiSpecPath,
+		"--name", "combo",
+		"--output", outputDir,
+		"--validate=false",
+	})
+	require.NoError(t, cmd.Execute())
+
+	require.NoError(t, os.WriteFile(filepath.Join(outputDir, mcpoverrides.Filename), []byte(`{
+  "descriptions": {
+    "projects_list": "`+generateMCPOverrideText+`"
+  }
+}`), 0o644))
+
+	cmd = newGenerateCmd()
+	cmd.SetArgs([]string{
+		"--spec", coreSpecPath,
+		"--spec", wikiSpecPath,
+		"--name", "combo",
+		"--output", outputDir,
+		"--validate=false",
+		"--force",
+	})
+	require.NoError(t, cmd.Execute())
+
+	tools, manifest, _ := readGeneratedMCPSurface(t, outputDir)
+	assert.Contains(t, tools, generateMCPOverrideText)
+	assert.Contains(t, manifest, generateMCPOverrideText)
+
+	archived, err := os.ReadFile(filepath.Join(outputDir, "spec.json"))
+	require.NoError(t, err)
+	assert.Contains(t, string(archived), "List projects")
+	assert.NotContains(t, string(archived), generateMCPOverrideText)
+
+	require.NoError(t, os.Remove(filepath.Join(outputDir, mcpoverrides.Filename)))
+	syncCmd := newMCPSyncCmd()
+	syncCmd.SetArgs([]string{outputDir})
+	require.NoError(t, syncCmd.Execute())
+
+	tools, manifest, _ = readGeneratedMCPSurface(t, outputDir)
+	assert.Contains(t, tools, "List projects")
+	assert.Contains(t, manifest, "List projects")
+	assert.NotContains(t, tools, generateMCPOverrideText)
+	assert.NotContains(t, manifest, generateMCPOverrideText)
+}

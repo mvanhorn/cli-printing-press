@@ -90,7 +90,7 @@ The generator composes a baseline description from spec material at generation t
 
 ### Override path: `mcp-descriptions.json`
 
-Both `tools-manifest.json` and `internal/mcp/tools.go` are generated artifacts (each carries the generator's "DO NOT EDIT" header) and get rewritten on every `generate` and `mcp-sync` run. The sanctioned path for replacing thin spec-derived descriptions is the `mcp-descriptions.json` sidecar at the cli-dir root. Format:
+Both `tools-manifest.json` and `internal/mcp/tools.go` are generated artifacts (each carries the generator's "DO NOT EDIT" header) and get rewritten on every `mcp-sync` run. The sanctioned path for replacing thin spec-derived descriptions is the `mcp-descriptions.json` sidecar at the cli-dir root. Format:
 
 ```json
 {
@@ -103,9 +103,9 @@ Both `tools-manifest.json` and `internal/mcp/tools.go` are generated artifacts (
 
 Keys are the MCP tool names exactly as they appear in `tools-manifest.json`'s `name` field (snake_case, e.g. `tags_create`, `bookings_attendees_booking-add`). Values are the new descriptions written per the MCP criteria below.
 
-After writing one or more overrides, **run `cli-printing-press mcp-sync <cli-dir>`** to regenerate the manifest and runtime registration with the override applied. `generate --force` also applies the sidecar when it is present in the output or preserved tree. If `mcp-sync` refuses with `reprint required`, stop and reprint the CLI before retrying; do not rewrite the generated `tools.go` against an incompatible client. Then re-run the audit; the finding disappears because the manifest now reflects the override.
+After writing one or more overrides, **run `cli-printing-press mcp-sync <cli-dir>`** to regenerate the manifest and runtime registration with the override applied. If it refuses with `reprint required`, stop and reprint the CLI before retrying; do not rewrite the generated `tools.go` against an incompatible client. Then re-run the audit; the finding disappears because the manifest now reflects the override.
 
-The override file is hand-editable, persists across regenerations (it lives outside the generator's emit set), and survives `generate --force` and `mcp-sync` runs. It's the only place an agent should write MCP descriptions that have to last.
+The override file is hand-editable, persists across regenerations (it lives outside the generator's emit set), and survives `mcp-sync` runs. It's the only place an agent should write MCP descriptions that have to last.
 
 ## Pass 2: Evaluate every command (the load-bearing pass)
 
@@ -276,7 +276,7 @@ Write to `<cli-dir>/mcp-descriptions.json`, then run `mcp-sync` to apply.
 cli-printing-press mcp-sync <cli-dir>
 ```
 
-The sync regenerates `tools-manifest.json` and `internal/mcp/tools.go` with the overrides applied. Both generated files now carry the richer text; both are wiped and re-emitted from the override file on every `generate --force` or `mcp-sync`, so edits persist. Re-run `tools-audit` to confirm the finding is gone.
+The sync regenerates `tools-manifest.json` and `internal/mcp/tools.go` with the overrides applied. Both generated files now carry the richer text; both are wiped and re-emitted from the override file on every regen, so edits persist. Re-run `tools-audit` to confirm the finding is gone.
 
 If `mcp-sync` refuses with `reprint required`, the override is not applied yet. Reprint the CLI, retry the sync, and only then mark the finding resolved.
 

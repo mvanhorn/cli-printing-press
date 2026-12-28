@@ -18,7 +18,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/mvanhorn/cli-printing-press/v4/internal/naming"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/spec"
@@ -63,7 +62,6 @@ func Load(cliDir string) (Overrides, error) {
 func LoadFromDirs(dirs ...string) (Overrides, error) {
 	seen := make(map[string]struct{}, len(dirs))
 	for _, dir := range dirs {
-		dir = strings.TrimSpace(dir)
 		if dir == "" {
 			continue
 		}
@@ -134,6 +132,51 @@ func (o Overrides) Apply(parsed *spec.APISpec) []string {
 		}
 	}
 	return unmatched
+}
+
+// SnapshotDescriptions copies endpoint descriptions keyed by MCP tool name.
+// Generate uses this so Apply can feed the MCP surface without leaving
+// override text on the spec that multi-spec generate later archives.
+func SnapshotDescriptions(parsed *spec.APISpec) map[string]string {
+	if parsed == nil {
+		return nil
+	}
+	snap := make(map[string]string)
+	for rName, resource := range parsed.Resources {
+		for eName, endpoint := range resource.Endpoints {
+			snap[ToolName(rName, "", eName)] = endpoint.Description
+		}
+		for subName, sub := range resource.SubResources {
+			for eName, endpoint := range sub.Endpoints {
+				snap[ToolName(rName, subName, eName)] = endpoint.Description
+			}
+		}
+	}
+	return snap
+}
+
+func RestoreDescriptions(parsed *spec.APISpec, snap map[string]string) {
+	if parsed == nil || len(snap) == 0 {
+		return
+	}
+	for rName, resource := range parsed.Resources {
+		for eName, endpoint := range resource.Endpoints {
+			if desc, ok := snap[ToolName(rName, "", eName)]; ok {
+				endpoint.Description = desc
+				resource.Endpoints[eName] = endpoint
+			}
+		}
+		for subName, sub := range resource.SubResources {
+			for eName, endpoint := range sub.Endpoints {
+				if desc, ok := snap[ToolName(rName, subName, eName)]; ok {
+					endpoint.Description = desc
+					sub.Endpoints[eName] = endpoint
+				}
+			}
+			resource.SubResources[subName] = sub
+		}
+		parsed.Resources[rName] = resource
+	}
 }
 
 // ToolName composes the snake_case MCP tool name from a resource +

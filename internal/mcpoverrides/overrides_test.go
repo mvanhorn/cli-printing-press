@@ -94,6 +94,63 @@ func TestLoadFromDirs_AllAbsentReturnsEmpty(t *testing.T) {
 	}
 }
 
+func TestLoadFromDirs_DoesNotTrimDirectoryNames(t *testing.T) {
+	root := t.TempDir()
+	plain := filepath.Join(root, "app")
+	spaced := filepath.Join(root, "app ")
+	if err := os.Mkdir(plain, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(spaced, 0o755); err != nil {
+		t.Skipf("filesystem rejected trailing-space directory: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(plain, Filename), []byte(`{"descriptions":{"tags_create":"from plain"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spaced, Filename), []byte(`{"descriptions":{"tags_create":"from spaced"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	o, err := LoadFromDirs(spaced, plain)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := o.Descriptions["tags_create"]; got != "from spaced" {
+		t.Errorf("tags_create = %q, want from spaced", got)
+	}
+}
+
+func TestRestoreDescriptions_UndoesApply(t *testing.T) {
+	parsed := &spec.APISpec{
+		Resources: map[string]spec.Resource{
+			"tags": {
+				Endpoints: map[string]spec.Endpoint{
+					"create": {Description: "Create a tag"},
+				},
+				SubResources: map[string]spec.Resource{
+					"items": {
+						Endpoints: map[string]spec.Endpoint{
+							"list": {Description: "List tag items"},
+						},
+					},
+				},
+			},
+		},
+	}
+	snap := SnapshotDescriptions(parsed)
+	o := Overrides{Descriptions: map[string]string{
+		"tags_create":     "Overridden create",
+		"tags_items_list": "Overridden list",
+	}}
+	o.Apply(parsed)
+	RestoreDescriptions(parsed, snap)
+	if got := parsed.Resources["tags"].Endpoints["create"].Description; got != "Create a tag" {
+		t.Errorf("create description = %q, want original", got)
+	}
+	if got := parsed.Resources["tags"].SubResources["items"].Endpoints["list"].Description; got != "List tag items" {
+		t.Errorf("list description = %q, want original", got)
+	}
+}
+
 func TestApply_TopLevelEndpoint(t *testing.T) {
 	parsed := &spec.APISpec{
 		Resources: map[string]spec.Resource{

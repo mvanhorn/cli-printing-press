@@ -851,12 +851,17 @@ func runGenerateProject(apiSpec *spec.APISpec, absOut string, opts generateProje
 	if err := gen.Generate(); err != nil {
 		return generateProjectResult{}, &ExitError{Code: ExitGenerationError, Err: fmt.Errorf("generating project: %w", err)}
 	}
+	var savedDescriptions map[string]string
+	if len(overrides.Descriptions) > 0 {
+		savedDescriptions = mcpoverrides.SnapshotDescriptions(apiSpec)
+	}
 	unmatchedOverrides := overrides.Apply(apiSpec)
 	if len(overrides.Descriptions) > 0 {
 		// Generate() writes CLI help, README, and SKILL from the spec
 		// description. Apply after that pass so MCP overrides stay on the
 		// MCP surface, matching mcp-sync.
 		if err := gen.GenerateMCPSurface(); err != nil {
+			mcpoverrides.RestoreDescriptions(apiSpec, savedDescriptions)
 			return generateProjectResult{}, &ExitError{Code: ExitGenerationError, Err: fmt.Errorf("applying mcp description overrides: %w", err)}
 		}
 	}
@@ -874,6 +879,7 @@ func runGenerateProject(apiSpec *spec.APISpec, absOut string, opts generateProje
 	if err := pipeline.WriteToolsManifestWithDescription(absOut, apiSpec, manifestDescription); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: could not write tools manifest: %v\n", err)
 	}
+	mcpoverrides.RestoreDescriptions(apiSpec, savedDescriptions)
 	validateGeneratedProject := func() error {
 		return gen.Validate()
 	}
