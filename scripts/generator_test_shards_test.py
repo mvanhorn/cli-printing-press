@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent / "generator_test_shards.py"
-WORKFLOW = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "main-ci.yml"
+WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 
 
 def load_planner():
@@ -205,8 +205,10 @@ class WorkflowMatrixTests(unittest.TestCase):
             return f"matrix generator shards {shards} do not match shard_total={total}"
         return None
 
-    def test_main_ci_matrix_matches_shard_total(self) -> None:
-        self.assertIsNone(self.matrix_problem(WORKFLOW.read_text()))
+    def test_workflow_matrices_match_shard_total(self) -> None:
+        for name in ("main-ci.yml", "lint.yml"):
+            with self.subTest(name):
+                self.assertIsNone(self.matrix_problem((WORKFLOWS / name).read_text()))
 
     def test_matrix_drift_is_detected(self) -> None:
         drifted = "\n".join(f"          - shard: generator-{i}" for i in range(9)) + "\n              shard_total=10\n"
