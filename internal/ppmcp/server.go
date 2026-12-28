@@ -29,6 +29,8 @@ const (
 	maxBinaryOutputBytes = 512 * 1024
 )
 
+var resolveCookieEnvVars = sessionbridge.ResolveCookieEnvVars
+
 // Server exposes all 616+ Printing Press apps and the local Life Lake through
 // exactly 5 lean progressive-discovery MCP tools (~650 tokens total).
 type Server struct {
@@ -473,31 +475,6 @@ func (s *Server) runVerifiedBinaryMCP(ctx context.Context, app, binPath, cmdName
 	if err := registry.VerifyInstalledBinary(app, binPath); err != nil {
 		return nil, err
 	}
-	var entry *registry.Entry
-	if s.Registry != nil {
-		if e, err := s.Registry.LookupEntry(ctx, app); err == nil {
-			entry = e
-		}
-	}
-	if boolArg(arguments, "via_browse") {
-		targetURL := "https://" + app + ".com"
-		if entry != nil && strings.TrimSpace(entry.Homepage) != "" {
-			targetURL = strings.TrimSpace(entry.Homepage)
-		}
-		return nil, &cartridge.ExecError{
-			Code:    cartridge.ExitUsage,
-			Class:   cartridge.ClassUsage,
-			Message: fmt.Sprintf("via_browse is only supported for HTTP/GraphQL Cartridges; %q is a prebuilt library CLI", app),
-			Hint:    fmt.Sprintf("retry pp_run without via_browse (after syncing cookies with `pp auth sync %s`), or open %s directly in a background browser", app, targetURL),
-			Handoff: &cartridge.HandoffHint{
-				Action:     "browser_fallback",
-				URL:        targetURL,
-				BrowserCmd: fmt.Sprintf("ARDIA_BACKGROUND=1 ardia browse open %s", targetURL),
-				Reason:     fmt.Sprintf("%s is a prebuilt Go CLI and cannot route requests through --via browse", app),
-				ResumeCmd:  fmt.Sprintf("pp auth sync %s", app),
-			},
-		}
-	}
 	confirmMut := boolArg(arguments, "confirm_mutation")
 	argv := make([]string, 0, 8)
 	if trimmed := strings.TrimSpace(cmdName); trimmed != "" {
@@ -573,6 +550,32 @@ func (s *Server) runVerifiedBinaryMCP(ctx context.Context, app, binPath, cmdName
 	}
 	argv = append(argv, positional...)
 
+	// Read catalog metadata from local cache only so cold pp_run calls on
+	// already-installed binaries never block on a GitHub registry fetch.
+	var entry *registry.Entry
+	if s.Registry != nil && (boolArg(arguments, "via_browse") || !sessionbridge.IsMetaOrHelpArgs(argv)) {
+		entry = lookupCachedCatalogEntry(s.Registry, app)
+	}
+	if boolArg(arguments, "via_browse") {
+		targetURL := "https://" + app + ".com"
+		if entry != nil && strings.TrimSpace(entry.Homepage) != "" {
+			targetURL = strings.TrimSpace(entry.Homepage)
+		}
+		return nil, &cartridge.ExecError{
+			Code:    cartridge.ExitUsage,
+			Class:   cartridge.ClassUsage,
+			Message: fmt.Sprintf("via_browse is only supported for HTTP/GraphQL Cartridges; %q is a prebuilt library CLI", app),
+			Hint:    fmt.Sprintf("retry pp_run without via_browse (after syncing cookies with `pp auth sync %s`), or open %s directly in a background browser", app, targetURL),
+			Handoff: &cartridge.HandoffHint{
+				Action:     "browser_fallback",
+				URL:        targetURL,
+				BrowserCmd: fmt.Sprintf("ARDIA_BACKGROUND=1 ardia browse open %s", targetURL),
+				Reason:     fmt.Sprintf("%s is a prebuilt Go CLI and cannot route requests through --via browse", app),
+				ResumeCmd:  fmt.Sprintf("pp auth sync %s", app),
+			},
+		}
+	}
+
 	runCtx := ctx
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
@@ -582,7 +585,7 @@ func (s *Server) runVerifiedBinaryMCP(ctx context.Context, app, binPath, cmdName
 
 	env := os.Environ()
 	if entry != nil && entry.Homepage != "" && entry.MCP != nil {
-		extra := sessionbridge.ResolveCookieEnvVars(runCtx, sessionbridge.CookieEnvOptions{
+		extra := resolveCookieEnvVars(runCtx, sessionbridge.CookieEnvOptions{
 			Homepage:    entry.Homepage,
 			AuthType:    entry.MCP.AuthType,
 			EnvVarNames: entry.MCP.EnvVars,
@@ -644,6 +647,23 @@ func (s *Server) runVerifiedBinaryMCP(ctx context.Context, app, binPath, cmdName
 		"mode":   "prebuilt-binary",
 		"output": outText,
 	}, nil
+}
+
+func lookupCachedCatalogEntry(reg *registry.Client, app string) *registry.Entry {
+	if reg == nil {
+		return nil
+	}
+	cat, err := reg.LoadCachedOnly()
+	if err != nil || cat == nil {
+		return nil
+	}
+	clean := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(app)), "-pp-cli")
+	for i := range cat.Entries {
+		if strings.EqualFold(cat.Entries[i].Name, clean) {
+			return &cat.Entries[i]
+		}
+	}
+	return nil
 }
 
 func isBinaryAuthFailure(output string) bool {

@@ -6,14 +6,18 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/mvanhorn/cli-printing-press/v4/internal/cartridge"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/registry"
+	"github.com/mvanhorn/cli-printing-press/v4/internal/sessionbridge"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -127,7 +131,18 @@ func TestMCPRunVerifiedBinaryGuardsConfirmationBooleansAndOverflow(t *testing.T)
 		return nil
 	}))
 
-	srv := &Server{Registry: &registry.Client{CachePath: filepath.Join(tmp, "reg.json")}}
+	var regHits atomic.Int32
+	regSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		regHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"schema_version":2,"entries":[]}`))
+	}))
+	defer regSrv.Close()
+
+	srv := &Server{Registry: &registry.Client{
+		RegistryURL: regSrv.URL,
+		CachePath:   filepath.Join(tmp, "missing-reg.json"),
+	}}
 
 	// 1. Confirmation bypass via command string or --yes=true must be blocked.
 	for _, rawParams := range []string{
@@ -202,6 +217,17 @@ func TestMCPRunVerifiedBinaryGuardsConfirmationBooleansAndOverflow(t *testing.T)
 	authTxt := authMap["content"].([]map[string]any)[0]["text"].(string)
 	assert.Contains(t, authTxt, `"class": "auth_error"`)
 	assert.Contains(t, authTxt, `"handoff"`)
+
+	// 6. Cold pp_run on an already-installed binary must never hit the live registry URL.
+	helpResp := srv.Handle(context.Background(), rpcRequest{
+		JSONRPC: "2.0",
+		ID:      15,
+		Method:  "tools/call",
+		Params:  json.RawMessage(`{"name":"pp_run","arguments":{"app":"demo","command":"--help"}}`),
+	})
+	helpMap := helpResp.Result.(map[string]any)
+	assert.Nil(t, helpMap["isError"])
+	assert.Equal(t, int32(0), regHits.Load(), "installed binary pp_run must not fetch remote registry.json")
 }
 
 func TestToolDefinitionsIncludeSafetyAnnotations(t *testing.T) {
@@ -320,4 +346,103 @@ func TestMCPRunVerifiedBinarySecurityGates(t *testing.T) {
 		"params": map[string]any{"json": false},
 	})
 	assert.NoError(t, err)
+}
+
+func TestMCPRunLocalRepoCatalogFallbackResolvesCookiesWithoutNetwork(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture requires POSIX")
+	}
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	t.Setenv("USERPROFILE", tmp)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, ".config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(tmp, ".local", "share"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(tmp, ".local", "state"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(tmp, ".cache"))
+	t.Setenv("PP_HOME", filepath.Join(tmp, ".pp"))
+	t.Setenv("COOKIEAPP_COOKIE", "")
+
+	ppHome, err := cartridge.HomeDir()
+	require.NoError(t, err)
+	binDir := filepath.Join(ppHome, "bin")
+	require.NoError(t, os.MkdirAll(binDir, 0o700))
+	binPath := filepath.Join(binDir, "cookieapp-pp-cli")
+	script := []byte("#!/bin/sh\nprintf '{\"cookie\":\"%s\"}\\n' \"$COOKIEAPP_COOKIE\"\n")
+	require.NoError(t, os.WriteFile(binPath, script, 0o755))
+
+	sum := sha256.Sum256(script)
+	lockPath, err := cartridge.LockfilePath()
+	require.NoError(t, err)
+	require.NoError(t, cartridge.UpdateLockfile(lockPath, func(lf *cartridge.Lockfile) error {
+		lf.Pin(cartridge.LockEntry{
+			Kind:   "binary",
+			Name:   "cookieapp",
+			SHA256: hex.EncodeToString(sum[:]),
+			Path:   binPath,
+		})
+		return nil
+	}))
+
+	localCatalogPath := filepath.Join(tmp, "local-library", "registry.json")
+	require.NoError(t, os.MkdirAll(filepath.Dir(localCatalogPath), 0o700))
+	catRaw, err := json.Marshal(registry.Catalog{
+		SchemaVersion: 2,
+		Entries: []registry.Entry{
+			{
+				Name:     "cookieapp",
+				Category: "productivity",
+				Homepage: "https://cookieapp.example",
+				MCP: &registry.MCPInfo{
+					AuthType: "cookie",
+					EnvVars:  []string{"COOKIEAPP_COOKIE"},
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(localCatalogPath, catRaw, 0o600))
+
+	var regHits atomic.Int32
+	regSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		regHits.Add(1)
+		http.Error(w, "unexpected network fetch", http.StatusInternalServerError)
+	}))
+	defer regSrv.Close()
+
+	var resolvedOpts sessionbridge.CookieEnvOptions
+	resolveCalls := 0
+	origResolve := resolveCookieEnvVars
+	resolveCookieEnvVars = func(_ context.Context, opts sessionbridge.CookieEnvOptions) []string {
+		resolveCalls++
+		resolvedOpts = opts
+		return []string{"COOKIEAPP_COOKIE=sid=local-repo-tok"}
+	}
+	t.Cleanup(func() {
+		resolveCookieEnvVars = origResolve
+	})
+
+	srv := &Server{
+		Registry: &registry.Client{
+			RegistryURL:   regSrv.URL,
+			CachePath:     filepath.Join(tmp, "missing-cache", "registry.json"),
+			LocalRepoPath: localCatalogPath,
+		},
+	}
+
+	resp := srv.Handle(context.Background(), rpcRequest{
+		JSONRPC: "2.0",
+		ID:      21,
+		Method:  "tools/call",
+		Params:  json.RawMessage(`{"name":"pp_run","arguments":{"app":"cookieapp","command":"orders list"}}`),
+	})
+	resMap, ok := resp.Result.(map[string]any)
+	require.True(t, ok)
+	assert.Nil(t, resMap["isError"])
+	txt := resMap["content"].([]map[string]any)[0]["text"].(string)
+	assert.Contains(t, txt, `"cookie": "sid=local-repo-tok"`)
+	assert.Equal(t, 1, resolveCalls)
+	assert.Equal(t, "https://cookieapp.example", resolvedOpts.Homepage)
+	assert.Equal(t, "cookie", resolvedOpts.AuthType)
+	assert.Equal(t, []string{"COOKIEAPP_COOKIE"}, resolvedOpts.EnvVarNames)
+	assert.Equal(t, int32(0), regHits.Load(), "local-repo fallback must not hit remote registry URL")
 }

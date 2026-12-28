@@ -21,13 +21,15 @@ import (
 	"time"
 
 	"github.com/mvanhorn/cli-printing-press/v4/internal/cartridge"
+	"github.com/mvanhorn/cli-printing-press/v4/internal/shellargs"
 )
 
 const (
-	DefaultRegistryURL    = "https://raw.githubusercontent.com/mvanhorn/printing-press-library/main/registry.json"
-	DefaultReleaseBaseURL = "https://github.com/mvanhorn/printing-press-library/releases/download"
-	DefaultSkillBaseURL   = "https://raw.githubusercontent.com/mvanhorn/printing-press-library/main/cli-skills"
-	CacheTTL              = 6 * time.Hour
+	DefaultRegistryURL     = "https://raw.githubusercontent.com/mvanhorn/printing-press-library/main/registry.json"
+	DefaultReleaseBaseURL  = "https://github.com/mvanhorn/printing-press-library/releases/download"
+	DefaultSkillBaseURL    = "https://raw.githubusercontent.com/mvanhorn/printing-press-library/main/cli-skills"
+	CacheTTL               = 6 * time.Hour
+	CapabilityShoppingCart = "shopping_cart"
 )
 
 // Catalog mirrors printing-press-library's registry.json v2 schema.
@@ -38,17 +40,19 @@ type Catalog struct {
 
 // Entry represents one printed CLI in the Printing Press Library.
 type Entry struct {
-	Name        string       `json:"name"`
-	Category    string       `json:"category"`
-	API         string       `json:"api"`
-	Description string       `json:"description"`
-	Homepage    string       `json:"homepage,omitempty"`
-	SearchTerms []string     `json:"search_terms,omitempty"`
-	Path        string       `json:"path"`
-	Release     *ReleaseInfo `json:"release,omitempty"`
-	MCP         *MCPInfo     `json:"mcp,omitempty"`
-	Printer     string       `json:"printer,omitempty"`
-	PrinterName string       `json:"printer_name,omitempty"`
+	Name         string       `json:"name"`
+	Category     string       `json:"category"`
+	API          string       `json:"api"`
+	Description  string       `json:"description"`
+	Homepage     string       `json:"homepage,omitempty"`
+	SearchTerms  []string     `json:"search_terms,omitempty"`
+	Capabilities []string     `json:"capabilities,omitempty"`
+	Retailers    []string     `json:"retailers,omitempty"`
+	Path         string       `json:"path"`
+	Release      *ReleaseInfo `json:"release,omitempty"`
+	MCP          *MCPInfo     `json:"mcp,omitempty"`
+	Printer      string       `json:"printer,omitempty"`
+	PrinterName  string       `json:"printer_name,omitempty"`
 }
 
 // ReleaseInfo describes the prebuilt binary release metadata for an entry.
@@ -156,21 +160,19 @@ func (c *Client) Load(ctx context.Context, forceRefresh bool) (*Catalog, error) 
 }
 
 func (c *Client) loadCachedCatalog() *Catalog {
-	if c.CachePath != "" {
-		if cat, err := readCatalogFile(c.CachePath); err == nil {
-			return cat
-		}
+	cat, err := c.LoadCachedOnly()
+	if err != nil {
+		return nil
 	}
-	if c.LocalRepoPath != "" {
-		if cat, err := readCatalogFile(c.LocalRepoPath); err == nil {
-			return cat
-		}
-	}
-	return nil
+	return cat
 }
 
-func catalogRouteDecision(trimmed, host string, match *Entry, fallback string) *RouteDecision {
+func catalogRouteDecision(trimmed, host string, match *Entry, alternatives []string, fallback string) *RouteDecision {
 	_, isInstalled := InstalledBinaryPath(match.Name)
+	var examples []string
+	if isInstalled {
+		examples = ExtractSkillExamples(match.Name, 4)
+	}
 	return &RouteDecision{
 		Matched:         true,
 		Input:           trimmed,
@@ -179,6 +181,8 @@ func catalogRouteDecision(trimmed, host string, match *Entry, fallback string) *
 		Mode:            "prebuilt-binary",
 		Installed:       isInstalled,
 		Description:     match.Description,
+		Examples:        examples,
+		Alternatives:    alternatives,
 		MCPCall:         map[string]any{"tool": "pp_run", "arguments": map[string]any{"app": match.Name, "command": "--help"}},
 		RecommendedCmd:  fmt.Sprintf("pp run %s --help", match.Name),
 		InstallCmd:      fmt.Sprintf("pp use %s", match.Name),
@@ -273,6 +277,8 @@ type RouteDecision struct {
 	Installed        bool             `json:"installed"`
 	Description      string           `json:"description,omitempty"`
 	Commands         []string         `json:"commands,omitempty"`
+	Examples         []string         `json:"examples,omitempty"`
+	Alternatives     []string         `json:"alternatives,omitempty"`
 	MCPCall          map[string]any   `json:"mcp_call,omitempty"`
 	MCPHint          string           `json:"mcp_hint,omitempty"`
 	RecommendedCmd   string           `json:"recommended_cmd,omitempty"`
@@ -291,18 +297,31 @@ type SavingsEstimate struct {
 	PPTokens      int `json:"pp_tokens"`
 }
 
-// LoadCachedOnly reads the local registry cache file without making any network
-// requests. Returns os.ErrNotExist when no cache has been populated yet.
+// LoadCachedOnly reads the local registry cache file, falling back to
+// LocalRepoPath when no cache file is available, without making any network
+// requests. Returns os.ErrNotExist when neither local file exists.
 func (c *Client) LoadCachedOnly() (*Catalog, error) {
-	raw, err := os.ReadFile(c.CachePath)
-	if err != nil {
-		return nil, err
+	var firstErr error
+	if c.CachePath != "" {
+		cat, err := readCatalogFile(c.CachePath)
+		if err == nil {
+			return cat, nil
+		}
+		firstErr = err
 	}
-	var cat Catalog
-	if err := json.Unmarshal(raw, &cat); err != nil {
-		return nil, err
+	if c.LocalRepoPath != "" {
+		cat, err := readCatalogFile(c.LocalRepoPath)
+		if err == nil {
+			return cat, nil
+		}
+		if firstErr == nil || errors.Is(firstErr, os.ErrNotExist) {
+			firstErr = err
+		}
 	}
-	return &cat, nil
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return nil, os.ErrNotExist
 }
 
 // Route resolves a URL or intent string against installed cartridges, built-in
@@ -350,8 +369,8 @@ func (c *Client) Route(ctx context.Context, input string) (*RouteDecision, error
 
 	// 3a. Check locally cached/repo registry entries without hitting the network.
 	if cat := c.loadCachedCatalog(); cat != nil {
-		if match := matchCatalogEntry(cat, trimmed, host); match != nil {
-			return catalogRouteDecision(trimmed, host, match, fallback), nil
+		if match, alts := matchCatalogEntry(cat, trimmed, host); match != nil {
+			return catalogRouteDecision(trimmed, host, match, alts, fallback), nil
 		}
 	}
 
@@ -373,8 +392,8 @@ func (c *Client) Route(ctx context.Context, input string) (*RouteDecision, error
 	// 4. Cold-cache network lookup against the full Printing Press Library.
 	cat, _ := c.Load(ctx, false)
 	if cat != nil {
-		if match := matchCatalogEntry(cat, trimmed, host); match != nil {
-			return catalogRouteDecision(trimmed, host, match, fallback), nil
+		if match, alts := matchCatalogEntry(cat, trimmed, host); match != nil {
+			return catalogRouteDecision(trimmed, host, match, alts, fallback), nil
 		}
 	}
 
@@ -527,7 +546,12 @@ func splitIntentTokens(s string) []string {
 	})
 }
 
-func matchCatalogEntry(cat *Catalog, input, host string) *Entry {
+var (
+	shoppingCartActionVerbs = []string{"add", "cart", "buy", "restock", "reorder"}
+	shoppingCartTopics      = []string{"grocery", "groceries"}
+)
+
+func matchCatalogEntry(cat *Catalog, input, host string) (*Entry, []string) {
 	if host != "" {
 		for i := range cat.Entries {
 			e := &cat.Entries[i]
@@ -536,33 +560,387 @@ func matchCatalogEntry(cat *Catalog, input, host string) *Entry {
 			}
 			eh := extractHost(e.Homepage)
 			if eh != "" && (host == eh || strings.HasSuffix(host, "."+eh)) {
-				return e
+				return e, nil
 			}
 		}
 	}
-	// Exact slug or high-confidence query match.
+	// Exact slug match.
 	lower := strings.ToLower(strings.TrimSpace(input))
 	for i := range cat.Entries {
 		e := &cat.Entries[i]
 		if strings.ToLower(e.Name) == lower || strings.ToLower(e.Name)+"-pp-cli" == lower {
-			return e
+			return e, nil
 		}
 	}
-	if host == "" {
-		// Natural language intent: match only strong hits.
-		for tok := range strings.FieldsSeq(lower) {
-			if len(tok) < 3 {
+	if host != "" {
+		return nil, nil
+	}
+
+	tokens := splitIntentTokens(lower)
+	var tokenMatches []*Entry
+	seen := make(map[string]bool)
+	for _, tok := range tokens {
+		if len(tok) < 3 {
+			continue
+		}
+		for i := range cat.Entries {
+			e := &cat.Entries[i]
+			name := strings.ToLower(e.Name)
+			if name == tok && !seen[name] {
+				seen[name] = true
+				tokenMatches = append(tokenMatches, e)
+			}
+		}
+	}
+
+	// Route shopping/cart action intents to catalog entries that declare the
+	// shopping_cart capability and cover the named retailer or shopping topic,
+	// surfacing matched retailer CLIs in alternatives for disambiguation.
+	if match, alts := matchShoppingCapabilityEntry(cat, tokens, tokenMatches); match != nil {
+		return match, alts
+	}
+
+	if len(tokenMatches) == 0 {
+		return nil, nil
+	}
+	// Prefer an already-installed binary over an uninstalled catalog match when
+	// multiple apps match natural-language tokens.
+	bestIdx := 0
+	for i, m := range tokenMatches {
+		if _, ok := InstalledBinaryPath(m.Name); ok {
+			bestIdx = i
+			break
+		}
+	}
+	best := tokenMatches[bestIdx]
+	var alts []string
+	for i, m := range tokenMatches {
+		if i != bestIdx {
+			alts = append(alts, m.Name)
+		}
+	}
+	return best, alts
+}
+
+func matchShoppingCapabilityEntry(cat *Catalog, tokens []string, tokenMatches []*Entry) (*Entry, []string) {
+	if !hasAnyToken(tokens, shoppingCartActionVerbs) {
+		return nil, nil
+	}
+	var matches []*Entry
+	for i := range cat.Entries {
+		e := &cat.Entries[i]
+		if !entryHasCapability(e, CapabilityShoppingCart) {
+			continue
+		}
+		if matchesAnySlugOrPhrase(e.Retailers, tokens) {
+			matches = append(matches, e)
+			continue
+		}
+		// Only fall back to topic/search-term matching when the query does not
+		// name an unrelated catalog app that this entry does not cover.
+		if !hasUnrelatedTokenMatch(e, tokenMatches) &&
+			(hasAnyToken(tokens, shoppingCartTopics) || matchesAnySlugOrPhrase(e.SearchTerms, tokens)) {
+			matches = append(matches, e)
+		}
+	}
+	if len(matches) == 0 {
+		return nil, nil
+	}
+	bestIdx := 0
+	for i, m := range matches {
+		if _, ok := InstalledBinaryPath(m.Name); ok {
+			bestIdx = i
+			break
+		}
+	}
+	best := matches[bestIdx]
+	seenAlt := map[string]bool{strings.ToLower(best.Name): true}
+	var alts []string
+	for _, m := range tokenMatches {
+		key := strings.ToLower(m.Name)
+		if !seenAlt[key] {
+			seenAlt[key] = true
+			alts = append(alts, m.Name)
+		}
+	}
+	for i, m := range matches {
+		if i == bestIdx {
+			continue
+		}
+		key := strings.ToLower(m.Name)
+		if !seenAlt[key] {
+			seenAlt[key] = true
+			alts = append(alts, m.Name)
+		}
+	}
+	return best, alts
+}
+
+func entryHasCapability(e *Entry, capability string) bool {
+	for _, c := range e.Capabilities {
+		if strings.EqualFold(strings.TrimSpace(c), capability) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUnrelatedTokenMatch(entry *Entry, tokenMatches []*Entry) bool {
+	for _, m := range tokenMatches {
+		if !strings.EqualFold(m.Name, entry.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesAnySlugOrPhrase(candidates, tokens []string) bool {
+	for _, c := range candidates {
+		if matchSlugOrPhrase(c, tokens) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchSlugOrPhrase(candidate string, tokens []string) bool {
+	s := strings.ToLower(strings.TrimSpace(candidate))
+	if s == "" {
+		return false
+	}
+	if slices.Contains(tokens, s) {
+		return true
+	}
+	if strings.ContainsAny(s, "- ") {
+		phrase := splitIntentTokens(strings.ReplaceAll(s, "-", " "))
+		if len(phrase) > 1 {
+			return containsTokenSequence(tokens, phrase)
+		}
+	}
+	return false
+}
+
+func containsTokenSequence(tokens, seq []string) bool {
+	if len(seq) == 0 || len(seq) > len(tokens) {
+		return false
+	}
+	for i := 0; i <= len(tokens)-len(seq); i++ {
+		if slices.Equal(tokens[i:i+len(seq)], seq) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAnyToken(tokens, candidates []string) bool {
+	for _, c := range candidates {
+		if slices.Contains(tokens, c) {
+			return true
+		}
+	}
+	return false
+}
+
+// ExtractSkillExamples parses up to max diverse, actionable CLI examples from
+// an installed app's cached ~/.pp/skills/pp-<app>/SKILL.md file (0ms local read).
+func ExtractSkillExamples(app string, max int) []string {
+	if max <= 0 {
+		max = 4
+	}
+	clean := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(app)), "-pp-cli")
+	if clean == "" {
+		return nil
+	}
+	ppHome, err := cartridge.HomeDir()
+	if err != nil {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Join(ppHome, "skills", "pp-"+clean, "SKILL.md"))
+	if err != nil {
+		return nil
+	}
+	prefixes := []string{clean + "-pp-cli ", clean + " "}
+	skipSubcmds := map[string]bool{
+		"auth": true, "doctor": true, "capture": true, "feedback": true,
+		"profile": true, "completion": true, "help": true, "version": true,
+		"--help": true, "-h": true, "--version": true, "-v": true,
+	}
+
+	inFence := false
+	seenSub := make(map[string]bool)
+	var out []string
+	var pending string
+	flushLine := func(rawLine string) bool {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			return false
+		}
+		matchedPrefix := ""
+		for _, p := range prefixes {
+			if strings.HasPrefix(trimmed, p) {
+				matchedPrefix = p
+				break
+			}
+		}
+		if matchedPrefix == "" {
+			return false
+		}
+		rest := stripShellCommentAndPipe(strings.TrimSpace(strings.TrimPrefix(trimmed, matchedPrefix)))
+		if rest == "" || strings.Contains(rest, "<command>") {
+			return false
+		}
+		fields, err := shellargs.Split(rest)
+		if err != nil || len(fields) == 0 {
+			return false
+		}
+		sub := strings.ToLower(fields[0])
+		if skipSubcmds[sub] || strings.HasPrefix(sub, "-") || seenSub[sub] {
+			return false
+		}
+		// Never emit examples carrying --yes/-y since pp_run blocks them via MCP.
+		if hasYesFlag(fields[1:]) {
+			return false
+		}
+		seenSub[sub] = true
+		out = append(out, clean+" "+rest)
+		return len(out) >= max
+	}
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") {
+			if inFence && pending != "" {
+				if flushLine(pending) {
+					break
+				}
+				pending = ""
+			}
+			inFence = !inFence
+			continue
+		}
+		if !inFence {
+			continue
+		}
+		if pending != "" {
+			if before, ok := strings.CutSuffix(trimmed, `\`); ok {
+				pending += " " + strings.TrimSpace(before)
 				continue
 			}
-			for i := range cat.Entries {
-				e := &cat.Entries[i]
-				if strings.ToLower(e.Name) == tok {
-					return e
-				}
+			full := pending + " " + trimmed
+			pending = ""
+			if flushLine(full) {
+				break
 			}
+			continue
+		}
+		if before, ok := strings.CutSuffix(trimmed, `\`); ok {
+			pending = strings.TrimSpace(before)
+			continue
+		}
+		if flushLine(trimmed) {
+			break
 		}
 	}
-	return nil
+	if pending != "" && len(out) < max {
+		flushLine(pending)
+	}
+	return out
+}
+
+// stripShellCommentAndPipe returns the first command in s before any unquoted,
+// unescaped shell comment (# at word start) or pipe (|). Single quotes, double
+// quotes, and POSIX backslash escapes are respected.
+func stripShellCommentAndPipe(s string) string {
+	var quote byte
+	escaped := false
+	wordStart := true
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if escaped {
+			escaped = false
+			wordStart = false
+			continue
+		}
+		if quote == '\'' {
+			if ch == '\'' {
+				quote = 0
+			}
+			wordStart = false
+			continue
+		}
+		if quote == '"' {
+			switch ch {
+			case '\\':
+				escaped = true
+			case '"':
+				quote = 0
+			}
+			wordStart = false
+			continue
+		}
+		switch ch {
+		case '\\':
+			escaped = true
+			wordStart = false
+		case '\'', '"':
+			quote = ch
+			wordStart = false
+		case ' ', '\t':
+			wordStart = true
+		case '#':
+			if wordStart {
+				return strings.TrimSpace(s[:i])
+			}
+			wordStart = false
+		case '|':
+			return strings.TrimSpace(s[:i])
+		default:
+			wordStart = false
+		}
+	}
+	return strings.TrimSpace(s)
+}
+
+func hasYesFlag(tokens []string) bool {
+	for _, tok := range tokens {
+		if tok == "--" {
+			break
+		}
+		s := strings.TrimSpace(tok)
+		if len(s) < 2 || !strings.HasPrefix(s, "-") {
+			continue
+		}
+		if strings.HasPrefix(s, "--") {
+			name, _, _ := strings.Cut(strings.ToLower(s[2:]), "=")
+			if name == "yes" {
+				return true
+			}
+			continue
+		}
+		shortSpec, _, _ := strings.Cut(s[1:], "=")
+		if shortSpec == "" || (shortSpec[0] >= '0' && shortSpec[0] <= '9') {
+			continue
+		}
+		lowerSpec := strings.ToLower(shortSpec)
+		if lowerSpec == "yes" || lowerSpec[0] == 'y' {
+			return true
+		}
+		if isPlainShortCluster(lowerSpec) && strings.ContainsRune(lowerSpec, 'y') {
+			return true
+		}
+	}
+	return false
+}
+
+func isPlainShortCluster(s string) bool {
+	if len(s) < 2 || len(s) > 4 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 'a' || s[i] > 'z' {
+			return false
+		}
+	}
+	return true
 }
 
 func extractHost(raw string) string {
