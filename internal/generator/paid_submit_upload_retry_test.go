@@ -334,6 +334,9 @@ func paidResponse(req *http.Request, status int) *http.Response {
 
 func newPaidClient(t *testing.T, transport http.RoundTripper) *Client {
 	t.Helper()
+	t.Setenv("PRINTING_PRESS_VERIFY", "")
+	t.Setenv("PRINTING_PRESS_VERIFY_LIVE_HTTP", "")
+	t.Setenv("PRINTING_PRESS_DOGFOOD", "")
 	c := New(&config.Config{BaseURL: "https://api.example.invalid", Path: filepath.Join(t.TempDir(), "config.toml")}, time.Second, 0)
 	c.NoCache = true
 	c.HTTPClient = &http.Client{Transport: transport, Timeout: 5 * time.Second}
@@ -444,6 +447,9 @@ func TestPaid_UploadDeadlineScalesWithSize(t *testing.T) {
 		_, _ = w.Write([]byte(` + "`{\"ok\":true}`" + `))
 	}))
 	defer slow.Close()
+	t.Setenv("PRINTING_PRESS_VERIFY", "")
+	t.Setenv("PRINTING_PRESS_VERIFY_LIVE_HTTP", "")
+	t.Setenv("PRINTING_PRESS_DOGFOOD", "")
 	c := New(&config.Config{BaseURL: slow.URL, Path: filepath.Join(t.TempDir(), "config.toml")}, time.Second, 0)
 	c.NoCache = true
 	shared := c.HTTPClient
@@ -475,6 +481,9 @@ func TestPaid_UploadDeadlineScalesWithSize(t *testing.T) {
 		"XDG_CONFIG_HOME="+t.TempDir(),
 		"PAID_MEDIA_API_KEY=test-key",
 		"PAID_MEDIA_BASE_URL="+server.URL,
+		"PRINTING_PRESS_VERIFY=",
+		"PRINTING_PRESS_VERIFY_LIVE_HTTP=",
+		"PRINTING_PRESS_DOGFOOD=",
 	)
 
 	out, err := runGeneratedCLI(t, binaryPath, env, "renders", "submit", "--prompt", "cat", "--wait", "--wait-timeout", "4s", "--wait-interval", "200ms", "--json")

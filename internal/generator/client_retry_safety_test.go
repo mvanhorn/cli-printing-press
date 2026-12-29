@@ -78,6 +78,9 @@ func retryResponse(req *http.Request, status int) *http.Response {
 
 func newRetrySafetyClient(t *testing.T, transport http.RoundTripper) *Client {
 	t.Helper()
+	t.Setenv("PRINTING_PRESS_VERIFY", "")
+	t.Setenv("PRINTING_PRESS_VERIFY_LIVE_HTTP", "")
+	t.Setenv("PRINTING_PRESS_DOGFOOD", "")
 	c := New(&config.Config{
 		BaseURL: "https://api.example.invalid",
 		Path:    filepath.Join(t.TempDir(), "config.toml"),
@@ -174,6 +177,9 @@ func TestRetrySafety_ReplaySafeFalseBlocksGETServerError(t *testing.T) {
 }
 
 func TestRetrySafety_KeyedPOSTNotResentOnReusedConnection(t *testing.T) {
+	t.Setenv("PRINTING_PRESS_VERIFY", "")
+	t.Setenv("PRINTING_PRESS_VERIFY_LIVE_HTTP", "")
+	t.Setenv("PRINTING_PRESS_DOGFOOD", "")
 	var mu sync.Mutex
 	posts := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -222,6 +228,9 @@ func TestRetrySafety_KeyedPOSTNotResentOnReusedConnection(t *testing.T) {
 }
 
 func TestRetrySafety_GETOptOutNotResentOnReusedConnection(t *testing.T) {
+	t.Setenv("PRINTING_PRESS_VERIFY", "")
+	t.Setenv("PRINTING_PRESS_VERIFY_LIVE_HTTP", "")
+	t.Setenv("PRINTING_PRESS_DOGFOOD", "")
 	var mu sync.Mutex
 	reads := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -269,6 +278,9 @@ func TestRetrySafety_GETOptOutNotResentOnReusedConnection(t *testing.T) {
 }
 
 func TestRetrySafety_BodylessKeyedPOSTKeepsLengthAndIsSentOnce(t *testing.T) {
+	t.Setenv("PRINTING_PRESS_VERIFY", "")
+	t.Setenv("PRINTING_PRESS_VERIFY_LIVE_HTTP", "")
+	t.Setenv("PRINTING_PRESS_DOGFOOD", "")
 	var mu sync.Mutex
 	posts := 0
 	var contentLength int64
@@ -878,8 +890,6 @@ func TestRetrySafety_CancelDuringRefillIsNotRateLimited(t *testing.T) {
 }
 
 func TestRetrySafety_VerifyDoesNotRefillPersistent429(t *testing.T) {
-	t.Setenv("PRINTING_PRESS_VERIFY", "1")
-	t.Setenv("PRINTING_PRESS_VERIFY_LIVE_HTTP", "")
 	var calls int
 	c := newRetrySafetyClient(t, retryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 		calls++
@@ -887,6 +897,8 @@ func TestRetrySafety_VerifyDoesNotRefillPersistent429(t *testing.T) {
 		resp.Header.Set("Retry-After", "0")
 		return resp, nil
 	}))
+	t.Setenv("PRINTING_PRESS_VERIFY", "1")
+	t.Setenv("PRINTING_PRESS_VERIFY_LIVE_HTTP", "")
 
 	started := time.Now()
 	_, err := c.Get(context.Background(), "/items", nil)
@@ -933,7 +945,7 @@ func TestRetrySafety_LimiterWaitHonorsTimeout(t *testing.T) {
 }
 `
 	require.NoError(t, os.WriteFile(filepath.Join(outputDir, "internal", "client", "retry_safety_test.go"), []byte(runtimeTest), 0o644))
-
+	requireGeneratedCompiles(t, outputDir)
 	runGoCommand(t, outputDir, "test", "./internal/client", "-run", "^TestRetrySafety_", "-count=1")
 }
 
@@ -979,6 +991,9 @@ import (
 )
 
 func TestBrowserBodylessKeyedPOSTSentOnce(t *testing.T) {
+	t.Setenv("PRINTING_PRESS_VERIFY", "")
+	t.Setenv("PRINTING_PRESS_VERIFY_LIVE_HTTP", "")
+	t.Setenv("PRINTING_PRESS_DOGFOOD", "")
 	var mu sync.Mutex
 	posts := 0
 	var contentLength int64
@@ -1039,6 +1054,7 @@ func TestBrowserBodylessKeyedPOSTSentOnce(t *testing.T) {
 }
 `
 	require.NoError(t, os.WriteFile(filepath.Join(outputDir, "internal", "client", "browser_bodyless_write_test.go"), []byte(clientTest), 0o644))
+	requireGeneratedCompiles(t, outputDir)
 	runGoCommand(t, outputDir, "test", "./internal/client", "-run", "TestBrowserBodylessKeyedPOSTSentOnce", "-count=1")
 }
 
@@ -1201,6 +1217,9 @@ func sessionRetryResponse(req *http.Request, status int, body string) *http.Resp
 
 func newSessionRetrySafetyClient(t *testing.T, transport http.RoundTripper) (*Client, *int) {
 	t.Helper()
+	t.Setenv("PRINTING_PRESS_VERIFY", "")
+	t.Setenv("PRINTING_PRESS_VERIFY_LIVE_HTTP", "")
+	t.Setenv("PRINTING_PRESS_DOGFOOD", "")
 	c := New(&config.Config{
 		BaseURL: "https://api.example.invalid",
 		Path:    filepath.Join(t.TempDir(), "config.toml"),
