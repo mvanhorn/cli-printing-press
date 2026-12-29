@@ -67,6 +67,11 @@ func (t chromeHeaderTripper) RoundTrip(req *http.Request) (*http.Response, error
 	}
 	return t.next.RoundTrip(req)
 }
+
+func (t chromeHeaderTripper) withoutKeepAlives() http.RoundTripper {
+	t.next = transportWithoutKeepAlives(t.next)
+	return t
+}
 {{- end}}
 {{- if not .UsesBrowserHTTP3Transport}}
 
@@ -152,6 +157,25 @@ func (t *chromeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	t.h1Hosts[host] = true
 	t.mu.Unlock()
 	return t.h1.RoundTrip(req)
+}
+
+func (t *chromeTransport) withoutKeepAlives() http.RoundTripper {
+	if t == nil {
+		return t
+	}
+	t.mu.Lock()
+	hosts := make(map[string]bool, len(t.h1Hosts))
+	for host, onlyH1 := range t.h1Hosts {
+		hosts[host] = onlyH1
+	}
+	t.mu.Unlock()
+	clone := &chromeTransport{h2: t.h2, h1: t.h1, h1Hosts: hosts}
+	if t.h1 != nil {
+		h1 := t.h1.Clone()
+		h1.DisableKeepAlives = true
+		clone.h1 = h1
+	}
+	return clone
 }
 {{- end}}
 

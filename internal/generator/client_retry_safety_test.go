@@ -955,6 +955,93 @@ func TestGeneratedGETReplaySafeFalseEmitsMarker(t *testing.T) {
 	requireGeneratedCompiles(t, outputDir)
 }
 
+func TestGeneratedBrowserBodylessWriteDoesNotReplayOnHTTP1(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := minimalSpec("browser-bodyless-write")
+	apiSpec.SpecSource = "community"
+	apiSpec.Auth = spec.AuthConfig{Type: "none"}
+	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
+	require.NoError(t, New(apiSpec, outputDir).Generate())
+
+	clientTest := `package client
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"browser-bodyless-write-pp-cli/internal/config"
+)
+
+func TestBrowserBodylessKeyedPOSTSentOnce(t *testing.T) {
+	var mu sync.Mutex
+	posts := 0
+	var contentLength int64
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 1 {
+			t.Errorf("request proto = %d, want 1", r.ProtoMajor)
+		}
+		if r.URL.Path == "/warm" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		mu.Lock()
+		posts++
+		contentLength = r.ContentLength
+		mu.Unlock()
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Errorf("response writer cannot hijack")
+			return
+		}
+		conn, _, err := hj.Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		_ = conn.Close()
+	}))
+	srv.EnableHTTP2 = false
+	srv.StartTLS()
+	defer srv.Close()
+
+	c := New(&config.Config{
+		BaseURL: srv.URL,
+		Path:    filepath.Join(t.TempDir(), "config.toml"),
+		Headers: map[string]string{"Idempotency-Key": "synthetic-operation"},
+	}, 5*time.Second, 0)
+	c.NoCache = true
+	httpClient, err := newHTTPClient(5*time.Second, nil, tlsSettings{Insecure: true})
+	if err != nil {
+		t.Fatalf("newHTTPClient: %v", err)
+	}
+	c.HTTPClient = httpClient
+
+	if _, _, err := c.do(context.Background(), http.MethodGet, "/warm", nil, nil, nil); err != nil {
+		t.Fatalf("warm GET: %v", err)
+	}
+	if _, _, err := c.do(context.Background(), http.MethodPost, "/write", nil, nil, nil); err == nil {
+		t.Fatal("bodyless POST = nil error; want transport failure")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if posts != 1 {
+		t.Fatalf("browser bodyless keyed POST calls = %d, want 1", posts)
+	}
+	if contentLength != 0 {
+		t.Fatalf("browser bodyless POST ContentLength = %d, want 0", contentLength)
+	}
+}
+`
+	require.NoError(t, os.WriteFile(filepath.Join(outputDir, "internal", "client", "browser_bodyless_write_test.go"), []byte(clientTest), 0o644))
+	runGoCommand(t, outputDir, "test", "./internal/client", "-run", "TestBrowserBodylessKeyedPOSTSentOnce", "-count=1")
+}
+
 func TestGeneratedReadOnlyPutPatchDispatchUsesQueryHelpers(t *testing.T) {
 	t.Parallel()
 
