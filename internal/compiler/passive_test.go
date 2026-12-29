@@ -74,13 +74,17 @@ func TestCompileFromTraceRequiresConfirmationForUnprovenGraphQL(t *testing.T) {
 		body    string
 		mutates bool
 	}{
-		"persisted hash only":           {`{"operationName":"AddCartItem",` + hash + `}`, true},
-		"mutation document":             {`{"operationName":"AddCartItem","query":"mutation AddCartItem { add { id } }"}`, true},
-		"mutation behind a comment":     {`{"operationName":"AddCartItem","query":"# cart\nmutation AddCartItem { add { id } }"}`, true},
-		"mutation after a fragment":     {`{"operationName":"AddCartItem","query":"fragment F on Cart { id } mutation AddCartItem { add { ...F } }"}`, true},
-		"query document":                {`{"operationName":"Carts","query":"query Carts { carts { id } }"}`, false},
-		"shorthand query":               {`{"operationName":"Carts","query":"{ carts { id } }"}`, false},
-		"query naming mutation in text": {`{"operationName":"Carts","query":"query Carts { search(text: \"mutation\") { id } }"}`, false},
+		"persisted hash only":            {`{"operationName":"AddCartItem",` + hash + `}`, true},
+		"mutation document":              {`{"operationName":"AddCartItem","query":"mutation AddCartItem { add { id } }"}`, true},
+		"mutation behind a comment":      {`{"operationName":"AddCartItem","query":"# cart\nmutation AddCartItem { add { id } }"}`, true},
+		"mutation after a fragment":      {`{"operationName":"AddCartItem","query":"fragment F on Cart { id } mutation AddCartItem { add { ...F } }"}`, true},
+		"query document":                 {`{"operationName":"Carts","query":"query Carts { carts { id } }"}`, false},
+		"shorthand query":                {`{"operationName":"Carts","query":"{ carts { id } }"}`, false},
+		"query naming mutation in text":  {`{"operationName":"Carts","query":"query Carts { search(text: \"mutation\") { id } }"}`, false},
+		"query field named subscription": {`{"operationName":"Plan","query":"query Plan { viewer { subscription { status } } }"}`, false},
+		"query variable named mutation":  {`{"operationName":"Log","query":"query Log($mutation: Filter = {id: 1}) { log(m: $mutation) { id } }"}`, false},
+		"query followed by a mutation":   {`{"operationName":"Add","query":"query Carts { carts { id } } mutation Add { add { id } }"}`, true},
+		"truncated query":                {`{"operationName":"Carts","query":"query Carts { carts { id }"}`, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			res, err := CompileFromTrace(&PassiveTrace{

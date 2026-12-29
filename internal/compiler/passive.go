@@ -345,12 +345,47 @@ func isSensitiveTraceKey(lowerKey string) bool {
 var (
 	graphQLIgnoredText = regexp.MustCompile(`"""(?s:.*?)"""|"(?:\\.|[^"\\\n])*"|#[^\n]*`)
 	graphQLReadStart   = regexp.MustCompile(`^(?:\{|(?:query|fragment)\b)`)
-	graphQLWriteWord   = regexp.MustCompile(`\b(?:mutation|subscription)\b`)
 )
 
-// graphQLReadOnly reports whether the captured document itself shows a read.
-// A persisted query sends only a hash, so it stays unknown and needs --yes.
+// graphQLReadOnly reports whether every operation in the captured document is a
+// read. Only the keyword that opens each top-level definition counts, so a field
+// named "subscription" stays a read. A persisted query sends only a hash, so it
+// stays unknown and needs --yes.
 func graphQLReadOnly(document string) bool {
-	text := strings.TrimSpace(graphQLIgnoredText.ReplaceAllString(document, " "))
-	return graphQLReadStart.MatchString(text) && !graphQLWriteWord.MatchString(text)
+	rest := strings.TrimSpace(graphQLIgnoredText.ReplaceAllString(document, " "))
+	if rest == "" {
+		return false
+	}
+	for rest != "" {
+		if !graphQLReadStart.MatchString(rest) {
+			return false
+		}
+		end := graphQLDefinitionEnd(rest)
+		if end < 0 {
+			return false
+		}
+		rest = strings.TrimSpace(rest[end:])
+	}
+	return true
+}
+
+// graphQLDefinitionEnd returns the offset just past the selection set that closes
+// the first definition, or -1 when the document is unbalanced.
+func graphQLDefinitionEnd(text string) int {
+	depth := 0
+	for i, r := range text {
+		switch r {
+		case '{', '(', '[':
+			depth++
+		case '}', ')', ']':
+			depth--
+			if depth < 0 {
+				return -1
+			}
+			if depth == 0 && r == '}' {
+				return i + 1
+			}
+		}
+	}
+	return -1
 }
