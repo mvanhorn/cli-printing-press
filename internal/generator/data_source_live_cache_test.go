@@ -23,7 +23,7 @@ func TestGeneratedDataSourceLiveBypassesResponseCache(t *testing.T) {
 	gen.VisionSet = VisionTemplateSet{Store: true, Sync: true, MCP: true}
 	require.NoError(t, gen.Generate())
 
-	const runtimeTest = `package cli
+	runtimeTest := `package cli
 
 import (
 	"bytes"
@@ -42,8 +42,40 @@ type liveCacheRunResult struct {
 	err    error
 }
 
+const liveCacheEnvPrefix = "` + naming.EnvPrefix(apiSpec.Name) + `"
+
+// liveCacheClearedEnv lists the per-CLI behavior switches and harness
+// variables an operator shell may export. The generated TestMain only
+// clears directory overrides and auth variables, so runLiveCacheCLI clears
+// these before applying each case's own environment: an inherited
+// <PREFIX>_NO_LOCAL_DATA=1 turns the auto read into a conflict error, and
+// <PREFIX>_MAX_RESPONSE_BYTES=1 fails every read.
+var liveCacheClearedEnv = []string{
+	liveCacheEnvPrefix + "_NO_LOCAL_DATA",
+	liveCacheEnvPrefix + "_DATA_SOURCE",
+	liveCacheEnvPrefix + "_MAX_RESPONSE_BYTES",
+	liveCacheEnvPrefix + "_BASE_URL",
+	liveCacheEnvPrefix + "_CA_CERT",
+	liveCacheEnvPrefix + "_TLS_SERVER_NAME",
+	liveCacheEnvPrefix + "_SKIP_TLS_VERIFY",
+	liveCacheEnvPrefix + "_USER_AGENT",
+	liveCacheEnvPrefix + "_NO_AUTO_REFRESH",
+	liveCacheEnvPrefix + "_NO_LEARN",
+	liveCacheEnvPrefix + "_MCP_READ_ONLY",
+	liveCacheEnvPrefix + "_MCP_CHILD",
+	liveCacheEnvPrefix + "_MCP_SERVER_CWD",
+	"PRINTING_PRESS_VERIFY",
+	"PRINTING_PRESS_VERIFY_LIVE_HTTP",
+	"PRINTING_PRESS_DOGFOOD",
+	"PRINTING_PRESS_CLIENT_PROFILE",
+	"PRINTING_PRESS_MCP_BOUND_PROFILE",
+}
+
 func runLiveCacheCLI(t *testing.T, env map[string]string, args ...string) liveCacheRunResult {
 	t.Helper()
+	for _, name := range liveCacheClearedEnv {
+		t.Setenv(name, "")
+	}
 	for key, value := range env {
 		t.Setenv(key, value)
 	}
@@ -187,6 +219,21 @@ func TestDataSourceAutoStillServesFromResponseCache(t *testing.T) {
 
 	requireGeneratedCompiles(t, outputDir)
 	runGoCommandRequired(t, outputDir, "test", "./internal/cli", "-count=1",
+		"-run", "^TestDataSource(LiveReadsReachTheAPIAndReportLive|LiveFromEnvBypassesResponseCache|AutoStillServesFromResponseCache)$")
+	// The same cases must hold when the operator shell exports the
+	// per-CLI behavior switches: an inherited <PREFIX>_NO_LOCAL_DATA=1
+	// turns the auto read into a conflict error and MAX_RESPONSE_BYTES=1
+	// fails every read unless the test setup clears them first.
+	prefix := naming.EnvPrefix(apiSpec.Name)
+	runGoCommandWithEnv(t, outputDir, []string{
+		prefix + "_NO_LOCAL_DATA=1",
+		prefix + "_MAX_RESPONSE_BYTES=1",
+		prefix + "_CA_CERT=" + filepath.Join(t.TempDir(), "missing-ca.pem"),
+		prefix + "_DATA_SOURCE=local",
+		prefix + "_MCP_READ_ONLY=1",
+		"PRINTING_PRESS_VERIFY=1",
+		"PRINTING_PRESS_DOGFOOD=1",
+	}, "test", "./internal/cli", "-count=1",
 		"-run", "^TestDataSource(LiveReadsReachTheAPIAndReportLive|LiveFromEnvBypassesResponseCache|AutoStillServesFromResponseCache)$")
 
 	// The same behavior is pinned at the source level for a print without the
