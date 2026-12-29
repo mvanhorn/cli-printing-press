@@ -268,6 +268,64 @@ func TestRetrySafety_GETOptOutNotResentOnReusedConnection(t *testing.T) {
 	}
 }
 
+func TestRetrySafety_BodylessKeyedPOSTKeepsLengthAndIsSentOnce(t *testing.T) {
+	var mu sync.Mutex
+	posts := 0
+	var contentLength int64
+	var transferEncoding []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/warm" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(` + "`{}`" + `))
+			return
+		}
+		mu.Lock()
+		posts++
+		contentLength = r.ContentLength
+		transferEncoding = append([]string(nil), r.TransferEncoding...)
+		mu.Unlock()
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Errorf("response writer cannot hijack")
+			return
+		}
+		conn, _, err := hj.Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		_ = conn.Close()
+	}))
+	defer srv.Close()
+
+	c := New(&config.Config{
+		BaseURL: srv.URL,
+		Path:    filepath.Join(t.TempDir(), "config.toml"),
+		Headers: map[string]string{"Idempotency-Key": "synthetic-operation"},
+	}, 2*time.Second, 0)
+	c.NoCache = true
+	c.HTTPClient = srv.Client()
+
+	if _, _, err := c.do(context.Background(), http.MethodGet, "/warm", nil, nil, nil); err != nil {
+		t.Fatalf("warm GET: %v", err)
+	}
+	if _, _, err := c.do(context.Background(), http.MethodPost, "/write", nil, nil, nil); err == nil {
+		t.Fatal("bodyless POST = nil error; want transport failure after the server closed the connection")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if posts != 1 {
+		t.Fatalf("bodyless keyed POST calls = %d, want 1", posts)
+	}
+	if contentLength != 0 {
+		t.Fatalf("bodyless POST ContentLength = %d, want 0", contentLength)
+	}
+	if len(transferEncoding) != 0 {
+		t.Fatalf("bodyless POST TransferEncoding = %v, want none", transferEncoding)
+	}
+}
+
 func TestRetrySafety_SafeMethodsRetryServerError(t *testing.T) {
 	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions} {
 		t.Run(method, func(t *testing.T) {
@@ -894,6 +952,7 @@ func TestGeneratedGETReplaySafeFalseEmitsMarker(t *testing.T) {
 	require.Contains(t, commandSrc, `"X-Printing-Press-Replay-Safe": "false"`)
 	mcpSrc := readGeneratedFile(t, outputDir, "internal", "mcp", "tools.go")
 	require.Contains(t, mcpSrc, `client.ReplaySafeHeader: "false"`)
+	requireGeneratedCompiles(t, outputDir)
 }
 
 func TestGeneratedReadOnlyPutPatchDispatchUsesQueryHelpers(t *testing.T) {

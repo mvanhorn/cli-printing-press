@@ -782,21 +782,37 @@ func StreamingHTTPClient(base *http.Client, headerTimeout time.Duration) *http.C
 // Go's Transport resends a request on a reused connection when the request
 // looks idempotent, including a POST that carries Idempotency-Key. That
 // resend happens inside Do, before this client's retry loop sees the error.
-// Requests that must not replay after an ambiguous failure are sent through
-// a copy whose transport hides that replayability. The original request
-// keeps GetBody so a redirect can still rewind the body.
+// A body keeps its bytes and loses GetBody, which makes the request
+// non-replayable without changing Content-Length. A bodyless request stays
+// bodyless so HTTP/1 keeps Content-Length: 0, and it is sent on a transport
+// that does not reuse the warmed connection. The original request keeps
+// GetBody so a redirect can still rewind the body.
 type noAmbiguousReplayTransport struct {
 	base http.RoundTripper
 }
 
 func (t noAmbiguousReplayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	clone := req.Clone(req.Context())
-	if clone.Body == nil || clone.Body == http.NoBody {
-		clone.Body = io.NopCloser(bytes.NewReader(nil))
-		clone.ContentLength = 0
+	if clone.Body != nil && clone.Body != http.NoBody {
+		clone.GetBody = nil
+		return t.base.RoundTrip(clone)
 	}
-	clone.GetBody = nil
-	return t.base.RoundTrip(clone)
+	return transportWithoutKeepAlives(t.base).RoundTrip(clone)
+}
+
+func transportWithoutKeepAlives(base http.RoundTripper) http.RoundTripper {
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	if tr, ok := base.(*http.Transport); ok {
+		clone := tr.Clone()
+		clone.DisableKeepAlives = true
+		return clone
+	}
+	if closer, ok := base.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+	return base
 }
 
 func clientWithoutAmbiguousTransportReplay(base *http.Client) *http.Client {
