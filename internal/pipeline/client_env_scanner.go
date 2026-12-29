@@ -11,22 +11,40 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/mvanhorn/cli-printing-press/v4/internal/spec"
 )
 
 // systemEnvVarDenylist names env vars the manifest reconciler must never
-// promote to user_config even when the generated client or config package
-// reads them. XDG_* and HOME/USERPROFILE are platform conventions a user
-// sets globally (or that fall back via the standard library) — they are
-// not credentials or per-CLI knobs an install prompt should collect.
-// PRINTING_PRESS_VERIFY / LIVE_HTTP / DOGFOOD are harness flags the
-// verifier injects; they are not operator-facing MCPB inputs.
+// promote to user_config, even when internal/config or internal/client
+// reads them. Keys are uppercase; matching is case-insensitive.
+//
+// The set is platform conventions a process inherits (home, temp, PATH,
+// Windows shell folders) plus harness flags the verifier injects. They
+// are not credentials and not per-CLI knobs. Injecting ${user_config.appdata}
+// breaks the Windows default path lookup when a host leaves the template
+// unresolved. Every XDG_* name is denied even when it is not listed here.
+// The match is exact, so a prefixed name such as <API>_USERNAME stays.
 var systemEnvVarDenylist = map[string]struct{}{
+	"HOME":                            {},
+	"USERPROFILE":                     {},
+	"HOMEDRIVE":                       {},
+	"HOMEPATH":                        {},
+	"USERNAME":                        {},
+	"APPDATA":                         {},
+	"LOCALAPPDATA":                    {},
+	"PROGRAMFILES":                    {},
+	"PROGRAMFILES(X86)":               {},
+	"PROGRAMDATA":                     {},
+	"PATH":                            {},
+	"TEMP":                            {},
+	"TMP":                             {},
+	"TMPDIR":                          {},
 	"XDG_CACHE_HOME":                  {},
 	"XDG_CONFIG_HOME":                 {},
 	"XDG_DATA_HOME":                   {},
+	"XDG_RUNTIME_DIR":                 {},
 	"XDG_STATE_HOME":                  {},
-	"HOME":                            {},
-	"USERPROFILE":                     {},
 	"PRINTING_PRESS_VERIFY":           {},
 	"PRINTING_PRESS_VERIFY_LIVE_HTTP": {},
 	"PRINTING_PRESS_DOGFOOD":          {},
@@ -152,11 +170,19 @@ func isScannedEnvReadCall(call *ast.CallExpr) bool {
 	}
 }
 
-func isDeniedDiscoveredEnvVar(name string) bool {
-	if _, deny := systemEnvVarDenylist[name]; deny {
+func isPlatformEnvVar(name string) bool {
+	upper := strings.ToUpper(name)
+	if _, deny := systemEnvVarDenylist[upper]; deny {
 		return true
 	}
-	return strings.HasSuffix(name, configFileEnvSuffix)
+	return strings.HasPrefix(upper, "XDG_")
+}
+
+func isDeniedDiscoveredEnvVar(name string) bool {
+	// _CONFIG is the generated config-file path (HUDU_CONFIG). It is not a
+	// platform variable: a spec-declared auth or endpoint input may use
+	// that suffix, and a refresh must not delete it.
+	return isPlatformEnvVar(name) || strings.HasSuffix(strings.ToUpper(name), configFileEnvSuffix)
 }
 
 // The writer already declared spec-driven auth and endpoint-template
@@ -218,7 +244,6 @@ func reconcileMCPBManifestFromClient(dir string, cli CLIManifest) error {
 		manifest.UserConfig = make(map[string]MCPBVar, len(missing))
 	}
 
-	required := authRequiresCredential(cli.AuthType) && !cli.AuthOptional
 	for _, name := range missing {
 		key := userConfigKey(name)
 		if templateVar, ok := endpointTemplateVarForEnv(cli, name); ok {
@@ -227,24 +252,15 @@ func reconcileMCPBManifestFromClient(dir string, cli CLIManifest) error {
 			manifest.UserConfig[key] = entry
 			continue
 		}
-		entryRequired := required
-		sensitive := true
-		if isNonCredentialDiscoveredEnvVar(name) {
-			sensitive = false
-			if discoveredEnvHasWorkingDefault(dir, name) {
-				// Compile-time fallback already works when the host leaves
-				// the optional field blank. Declaring ${user_config.*}
-				// without a default makes Claude Desktop pass the
-				// placeholder text, which the binary then dials.
-				continue
-			}
-			entryRequired = true
+		entryRequired, sensitive, omit := discoveredEnvInstallFlags(dir, cli, name)
+		if omit {
+			continue
 		}
 		manifest.Server.MCPConfig.Env[name] = "${user_config." + key + "}"
 		manifest.UserConfig[key] = MCPBVar{
 			Type:        mcpbVarTypeString,
 			Title:       name,
-			Description: discoveredEnvDescription(cli, name, entryRequired),
+			Description: discoveredEnvDescription(cli, name, entryRequired, sensitive),
 			Sensitive:   sensitive,
 			Required:    entryRequired,
 		}
@@ -260,7 +276,7 @@ func reconcileMCPBManifestFromClient(dir string, cli CLIManifest) error {
 // discoveredEnvDescription mirrors envVarDescription's shape but flags the
 // field as discovered from generated source so an install-page reader knows
 // why it appeared in the user_config block alongside the spec-declared keys.
-func discoveredEnvDescription(m CLIManifest, envVar string, required bool) string {
+func discoveredEnvDescription(m CLIManifest, envVar string, required, sensitive bool) string {
 	var b strings.Builder
 	if !required {
 		b.WriteString("Optional. ")
@@ -276,12 +292,74 @@ func discoveredEnvDescription(m CLIManifest, envVar string, required bool) strin
 		b.WriteString("CLI")
 	}
 	b.WriteString(" MCP server.")
-	if isNonCredentialDiscoveredEnvVar(envVar) {
+	switch {
+	case isNonCredentialDiscoveredEnvVar(envVar):
 		b.WriteString(" Per-instance, non-secret setting; not a credential.")
-	} else {
-		b.WriteString(" Required by the generated client for credential refresh or hand-written auth flow.")
+	case sensitive:
+		b.WriteString(" Secret-shaped value the generated client reads.")
+	default:
+		b.WriteString(" Discovered setting; not a credential.")
 	}
 	return b.String()
+}
+
+// discoveredEnvInstallFlags classifies a scraped env var the spec-driven
+// manifest builder did not already emit.
+//
+// Spec-declared auth config wins. A credential the spec marks required stays
+// required, and sensitive follows that auth entry (including AuthOptional).
+//
+// Every other scraped name is optional, so a debug flag, path, project id,
+// URL, or alternate auth route cannot block install. Sensitive stays set
+// only when the name is secret-shaped (token, key, secret, password, cookie).
+//
+// Non-credential suffixes that already have a compile-time fallback are
+// omitted. A default-less ${user_config.*} binding is passed through
+// unresolved and overrides that fallback. The same suffixes without a
+// fallback (base URL, base path, tenant, region, subdomain) stay required:
+// a blank value cannot be dialed, and an optional binding has the same
+// placeholder hazard.
+func discoveredEnvInstallFlags(dir string, cli CLIManifest, name string) (required, sensitive, omit bool) {
+	if ev, ok := declaredAuthEnvVar(cli, name); ok {
+		return ev.Required, ev.Sensitive, false
+	}
+	if isNonCredentialDiscoveredEnvVar(name) {
+		if discoveredEnvHasWorkingDefault(dir, name) {
+			return false, false, true
+		}
+		return true, false, false
+	}
+	return false, discoveredEnvLooksSensitive(name), false
+}
+
+func declaredAuthEnvVar(cli CLIManifest, name string) (spec.AuthEnvVar, bool) {
+	for _, ev := range mcpbUserConfigAuthEnvVars(cli) {
+		if ev.Name != name {
+			continue
+		}
+		if cli.AuthOptional {
+			ev.Required = false
+		}
+		return ev, true
+	}
+	return spec.AuthEnvVar{}, false
+}
+
+// discoveredEnvLooksSensitive is the name-only half of the sensitive rule.
+// Spec auth config is handled by declaredAuthEnvVar and wins over this.
+// Substring KEY is too broad (TURKEY); only a trailing _KEY or the exact
+// name KEY counts beyond spec.IsCredentialShapedEnvVarName. COOKIE is a
+// substring because session cookies show up as COOKIE, _COOKIE, and
+// COOKIE_HEADER.
+func discoveredEnvLooksSensitive(name string) bool {
+	if spec.IsCredentialShapedEnvVarName(name) {
+		return true
+	}
+	upper := strings.ToUpper(name)
+	if strings.Contains(upper, "COOKIE") {
+		return true
+	}
+	return upper == "KEY" || strings.HasSuffix(upper, "_KEY")
 }
 
 // Request-behavior and per-instance overrides are optional and non-sensitive
@@ -365,4 +443,241 @@ func configFieldHasNonEmptyStringLiteral(dir, field string) bool {
 		return true
 	})
 	return found
+}
+
+// snapshotMCPBManifest reads manifest.json before a refresh. A missing or
+// unparseable file yields nil so the writer can replace it; the unparseable
+// case is warned so a publish operator can see the skipped hand-edit.
+func snapshotMCPBManifest(dir string) *MCPBManifest {
+	data, err := os.ReadFile(filepath.Join(dir, MCPBManifestFilename))
+	if err != nil {
+		if !os.IsNotExist(err) {
+			fmt.Fprintf(os.Stderr, "warning: ignoring MCPB manifest before refresh: %v\n", err)
+		}
+		return nil
+	}
+	var existing MCPBManifest
+	if err := json.Unmarshal(data, &existing); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: ignoring unparseable MCPB manifest before refresh: %v\n", err)
+		return nil
+	}
+	return &existing
+}
+
+// applyOperatorMCPBOverrides merges operator required/sensitive edits back
+// onto user_config keys the classifier still emits. publish package rewrites
+// manifest.json on every package; without this merge a reviewed correction
+// is restored to the classifier output.
+//
+// Keys the classifier omitted are not put back. Rename drops a stale env
+// name on purpose, and promote regenerates an unpatched manifest. A patch
+// record is what freezes the whole file. The pre-fix scrape marked every
+// discovered variable required and sensitive; that signature on a name the
+// spec does not declare is repaired instead of preserved. Platform env vars
+// are dropped either way. A spec-declared name is kept even when it ends
+// in _CONFIG. An on-disk required:true that the current spec no longer
+// requires is the previous generation, so the spec update wins. An
+// on-disk required:false against a spec that still requires the credential
+// is the hand edit publish must keep.
+func applyOperatorMCPBOverrides(dir string, existing *MCPBManifest, cli CLIManifest) error {
+	if existing == nil {
+		return nil
+	}
+	path := filepath.Join(dir, MCPBManifestFilename)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("reading MCPB manifest for operator merge: %w", err)
+	}
+	var fresh MCPBManifest
+	if err := json.Unmarshal(data, &fresh); err != nil {
+		return fmt.Errorf("parsing MCPB manifest for operator merge: %w", err)
+	}
+	merged, warnings, changed := mergeOperatorMCPBUserConfig(*existing, fresh, cli)
+	for _, warning := range warnings {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", warning)
+	}
+	if !changed {
+		return nil
+	}
+	out, err := marshalMCPBManifest(merged)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(path, out, 0o644); err != nil {
+		return fmt.Errorf("writing MCPB manifest after operator merge: %w", err)
+	}
+	return nil
+}
+
+// mergeOperatorMCPBUserConfig returns the manifest to persist, warnings for
+// stderr, and whether user_config or mcp_config.env changed relative to fresh.
+func mergeOperatorMCPBUserConfig(existing, fresh MCPBManifest, cli CLIManifest) (MCPBManifest, []string, bool) {
+	var warnings []string
+	changed := false
+	warned := map[string]struct{}{}
+	warnDenied := func(name string) {
+		if name == "" {
+			return
+		}
+		if _, ok := warned[name]; ok {
+			return
+		}
+		warned[name] = struct{}{}
+		warnings = append(warnings, fmt.Sprintf("omitting platform env var %s from MCPB user_config", name))
+	}
+
+	if fresh.Server.MCPConfig.Env != nil {
+		for name := range fresh.Server.MCPConfig.Env {
+			if !isPlatformEnvVar(name) {
+				continue
+			}
+			delete(fresh.Server.MCPConfig.Env, name)
+			if fresh.UserConfig != nil {
+				delete(fresh.UserConfig, userConfigKey(name))
+			}
+			warnDenied(name)
+			changed = true
+		}
+	}
+
+	declared := specDeclaredUserConfigKeys(cli)
+	keys := make([]string, 0, len(existing.UserConfig))
+	for key := range existing.UserConfig {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	for _, key := range keys {
+		prev := existing.UserConfig[key]
+		envName := envNameForUserConfigKey(existing, key)
+		if deniedUserConfigKey(key, envName) {
+			if fresh.UserConfig != nil {
+				if _, ok := fresh.UserConfig[key]; ok {
+					delete(fresh.UserConfig, key)
+					changed = true
+				}
+			}
+			if envName != "" && fresh.Server.MCPConfig.Env != nil {
+				if _, ok := fresh.Server.MCPConfig.Env[envName]; ok {
+					delete(fresh.Server.MCPConfig.Env, envName)
+					changed = true
+				}
+			}
+			name := envName
+			if name == "" {
+				name = strings.ToUpper(key)
+			}
+			warnDenied(name)
+			continue
+		}
+		cur, inFresh := lookupUserConfig(fresh.UserConfig, key)
+		if !inFresh {
+			// Absence from the classifier is a drop (stale rename, unpatched
+			// promote, platform var), not an operator prompt to keep.
+			continue
+		}
+		if prev.Required == cur.Required && prev.Sensitive == cur.Sensitive {
+			continue
+		}
+		// The old reconciler stored required+sensitive on every scrape.
+		// Repair that signature when the spec does not declare the name.
+		if _, isSpec := declared[key]; !isSpec && prev.Required && prev.Sensitive && (!cur.Required || !cur.Sensitive) {
+			continue
+		}
+		// required:true on disk and required:false from the current spec is
+		// the previous generation (auth became optional, or an endpoint
+		// gained a default). Restoring it would block that spec update.
+		// required:false on disk against a spec that still requires the
+		// value is the hand edit publish package must keep.
+		if prev.Required && !cur.Required {
+			continue
+		}
+		warnings = append(warnings, fmt.Sprintf(
+			"preserving operator MCPB user_config %s required=%t sensitive=%t (classifier would set required=%t sensitive=%t)",
+			key, prev.Required, prev.Sensitive, cur.Required, cur.Sensitive,
+		))
+		if handWrittenMCPBEntry(prev, cur, envName) {
+			fresh.UserConfig[key] = prev
+		} else {
+			cur.Required = prev.Required
+			cur.Sensitive = prev.Sensitive
+			fresh.UserConfig[key] = cur
+		}
+		changed = true
+	}
+	sort.Strings(warnings)
+	return fresh, warnings, changed
+}
+
+func deniedUserConfigKey(key, envName string) bool {
+	if isPlatformEnvVar(strings.ToUpper(key)) {
+		return true
+	}
+	return envName != "" && isPlatformEnvVar(envName)
+}
+
+// handWrittenMCPBEntry reports whether the on-disk user_config text was
+// edited by hand. Generated titles are the env var name or the current
+// classifier title, and generated descriptions name the MCP server or an
+// endpoint template variable.
+func handWrittenMCPBEntry(prev, cur MCPBVar, envName string) bool {
+	if prev.Type != "" && cur.Type != "" && prev.Type != cur.Type {
+		return true
+	}
+	title := strings.TrimSpace(prev.Title)
+	if title != "" && !strings.EqualFold(title, envName) && title != cur.Title {
+		return true
+	}
+	description := strings.TrimSpace(prev.Description)
+	if description == "" || description == cur.Description {
+		return false
+	}
+	return !generatedMCPBDescription(description)
+}
+
+func generatedMCPBDescription(description string) bool {
+	switch {
+	case strings.Contains(description, " MCP server."):
+		return true
+	case strings.Contains(description, "endpoint template variable {"):
+		return true
+	case strings.Contains(description, "Required by the generated client"):
+		return true
+	case strings.Contains(description, "not a credential"):
+		return true
+	case strings.Contains(description, "Secret-shaped value the generated client reads."):
+		return true
+	default:
+		return false
+	}
+}
+
+func lookupUserConfig(vars map[string]MCPBVar, key string) (MCPBVar, bool) {
+	if vars == nil {
+		return MCPBVar{}, false
+	}
+	entry, ok := vars[key]
+	return entry, ok
+}
+
+func specDeclaredUserConfigKeys(cli CLIManifest) map[string]struct{} {
+	declared := mcpbUserConfigAuthEnvVars(cli)
+	keys := make(map[string]struct{}, len(declared))
+	for _, ev := range declared {
+		if ev.Name == "" {
+			continue
+		}
+		keys[userConfigKey(ev.Name)] = struct{}{}
+	}
+	return keys
+}
+
+func envNameForUserConfigKey(manifest MCPBManifest, key string) string {
+	want := "${user_config." + key + "}"
+	for name, binding := range manifest.Server.MCPConfig.Env {
+		if binding == want {
+			return name
+		}
+	}
+	return ""
 }

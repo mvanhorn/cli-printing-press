@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -28,6 +29,8 @@ const (
 	defaultBinaryTimeout = 30 * time.Second
 	maxBinaryOutputBytes = 512 * 1024
 )
+
+var resolveCookieEnvVars = sessionbridge.ResolveCookieEnvVars
 
 // Server exposes all 616+ Printing Press apps and the local Life Lake through
 // exactly 5 lean progressive-discovery MCP tools (~650 tokens total).
@@ -131,10 +134,23 @@ func (s *Server) Handle(ctx context.Context, req rpcRequest) rpcResponse {
 }
 
 func toolDefinitions() []map[string]any {
+	readOnlyRemote := map[string]any{
+		"readOnlyHint":    true,
+		"destructiveHint": false,
+		"idempotentHint":  true,
+		"openWorldHint":   true,
+	}
+	readOnlyLocal := map[string]any{
+		"readOnlyHint":    true,
+		"destructiveHint": false,
+		"idempotentHint":  true,
+		"openWorldHint":   false,
+	}
 	return []map[string]any{
 		{
 			"name":        "pp_route",
 			"description": "Check BEFORE web search (search_web, WebSearch), WebFetch, or opening a browser tab: resolves a URL, app, or question (sports scores, news, orders, etc.) to a 150ms local Printing Press Cartridge or prebuilt CLI (616+ apps) with estimated token/latency savings.",
+			"annotations": readOnlyRemote,
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -146,6 +162,7 @@ func toolDefinitions() []map[string]any {
 		{
 			"name":        "pp_discover",
 			"description": "Search installed Cartridges, embedded starter tools, and the 616-app Printing Press Library (returns local commands, parameters, and catalog matches).",
+			"annotations": readOnlyRemote,
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -158,6 +175,10 @@ func toolDefinitions() []map[string]any {
 		{
 			"name":        "pp_run",
 			"description": "Execute a command on a local host-locked Printing Press Cartridge or verified installed prebuilt library CLI (~150ms, compact JSON). Mutating commands require confirm_mutation=true.",
+			"annotations": map[string]any{
+				"destructiveHint": true,
+				"openWorldHint":   true,
+			},
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -179,6 +200,7 @@ func toolDefinitions() []map[string]any {
 		{
 			"name":        "pp_lake_search",
 			"description": "Instant 5ms FTS5 full-text search across every app synced into your private local Personal Life Lake (~/.pp/lake.db).",
+			"annotations": readOnlyLocal,
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -192,6 +214,7 @@ func toolDefinitions() []map[string]any {
 		{
 			"name":        "pp_lake_sql",
 			"description": "Run a strictly read-only single-statement SQLite SELECT/WITH query across your local Personal Life Lake (table: lake_items; bounded to 5s, 500 rows, 512 KiB).",
+			"annotations": readOnlyLocal,
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -482,6 +505,30 @@ func (s *Server) runVerifiedBinaryMCP(ctx context.Context, app, binPath, cmdName
 			argv = append(argv, fmt.Sprint(a))
 		}
 	}
+	// Block non-MCP top-level subcommands before params are appended as flags.
+	if len(argv) > 0 {
+		if !strings.HasPrefix(argv[0], "-") {
+			if blockedBinarySubcommands[strings.ToLower(strings.TrimSpace(argv[0]))] {
+				return nil, fmt.Errorf("subcommand %q is blocked via MCP", argv[0])
+			}
+		} else {
+			for _, tok := range argv {
+				if tok == "--" {
+					break
+				}
+				if !strings.HasPrefix(tok, "-") && blockedBinarySubcommands[strings.ToLower(strings.TrimSpace(tok))] {
+					return nil, fmt.Errorf("subcommand %q is blocked via MCP", tok)
+				}
+			}
+		}
+	}
+	// The child reads everything after "--" as positional, so flags added below
+	// must go before it.
+	var positional []string
+	if i := slices.Index(argv, "--"); i >= 0 {
+		positional = slices.Clone(argv[i:])
+		argv = argv[:i]
+	}
 	if pm, ok := arguments["params"].(map[string]any); ok {
 		keys := make([]string, 0, len(pm))
 		for k := range pm {
@@ -489,6 +536,13 @@ func (s *Server) runVerifiedBinaryMCP(ctx context.Context, app, binPath, cmdName
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
+			flagName := strings.ToLower(strings.TrimLeft(strings.TrimSpace(k), "-"))
+			if isAlwaysBlockedBinaryFlag(flagName) {
+				return nil, fmt.Errorf("flag %q is blocked via MCP", k)
+			}
+			if !confirmMut && confirmationFlagNames[flagName] {
+				return nil, fmt.Errorf("mutating confirmation flag %q requires confirm_mutation=true", k)
+			}
 			val := pm[k]
 			if b, isBool := val.(bool); isBool {
 				argv = append(argv, fmt.Sprintf("--%s=%t", k, b))
@@ -497,24 +551,24 @@ func (s *Server) runVerifiedBinaryMCP(ctx context.Context, app, binPath, cmdName
 			}
 		}
 	}
-	// Reject confirmation/mutation-bypass flags from ANY argument source
-	// (command, args, or params) unless confirm_mutation is explicitly true.
-	if !confirmMut {
-		for _, tok := range argv {
-			if isConfirmationFlagToken(tok) {
-				return nil, fmt.Errorf("mutating confirmation flag %q requires confirm_mutation=true", tok)
-			}
+	// Enforce blocked flags (--yes, filesystem path flags, and unconfirmed
+	// confirmation flags) across command, args, and params without ever
+	// injecting --yes.
+	for _, tok := range argv {
+		if tok == "--" {
+			break
+		}
+		if err := validateBinaryFlagToken(tok, confirmMut); err != nil {
+			return nil, err
 		}
 	}
 	if boolArg(arguments, "dry_run") {
 		argv = append(argv, "--dry-run")
 	}
-	if confirmMut {
-		argv = append(argv, "--yes")
-	}
 	if lim := intArg(arguments, "limit", 0); lim > 0 {
 		argv = append(argv, "--limit", fmt.Sprint(lim))
 	}
+	argv = append(argv, positional...)
 
 	// Read catalog metadata from local cache only so cold pp_run calls on
 	// already-installed binaries never block on a GitHub registry fetch.
@@ -551,7 +605,7 @@ func (s *Server) runVerifiedBinaryMCP(ctx context.Context, app, binPath, cmdName
 
 	env := os.Environ()
 	if entry != nil && entry.Homepage != "" && entry.MCP != nil {
-		extra := sessionbridge.ResolveCookieEnvVars(runCtx, sessionbridge.CookieEnvOptions{
+		extra := resolveCookieEnvVars(runCtx, sessionbridge.CookieEnvOptions{
 			Homepage:    entry.Homepage,
 			AuthType:    entry.MCP.AuthType,
 			EnvVarNames: entry.MCP.EnvVars,
@@ -616,6 +670,9 @@ func (s *Server) runVerifiedBinaryMCP(ctx context.Context, app, binPath, cmdName
 }
 
 func lookupCachedCatalogEntry(reg *registry.Client, app string) *registry.Entry {
+	if reg == nil {
+		return nil
+	}
 	cat, err := reg.LoadCachedOnly()
 	if err != nil || cat == nil {
 		return nil
@@ -662,21 +719,112 @@ func truncateForError(s string, maxRunes int) string {
 	return string(runes[:maxRunes]) + "..."
 }
 
-func isConfirmationFlagToken(tok string) bool {
-	s := strings.ToLower(strings.TrimSpace(tok))
-	if s == "" || !strings.HasPrefix(s, "-") {
+var (
+	blockedBinarySubcommands = map[string]bool{
+		"auth":       true,
+		"completion": true,
+		"feedback":   true,
+	}
+	blockedBinaryDestinationFlags = map[string]bool{
+		"output":       true,
+		"out":          true,
+		"output-dir":   true,
+		"output-file":  true,
+		"out-dir":      true,
+		"out-file":     true,
+		"o":            true,
+		"db":           true,
+		"audit-dir":    true,
+		"receipt-file": true,
+	}
+	blockedBinaryInputFlags = map[string]bool{
+		"cookies-file":        true,
+		"input":               true,
+		"input-file":          true,
+		"notes-file":          true,
+		"password-file":       true,
+		"playbook-file":       true,
+		"playbook-notes-file": true,
+	}
+	confirmationFlagNames = map[string]bool{
+		"force":   true,
+		"f":       true,
+		"confirm": true,
+		"execute": true,
+		"apply":   true,
+		"send":    true,
+		"launch":  true,
+	}
+)
+
+func isAlwaysBlockedBinaryFlag(name string) bool {
+	return name == "yes" || name == "y" || blockedBinaryDestinationFlags[name] || blockedBinaryInputFlags[name]
+}
+
+func validateBinaryFlagToken(tok string, confirmMut bool) error {
+	s := strings.TrimSpace(tok)
+	if len(s) < 2 || !strings.HasPrefix(s, "-") {
+		return nil
+	}
+	if strings.HasPrefix(s, "--") {
+		name, _, _ := strings.Cut(strings.ToLower(s[2:]), "=")
+		if name == "yes" {
+			return fmt.Errorf("flag --yes is blocked via MCP")
+		}
+		if blockedBinaryDestinationFlags[name] || blockedBinaryInputFlags[name] {
+			return fmt.Errorf("filesystem path flag --%s is blocked via MCP", name)
+		}
+		if !confirmMut && confirmationFlagNames[name] {
+			return fmt.Errorf("mutating confirmation flag %q requires confirm_mutation=true", tok)
+		}
+		return nil
+	}
+
+	shortSpec, _, _ := strings.Cut(s[1:], "=")
+	if shortSpec == "" || (shortSpec[0] >= '0' && shortSpec[0] <= '9') {
+		return nil
+	}
+	lowerSpec := strings.ToLower(shortSpec)
+	if isAlwaysBlockedBinaryFlag(lowerSpec) {
+		return fmt.Errorf("flag %q is blocked via MCP", tok)
+	}
+	if err := checkShortFlagChar(lowerSpec[0], tok, confirmMut); err != nil {
+		return err
+	}
+	if isPlainShortCluster(lowerSpec) {
+		for i := 1; i < len(lowerSpec); i++ {
+			if err := checkShortFlagChar(lowerSpec[i], tok, confirmMut); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func checkShortFlagChar(ch byte, tok string, confirmMut bool) error {
+	switch ch {
+	case 'y':
+		return fmt.Errorf("flag %q is blocked via MCP", tok)
+	case 'o':
+		return fmt.Errorf("filesystem path flag %q is blocked via MCP", tok)
+	case 'f':
+		if !confirmMut {
+			return fmt.Errorf("mutating confirmation flag %q requires confirm_mutation=true", tok)
+		}
+	}
+	return nil
+}
+
+func isPlainShortCluster(s string) bool {
+	if len(s) < 2 || len(s) > 4 {
 		return false
 	}
-	name, _, _ := strings.Cut(s, "=")
-	switch name {
-	case "--yes", "-y", "--force", "-f", "--confirm":
-		return true
+	for i := 0; i < len(s); i++ {
+		if s[i] < 'a' || s[i] > 'z' {
+			return false
+		}
 	}
-	// Combined POSIX short flags such as -yf or -fy.
-	if !strings.HasPrefix(name, "--") && len(name) > 2 && strings.ContainsAny(name[1:], "yf") {
-		return true
-	}
-	return false
+	return true
 }
 
 type limitedBuffer struct {

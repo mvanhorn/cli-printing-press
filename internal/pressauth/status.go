@@ -80,15 +80,16 @@ func classifyStatus(domain string, st *State, now time.Time) statusReport {
 func newStatusCmd(gf *GlobalFlags) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "status <domain>",
-		Short: "Report whether the captured session for <domain> is still valid",
-		Long: `Decodes the stored JWT carrier cookie and prints a human-readable
-freshness summary, e.g. "valid until 2026-05-12T18:24:00Z (29m remaining)"
-or "expired 14m ago — run press-auth refresh".
+		Short: "Check one saved session and its stored JWT expiry",
+		Long: `Decrypts the saved session for only the requested domain and checks
+its JWT carrier if configured. macOS may ask for permission to read that
+domain's Keychain item, including after an upgrade. This check is local.
 
 Exit codes:
   0  state is captured and the JWT is not expired (or near-expiry / fresh)
   2  no captured state for <domain>, or JWT is expired
-  3  state exists but the JWT carrier cookie does not decode`,
+  3  state exists but the JWT carrier cookie does not decode
+  7  unreadable state or Keychain access denied`,
 		Example: `  press-auth status example.com
   press-auth status example.com --json`,
 		Args: cobra.ExactArgs(1),

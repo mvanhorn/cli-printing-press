@@ -3,9 +3,7 @@ package pressauth
 import (
 	"bytes"
 	"encoding/json"
-	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -39,176 +37,104 @@ func TestListDirMissing(t *testing.T) {
 	}
 }
 
-func TestListPopulatedSortsByDomain(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("requires macOS keychain")
-	}
+func TestListWithoutKeychain(t *testing.T) {
+	home := useTempHome(t)
+	stubKeyReader(t, "", nil)
 	now := time.Date(2026, 5, 12, 17, 54, 0, 0, time.UTC)
-
-	domA := uniqueDomain(t)
-	domB := uniqueDomain(t)
-	domC := uniqueDomain(t)
-	useTempHome(t, domA, domB, domC)
-
-	stA := makeStateForStatus(domA, now.Add(-30*time.Minute), now.Add(30*time.Minute), makeJWT(t, now.Add(30*time.Minute)))
-	stB := makeStateForStatus(domB, now.Add(-time.Hour), now.Add(45*time.Second), makeJWT(t, now.Add(45*time.Second)))
-	stC := makeStateForStatus(domC, now.Add(-48*time.Hour), now.Add(-5*time.Minute), makeJWT(t, now.Add(-5*time.Minute)))
-	for _, st := range []*State{stA, stB, stC} {
-		if err := Save(st); err != nil {
-			t.Fatalf("Save: %v", err)
+	for domain, expiry := range map[string]time.Time{
+		"d.example": {},
+		"b.example": now.Add(45 * time.Second),
+		"c.example": now.Add(-5 * time.Minute),
+		"a.example": now.Add(30 * time.Minute),
+	} {
+		data, err := json.Marshal(stateFile{Domain: domain, CapturedAt: now, JWTExpiry: expiry, CookiesEncrypted: "opaque-marker"})
+		if err != nil {
+			t.Fatal(err)
 		}
+		writeCaptureFile(t, home, domain, string(data))
 	}
-
-	var out, errOut bytes.Buffer
-	gf := &GlobalFlags{}
-	if err := runList(&out, &errOut, gf, now); err != nil {
-		t.Fatalf("runList: %v", err)
-	}
-
-	got := out.String()
-	if !strings.Contains(got, "DOMAIN") || !strings.Contains(got, "CAPTURED") {
-		t.Errorf("missing table header: %q", got)
-	}
-	// All three rows must be present.
-	for _, d := range []string{domA, domB, domC} {
-		if !strings.Contains(got, d) {
-			t.Errorf("missing domain %q in output: %q", d, got)
+	for _, asJSON := range []bool{false, true} {
+		var out, warnings bytes.Buffer
+		if err := runList(&out, &warnings, &GlobalFlags{JSON: asJSON}, now); err != nil {
+			t.Fatal(err)
 		}
-	}
-	// Sort check: domain indexes must be ascending.
-	want := []string{domA, domB, domC}
-	// Compute the lex-sorted order of the random domain names.
-	for i := range want {
-		for j := i + 1; j < len(want); j++ {
-			if want[i] > want[j] {
-				want[i], want[j] = want[j], want[i]
+		if warnings.Len() != 0 || strings.Contains(out.String(), "opaque-marker") {
+			t.Fatalf("unexpected output %q, warnings %q", out.String(), warnings.String())
+		}
+		if !asJSON {
+			lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+			if len(lines) != 5 || strings.Join(strings.Fields(lines[0]), " ") != "DOMAIN CAPTURED EXPIRY STATE" {
+				t.Fatal(out.String())
+			}
+			for i, want := range []string{"valid (30m)", "near-expiry (45s)", "expired (5m ago)", "fresh (no expiry)"} {
+				if !strings.HasPrefix(lines[i+1], string(rune('a'+i))+".example ") || !strings.HasSuffix(lines[i+1], want) {
+					t.Errorf("row %d: %q", i, lines[i+1])
+				}
+			}
+			continue
+		}
+		var rows []statusJSON
+		if err := json.Unmarshal(out.Bytes(), &rows); err != nil || len(rows) != 4 {
+			t.Fatalf("list: %s (%v)", out.String(), err)
+		}
+		for i, want := range []string{"valid", "near-expiry", "expired", "fresh-no-expiry"} {
+			row := rows[i]
+			if row.Domain != string(rune('a'+i))+".example" || row.State != want || row.CapturedAt != "2026-05-12T17:54:00Z" {
+				t.Errorf("row %d: %+v", i, row)
+			}
+			if i == 3 {
+				if row.Expiry != "" || row.RemainingSeconds != nil {
+					t.Errorf("unexpected expiry: %+v", row)
+				}
+			} else if row.RemainingSeconds == nil || *row.RemainingSeconds != []int64{1800, 45, -300}[i] {
+				t.Errorf("wrong duration: %+v", row)
 			}
 		}
-	}
-	prev := -1
-	for _, d := range want {
-		idx := strings.Index(got, d)
-		if idx < 0 {
-			t.Fatalf("missing %q in output", d)
+		if rows[2].Recovery != "press-auth refresh c.example" {
+			t.Errorf("expired row: %+v", rows[2])
 		}
-		if idx <= prev {
-			t.Errorf("domains out of order in output: %q", got)
-		}
-		prev = idx
-	}
-
-	// Per-state-kind decoration.
-	if !strings.Contains(got, "valid (") {
-		t.Errorf("expected valid row: %q", got)
-	}
-	if !strings.Contains(got, "near-expiry") {
-		t.Errorf("expected near-expiry row: %q", got)
-	}
-	if !strings.Contains(got, "expired") {
-		t.Errorf("expected expired row: %q", got)
 	}
 }
 
 func TestListCorruptFileSurfacesWarning(t *testing.T) {
 	home := useTempHome(t)
-	// Write a deliberately malformed JSON file as a state entry.
-	bad := filepath.Join(home, "broken.example.com.json")
-	if err := os.WriteFile(bad, []byte("{this is not valid JSON"), 0o600); err != nil {
-		t.Fatalf("seed corrupt file: %v", err)
+	stubKeyReader(t, "", nil)
+	writeCaptureFile(t, home, "good.example", `{"domain":"good.example","cookies_encrypted":"opaque"}`)
+	for domain, data := range map[string]string{
+		"broken.example":  "{",
+		"date.example":    `{"domain":"date.example","captured_at":"secret-marker","cookies_encrypted":"opaque"}`,
+		"wrong.example":   `{"domain":"other.example","cookies_encrypted":"opaque"}`,
+		"missing.example": `{"domain":"missing.example"}`,
+		"empty.example":   `{"domain":"empty.example","cookies_encrypted":""}`,
+		"":                `{"domain":"","cookies_encrypted":"opaque"}`,
+		"..":              `{"domain":"..","cookies_encrypted":"opaque"}`,
+	} {
+		writeCaptureFile(t, home, domain, data)
 	}
-
-	var out, errOut bytes.Buffer
-	gf := &GlobalFlags{}
-	if err := runList(&out, &errOut, gf, time.Now().UTC()); err != nil {
-		t.Fatalf("runList: %v", err)
-	}
-
-	if !strings.Contains(out.String(), "broken.example.com") {
-		t.Errorf("corrupt domain missing from table: %q", out.String())
-	}
-	if !strings.Contains(out.String(), "corrupt") {
-		t.Errorf("expected 'corrupt' state in table: %q", out.String())
-	}
-	if !strings.Contains(errOut.String(), "broken.example.com") {
-		t.Errorf("expected warning on stderr: %q", errOut.String())
-	}
-	if !strings.Contains(errOut.String(), "press-auth forget") {
-		t.Errorf("expected recovery hint in warning: %q", errOut.String())
-	}
-}
-
-func TestListCorruptDoesNotBlockGoodEntries(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("requires macOS keychain")
-	}
-	now := time.Date(2026, 5, 12, 17, 54, 0, 0, time.UTC)
-
-	good := uniqueDomain(t)
-	home := useTempHome(t, good)
-	st := makeStateForStatus(good, now, now.Add(30*time.Minute), makeJWT(t, now.Add(30*time.Minute)))
-	if err := Save(st); err != nil {
-		t.Fatalf("Save: %v", err)
-	}
-	// Seed a corrupt file alongside the good one.
-	bad := filepath.Join(home, "broken.example.com.json")
-	if err := os.WriteFile(bad, []byte("not-json"), 0o600); err != nil {
-		t.Fatalf("seed corrupt file: %v", err)
-	}
-
-	var out, errOut bytes.Buffer
-	gf := &GlobalFlags{}
-	if err := runList(&out, &errOut, gf, now); err != nil {
-		t.Fatalf("runList: %v", err)
-	}
-	if !strings.Contains(out.String(), good) {
-		t.Errorf("good domain missing: %q", out.String())
-	}
-	if !strings.Contains(out.String(), "broken.example.com") {
-		t.Errorf("corrupt domain missing: %q", out.String())
-	}
-}
-
-func TestListJSONOutput(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("requires macOS keychain")
-	}
-	now := time.Date(2026, 5, 12, 17, 54, 0, 0, time.UTC)
-	domA := uniqueDomain(t)
-	domB := uniqueDomain(t)
-	useTempHome(t, domA, domB)
-
-	stA := makeStateForStatus(domA, now, now.Add(time.Hour), makeJWT(t, now.Add(time.Hour)))
-	stB := makeStateForStatus(domB, now, now.Add(-time.Hour), makeJWT(t, now.Add(-time.Hour)))
-	for _, st := range []*State{stA, stB} {
-		if err := Save(st); err != nil {
-			t.Fatalf("Save: %v", err)
+	const hint = "Check the saved session metadata for this entry."
+	for _, args := range [][]string{{"list"}, {"list", "--json"}} {
+		out, stderr, err := runCmd(args)
+		if err != nil || strings.Contains(out+stderr, "secret-marker") || strings.Contains(out+stderr, "forget") {
+			t.Fatalf("list: %q %q %v", out, stderr, err)
 		}
-	}
-
-	var out, errOut bytes.Buffer
-	gf := &GlobalFlags{JSON: true}
-	if err := runList(&out, &errOut, gf, now); err != nil {
-		t.Fatalf("runList: %v", err)
-	}
-
-	var parsed []statusJSON
-	if err := json.Unmarshal(out.Bytes(), &parsed); err != nil {
-		t.Fatalf("unmarshal: %v\noutput=%q", err, out.String())
-	}
-	if len(parsed) != 2 {
-		t.Fatalf("expected 2 rows, got %d", len(parsed))
-	}
-	// Sort check.
-	if parsed[0].Domain > parsed[1].Domain {
-		t.Errorf("not sorted: %q before %q", parsed[0].Domain, parsed[1].Domain)
-	}
-	// Each row matches the documented shape.
-	for _, row := range parsed {
-		if row.Domain == "" {
-			t.Errorf("row has empty domain: %+v", row)
+		if len(args) == 1 {
+			if strings.Count(out, "corrupt") != 7 || !strings.Contains(out, "fresh (no expiry)") || !strings.Contains(stderr, "broken.example") || strings.Count(stderr, hint) != 7 {
+				t.Fatalf("table: %q warnings: %q", out, stderr)
+			}
+			continue
 		}
-		if row.State == "" {
-			t.Errorf("row has empty state: %+v", row)
+		var rows []statusJSON
+		if err := json.Unmarshal([]byte(out), &rows); err != nil || stderr != "" || len(rows) != 8 {
+			t.Fatalf("JSON: %q %q %v", out, stderr, err)
+		}
+		for _, r := range rows {
+			if r.Domain == "good.example" {
+				if r.State != "fresh-no-expiry" {
+					t.Errorf("good row: %+v", r)
+				}
+			} else if r.State != "corrupt" || r.Recovery != hint {
+				t.Errorf("bad row: %+v", r)
+			}
 		}
 	}
 }

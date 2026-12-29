@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/mvanhorn/cli-printing-press/v4/internal/naming"
+	"github.com/mvanhorn/cli-printing-press/v4/internal/profiler"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/spec"
 )
 
@@ -575,7 +576,8 @@ func toSnakeCase(s string) string {
 }
 
 // Hyphenated parent resource names must produce the same typed FK column
-// that dependent sync injects; both sides call this.
+// that dependent sync injects and the store write-through backfill keys on;
+// all three derive it from profiler.ParentFKColumnName.
 func parentFKColumnName(parentTable string) string {
-	return strings.ReplaceAll(parentTable, "-", "_") + "_id"
+	return profiler.ParentFKColumnName(parentTable)
 }

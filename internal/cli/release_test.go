@@ -77,7 +77,7 @@ func TestInternalSkillMinimumBinaryVersions(t *testing.T) {
 	// baseline. printing-press moves when its phase text depends on a newer
 	// release; frontmatter, the setup comment, and _min_binary_version= must
 	// match. printing-press-publish moves when its text does: Step 4.5 passes
-	// --reuse-live-happy-path. Skill frontmatter `version` is the reverse contract (see
+	// --reuse-live-happy-path, and Step 6 reads base_dir_drift. Skill frontmatter `version` is the reverse contract (see
 	// TestPrintingPressSkillVersionMatchesBinaryFloor).
 	majorFloor := fmt.Sprintf("%d.0.0", majorVersion(t, version.Version))
 	const liveHappyPathFloor = "4.33.0"
@@ -85,6 +85,7 @@ func TestInternalSkillMinimumBinaryVersions(t *testing.T) {
 	const reuseLiveHappyPathFloor = "4.34.3"
 	const postAcceptanceShipcheckFloor = "4.35.2"
 	const phase5SkipWriterFloor = "4.35.4"
+	const baseDirDriftFloor = "4.36.3"
 	paths := []struct {
 		frontmatter string
 		setup       string
@@ -133,6 +134,8 @@ func TestInternalSkillMinimumBinaryVersions(t *testing.T) {
 					"printing-press-publish min-binary-version must cover --reuse-live-happy-path (%s)", reuseLiveHappyPathFloor)
 				assert.False(t, semver.Compare("v"+frontmatter[1], "v"+phase5SkipWriterFloor) < 0,
 					"printing-press-publish min-binary-version must cover dogfood --write-skip (%s)", phase5SkipWriterFloor)
+				assert.False(t, semver.Compare("v"+frontmatter[1], "v"+baseDirDriftFloor) < 0,
+					"printing-press-publish min-binary-version must cover publish package --base-dir drift (%s)", baseDirDriftFloor)
 				return
 			}
 			assert.Equal(t, majorFloor, frontmatter[1])

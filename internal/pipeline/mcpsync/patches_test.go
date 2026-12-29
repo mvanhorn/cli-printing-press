@@ -461,6 +461,23 @@ func TestSpliceRecordedLineRejectsIndexPastEnd(t *testing.T) {
 	assert.Contains(t, err.Error(), `patch "demo-seam"`)
 }
 
+func TestSnapshotRecordedFilesIgnoresRemovedFiles(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "internal", "cli"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "internal", "cli", "import.go"), []byte("package cli\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "internal", "cli", "search.go"), []byte("package cli\n"), 0o644))
+
+	got, err := snapshotRecordedFiles(dir, []pipeline.PatchRecord{{
+		ID:           "drop-import",
+		Files:        []string{"internal/cli/search.go"},
+		RemovedFiles: []string{"internal/cli/import.go", "internal/cli/missing.go"},
+	}})
+	require.NoError(t, err)
+	assert.Equal(t, map[string][]byte{"internal/cli/search.go": []byte("package cli\n")}, got)
+}
+
 func TestSnapshotRecordedFiles(t *testing.T) {
 	t.Parallel()
 

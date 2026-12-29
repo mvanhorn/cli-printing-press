@@ -10,6 +10,22 @@ import (
 	"strings"
 )
 
+// protoJSONOmittedListKey marks a page whose repeated field was absent.
+// Defined here because mcp-sync rewrites this file and leaves helpers.go.
+const protoJSONOmittedListKey = "__printing_press_protojson_omitted_list"
+
+func protoJSONOmittedListPage(obj map[string]json.RawMessage) bool {
+	if obj == nil {
+		return false
+	}
+	raw, ok := obj[protoJSONOmittedListKey]
+	if !ok {
+		return false
+	}
+	var flag bool
+	return json.Unmarshal(raw, &flag) == nil && flag
+}
+
 // SinglePageNextCursor is the cursor single-page metadata would report.
 // sawTotal stays true on the last page, when next is empty, so MCP can
 // say has_more false instead of omitting the field.
@@ -35,6 +51,11 @@ func pageFieldsFrom(data json.RawMessage, nextCursorPath, hasMoreField, paginati
 	var obj map[string]json.RawMessage
 	if json.Unmarshal(data, &obj) != nil {
 		return listPageFields{}, 0, false
+	}
+	// An omitted repeated field is the end of the collection. Do not
+	// advertise the sibling page token as another page.
+	if protoJSONOmittedListPage(obj) {
+		return listPageFields{}, 0, true
 	}
 	fields := listPageFields{}
 	if n, ok := responseCollectionCount(obj); ok {

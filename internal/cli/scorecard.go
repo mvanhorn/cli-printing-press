@@ -56,6 +56,10 @@ func newScorecardCmd() *cobra.Command {
 
 			// Verify evidence lives in the tree manifest. --write-manifest only
 			// persists the score computed from that tree.
+			validateGate := manifestValidateGateFailure(dir)
+			if validateGate != "" && !asJSON {
+				fmt.Printf("validate gate failed: %s\n\n", validateGate)
+			}
 			verifyReport, err := pipeline.LoadVerifyReportFromManifest(filepath.Join(dir, pipeline.CLIManifestFilename))
 			if err != nil {
 				return &ExitError{Code: ExitGenerationError, Err: fmt.Errorf("loading verify evidence: %w", err)}
@@ -83,6 +87,9 @@ func newScorecardCmd() *cobra.Command {
 
 			if asJSON {
 				payload := map[string]any{"scorecard": sc}
+				if validateGate != "" {
+					payload["validate_gate_failure"] = validateGate
+				}
 				if live != nil {
 					payload["live_check"] = live
 				}
@@ -239,4 +246,12 @@ func renderHumanScorecard(w io.Writer, sc *pipeline.Scorecard) {
 	if s.CalibrationNote != "" {
 		fmt.Fprintf(w, "  Calibration: %s\n", s.CalibrationNote)
 	}
+}
+
+func manifestValidateGateFailure(dir string) string {
+	manifest, err := pipeline.ReadCLIManifest(dir)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(manifest.ValidateGateFailure)
 }

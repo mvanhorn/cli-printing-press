@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/enetx/surf"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/version"
 )
 
@@ -34,7 +33,7 @@ type Options struct {
 
 	// HTTPClientFactory is a test seam. When non-nil, both probe rungs
 	// resolve their *http.Client through this function instead of building
-	// a real stdlib or Surf client. Production callers leave it nil.
+	// a real stdlib or Chrome-impersonating client. Production callers leave it nil.
 	HTTPClientFactory func(Transport, time.Duration) (*http.Client, error)
 }
 
@@ -294,7 +293,7 @@ func bodyEvidenceFromProbes(probes []ProbeResult) []string {
 
 // buildClient constructs the *http.Client for one probe rung. Tests
 // override via opts.HTTPClientFactory; production callers get the real
-// stdlib client or Surf with Chrome impersonation.
+// stdlib client or the uTLS Chrome-impersonating client.
 func buildClient(transport Transport, opts Options) (*http.Client, error) {
 	if opts.HTTPClientFactory != nil {
 		return opts.HTTPClientFactory(transport, opts.Timeout)
@@ -303,13 +302,11 @@ func buildClient(transport Transport, opts Options) (*http.Client, error) {
 	case TransportStdlib:
 		return &http.Client{Timeout: opts.Timeout}, nil
 	case TransportSurfChrome:
-		client, err := surf.NewClient().Builder().Impersonate().Chrome().Timeout(opts.Timeout).Build().Result()
+		client, err := newChromeClient(opts.Timeout)
 		if err != nil {
-			return nil, fmt.Errorf("build surf client: %w", err)
+			return nil, fmt.Errorf("build chrome client: %w", err)
 		}
-		std := client.Std()
-		std.Timeout = opts.Timeout
-		return std, nil
+		return client, nil
 	default:
 		return nil, fmt.Errorf("unknown transport: %q", transport)
 	}

@@ -90,9 +90,9 @@ example.com will pull its cookie header by shelling out to:
 
     press-auth cookies example.com
 
-State lives under ~/.press-auth/. macOS Keychain holds the per-domain
-encryption keys. On first write you'll see a one-time "Always Allow"
-prompt per domain — click Always Allow to skip future prompts.`,
+State lives under ~/.press-auth/. macOS Keychain holds a separate key for
+each domain. Use press-auth status <domain> to check one saved session.
+Use press-auth list to see stored dates without accessing Keychain.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		PersistentPreRunE: func(_ *cobra.Command, _ []string) error {

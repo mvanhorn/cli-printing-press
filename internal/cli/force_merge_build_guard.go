@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -54,9 +55,44 @@ func repairPreserveBuildBreak(snapshotDir, freshDir, freshBackup string, current
 		retidyAfterMerge(freshDir)
 	}
 	if err := compileGeneratedTree(freshDir); err != nil {
-		return fmt.Errorf("preserved files reintroduced a fresh-generation build break: %w", err)
+		return &preserveBuildBreakError{err: fmt.Errorf("preserved files reintroduced a fresh-generation build break: %w", err)}
 	}
 	return nil
+}
+
+// preserveBuildBreakError is the build that still fails after the novel-only
+// rematch. Merge and restore failures stay plain errors so a later scorecard
+// does not call them a validate gate.
+type preserveBuildBreakError struct {
+	err error
+}
+
+func (e *preserveBuildBreakError) Error() string {
+	if e == nil || e.err == nil {
+		return "preserved files reintroduced a fresh-generation build break"
+	}
+	return e.err.Error()
+}
+
+func (e *preserveBuildBreakError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
+func forceMergeRepairExit(err error, snapshotDir string) error {
+	if err == nil {
+		return nil
+	}
+	if asExitError(err) != nil {
+		return err
+	}
+	var buildBreak *preserveBuildBreakError
+	if errors.As(err, &buildBreak) {
+		return validationExit("validating post-merge generated project", err, fmt.Sprintf("; snapshot preserved at %s", snapshotDir))
+	}
+	return &ExitError{Code: ExitGenerationError, Err: fmt.Errorf("%w; snapshot preserved at %s", err, snapshotDir)}
 }
 
 func generatedTreeHasGoMod(dir string) bool {

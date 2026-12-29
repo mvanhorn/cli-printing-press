@@ -7,9 +7,21 @@ when-to-read: When implementing or recommending the press-auth companion for a C
 > **When to read:** Pre-Generation Auth Enrichment (Phase 1.7 / Phase 2) for any spec
 > with `auth.type` of `cookie` or `composed`. Also load when the user reports that a
 > printed CLI's `auth login --chrome` exits with "Required cookies not in Chrome's
-> cookie DB" or any cookie-extraction failure. The Printing Press's
-> Cookie/composed HTML transport section in SKILL.md points here for the recommendation
-> flow and debug playbook.
+> cookie DB" or any cookie-extraction failure. See [the generation phase](../phases/10-generate.md)
+> for when to recommend the companion.
+
+## Check one saved session
+
+Run `press-auth status <domain>` with the site's cookie domain. It checks the
+local session without printing cookies or contacting the site. macOS may ask
+to read that domain's key. If access is denied, stop the check. Keep the
+capture intact and leave other domains alone.
+
+Reserve `press-auth list` for an explicit inventory request. First check
+`press-auth list --help` for “without accessing Keychain”. Older versions
+try to decrypt every saved session, even when output is piped to a filter.
+Upgrade the companion before listing if the help lacks that guarantee.
+The inventory estimates freshness from saved dates only.
 
 ## What press-auth is
 
@@ -76,11 +88,8 @@ set, either signal finishes login.
 
 `--include-subdomains` is off by default. Pass it only when `press-auth login --help` lists the flag and a required cookie is host-only on a subdomain of `<domain>` (for example a regional CSRF cookie). The default capture keeps RFC 6265 matching, so a host-only cookie is stored only when its host equals `<domain>`. Do not pass the flag for an ordinary apex capture: it widens the cookies press-auth stores under that domain.
 
-The first `press-auth login` for a given domain triggers a macOS keychain
-prompt: "press-auth wants to use your confidential information stored in the
-keychain." Tell the user to click **Always Allow** (not just "Allow") — the
-prompt repeats on every read otherwise. press-auth itself also prints a one-line
-heads-up before the keychain write.
+When saving or reading a session, macOS may request access to its Keychain
+item. Check that the item names the requested domain. Deny unrelated requests.
 
 ## How press-auth fits into the generated CLI's auth flow
 
@@ -109,7 +118,7 @@ press-auth at runtime.
 | A required cookie is missing after an apex capture (`cookie "<name>" not found`) | The cookie is host-only on a subdomain. The default filter keeps a host-only cookie only for an exact host match. | If `press-auth login --help` lists `--include-subdomains`, re-run `press-auth login <domain> --login-url <login-url> --include-subdomains --force`. `--force` is required: that domain already has a capture, and login refuses to open Chrome until the saved state can be replaced. `press-auth cookies <domain>` then prints the stored cookies, including that host-only subdomain cookie. Capturing under the subdomain host instead stores a different domain key, which the printed CLI will not read. |
 | Login window opens, user signs in, but capture never completes (10-min timeout) | No completion flag was set and the sign-out heuristic did not match any page tab (path changed, no password field, sign-out link or button). The signed-in page may have no such control, or it may be on a tab other than the first. A configured `--complete-cookie` that is still absent does not fall through to that heuristic. | Re-run with `--complete-cookie <name>` for a cookie that appears only after sign-in, or `--complete-selector` for an element that is visible after login (`a[href*=signout]`, `[data-testid=user-menu]`, `nav .account-name`). Either flag replaces the heuristic, so capture waits for that signal. `--complete-selector` is checked on every page tab. When both flags are set, either signal finishes login. |
 | `press-auth cookies <domain>` returns 401 after weeks of working | Refresh window exceeded; the underlying session is dead. | Re-run `press-auth login <domain>`. Lazy refresh only extends sessions while the carrier cookie is still refreshable. |
-| Keychain prompt repeats on every `press-auth cookies` call | User clicked "Allow" instead of "Always Allow" on the first prompt. | `press-auth forget <domain>` then `press-auth login <domain>` again. Choose **Always Allow**. |
+| A Keychain prompt repeats | The app may need permission again, including after an upgrade. | Check the domain in the prompt. A repeated prompt alone is no reason to delete a session. |
 | `press-auth cookies` exits 5 with "refresh returned no new cookies" | Refresh endpoint responded 200 but didn't rotate the carrier cookie (some APIs only rotate on specific paths). | Verify the spec's `refresh_endpoint` is the correct path. If the API has a separate "extend session" vs "exchange token" endpoint, the spec needs the token-exchange path. |
 | `press-auth cookies` exits 3 with "could not decode JWT exp claim" | The `--jwt-carrier-cookie` value doesn't actually carry a JWT (e.g., it's an opaque session ID). | Inspect the cookie value during browser-sniff. If it's `header.payload.signature`-shaped (three base64 segments), it's a JWT. Otherwise pick a different carrier cookie or drop refresh and re-login when sessions die. |
 | State file works locally but `auth login --chrome` in a generated CLI still falls through to the legacy chain | The generated CLI was emitted BEFORE the U6 template change landed, or the user has an old binary on PATH. | Regenerate the printed CLI from `cli-printing-press` `main`; `which <api-slug>-pp-cli` to confirm the on-PATH binary is the regenerated one. |

@@ -37,8 +37,10 @@ type seamLine struct {
 }
 
 // snapshotRecordedFiles reads the pre-sync bytes of every safe path listed
-// in a patch record. Missing files are left for validation. A directory or
+// in files[]. Missing files are left for validation. A directory or
 // unreadable path is an error so sync stops before it rewrites the tree.
+// removed_files name paths that must stay absent, so they are not seams to
+// splice back over a file the generator emits again.
 func snapshotRecordedFiles(cliDir string, records []pipeline.PatchRecord) (map[string][]byte, error) {
 	out := map[string][]byte{}
 	for _, rec := range records {

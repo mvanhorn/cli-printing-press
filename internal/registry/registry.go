@@ -21,13 +21,15 @@ import (
 	"time"
 
 	"github.com/mvanhorn/cli-printing-press/v4/internal/cartridge"
+	"github.com/mvanhorn/cli-printing-press/v4/internal/shellargs"
 )
 
 const (
-	DefaultRegistryURL    = "https://raw.githubusercontent.com/mvanhorn/printing-press-library/main/registry.json"
-	DefaultReleaseBaseURL = "https://github.com/mvanhorn/printing-press-library/releases/download"
-	DefaultSkillBaseURL   = "https://raw.githubusercontent.com/mvanhorn/printing-press-library/main/cli-skills"
-	CacheTTL              = 6 * time.Hour
+	DefaultRegistryURL     = "https://raw.githubusercontent.com/mvanhorn/printing-press-library/main/registry.json"
+	DefaultReleaseBaseURL  = "https://github.com/mvanhorn/printing-press-library/releases/download"
+	DefaultSkillBaseURL    = "https://raw.githubusercontent.com/mvanhorn/printing-press-library/main/cli-skills"
+	CacheTTL               = 6 * time.Hour
+	CapabilityShoppingCart = "shopping_cart"
 )
 
 // Catalog mirrors printing-press-library's registry.json v2 schema.
@@ -38,17 +40,19 @@ type Catalog struct {
 
 // Entry represents one printed CLI in the Printing Press Library.
 type Entry struct {
-	Name        string       `json:"name"`
-	Category    string       `json:"category"`
-	API         string       `json:"api"`
-	Description string       `json:"description"`
-	Homepage    string       `json:"homepage,omitempty"`
-	SearchTerms []string     `json:"search_terms,omitempty"`
-	Path        string       `json:"path"`
-	Release     *ReleaseInfo `json:"release,omitempty"`
-	MCP         *MCPInfo     `json:"mcp,omitempty"`
-	Printer     string       `json:"printer,omitempty"`
-	PrinterName string       `json:"printer_name,omitempty"`
+	Name         string       `json:"name"`
+	Category     string       `json:"category"`
+	API          string       `json:"api"`
+	Description  string       `json:"description"`
+	Homepage     string       `json:"homepage,omitempty"`
+	SearchTerms  []string     `json:"search_terms,omitempty"`
+	Capabilities []string     `json:"capabilities,omitempty"`
+	Retailers    []string     `json:"retailers,omitempty"`
+	Path         string       `json:"path"`
+	Release      *ReleaseInfo `json:"release,omitempty"`
+	MCP          *MCPInfo     `json:"mcp,omitempty"`
+	Printer      string       `json:"printer,omitempty"`
+	PrinterName  string       `json:"printer_name,omitempty"`
 }
 
 // ReleaseInfo describes the prebuilt binary release metadata for an entry.
@@ -155,6 +159,43 @@ func (c *Client) Load(ctx context.Context, forceRefresh bool) (*Catalog, error) 
 	return &Catalog{SchemaVersion: 2}, nil
 }
 
+func (c *Client) loadCachedCatalog() *Catalog {
+	cat, err := c.LoadCachedOnly()
+	if err != nil {
+		return nil
+	}
+	return cat
+}
+
+func catalogRouteDecision(trimmed, host string, match *Entry, alternatives []string, fallback string) *RouteDecision {
+	_, isInstalled := InstalledBinaryPath(match.Name)
+	var examples []string
+	if isInstalled {
+		examples = ExtractSkillExamples(match.Name, 4)
+	}
+	return &RouteDecision{
+		Matched:         true,
+		Input:           trimmed,
+		Host:            host,
+		App:             match.Name,
+		Mode:            "prebuilt-binary",
+		Installed:       isInstalled,
+		Description:     match.Description,
+		Examples:        examples,
+		Alternatives:    alternatives,
+		MCPCall:         map[string]any{"tool": "pp_run", "arguments": map[string]any{"app": match.Name, "command": "--help"}},
+		RecommendedCmd:  fmt.Sprintf("pp run %s --help", match.Name),
+		InstallCmd:      fmt.Sprintf("pp use %s", match.Name),
+		BrowserFallback: fallback,
+		EstimatedSavings: &SavingsEstimate{
+			BrowserMS:     4500,
+			PPMS:          180,
+			BrowserTokens: 12000,
+			PPTokens:      180,
+		},
+	}
+}
+
 // Search ranks catalog entries matching query and optional category.
 func (c *Client) Search(cat *Catalog, query, category string, limit int) []Entry {
 	if cat == nil {
@@ -256,18 +297,31 @@ type SavingsEstimate struct {
 	PPTokens      int `json:"pp_tokens"`
 }
 
-// LoadCachedOnly reads the local registry cache file without making any network
-// requests. Returns os.ErrNotExist when no cache has been populated yet.
+// LoadCachedOnly reads the local registry cache file, falling back to
+// LocalRepoPath when no cache file is available, without making any network
+// requests. Returns os.ErrNotExist when neither local file exists.
 func (c *Client) LoadCachedOnly() (*Catalog, error) {
-	raw, err := os.ReadFile(c.CachePath)
-	if err != nil {
-		return nil, err
+	var firstErr error
+	if c.CachePath != "" {
+		cat, err := readCatalogFile(c.CachePath)
+		if err == nil {
+			return cat, nil
+		}
+		firstErr = err
 	}
-	var cat Catalog
-	if err := json.Unmarshal(raw, &cat); err != nil {
-		return nil, err
+	if c.LocalRepoPath != "" {
+		cat, err := readCatalogFile(c.LocalRepoPath)
+		if err == nil {
+			return cat, nil
+		}
+		if firstErr == nil || errors.Is(firstErr, os.ErrNotExist) {
+			firstErr = err
+		}
 	}
-	return &cat, nil
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return nil, os.ErrNotExist
 }
 
 // Route resolves a URL or intent string against installed cartridges, built-in
@@ -313,42 +367,15 @@ func (c *Client) Route(ctx context.Context, input string) (*RouteDecision, error
 		}
 	}
 
-	// 3. Check 616+ Printing Press Library registry entries.
-	cat, _ := c.Load(ctx, false)
-	if cat != nil {
+	// 3a. Check locally cached/repo registry entries without hitting the network.
+	if cat := c.loadCachedCatalog(); cat != nil {
 		if match, alts := matchCatalogEntry(cat, trimmed, host); match != nil {
-			_, isInstalled := InstalledBinaryPath(match.Name)
-			recCmd := fmt.Sprintf("pp run %s --help", match.Name)
-			var examples []string
-			if isInstalled {
-				examples = ExtractSkillExamples(match.Name, 4)
-			}
-			return &RouteDecision{
-				Matched:         true,
-				Input:           trimmed,
-				Host:            host,
-				App:             match.Name,
-				Mode:            "prebuilt-binary",
-				Installed:       isInstalled,
-				Description:     match.Description,
-				Examples:        examples,
-				Alternatives:    alts,
-				MCPCall:         map[string]any{"tool": "pp_run", "arguments": map[string]any{"app": match.Name, "command": "--help"}},
-				RecommendedCmd:  recCmd,
-				InstallCmd:      fmt.Sprintf("pp use %s", match.Name),
-				BrowserFallback: fallback,
-				EstimatedSavings: &SavingsEstimate{
-					BrowserMS:     4500,
-					PPMS:          180,
-					BrowserTokens: 12000,
-					PPTokens:      180,
-				},
-			}, nil
+			return catalogRouteDecision(trimmed, host, match, alts, fallback), nil
 		}
 	}
 
-	// 4. Only after no explicit app name or domain matched anywhere, check
-	// topic aliases on installed and built-in cartridges.
+	// 3b. Check topic aliases on installed and built-in cartridges before
+	// blocking on a cold network fetch.
 	if host == "" {
 		for _, cart := range installed {
 			if matchCartridgeAlias(cart, trimmed) {
@@ -359,6 +386,14 @@ func (c *Client) Route(ctx context.Context, input string) (*RouteDecision, error
 			if matchCartridgeAlias(cart, trimmed) {
 				return buildCartridgeDecision(trimmed, host, cart, true, fallback), nil
 			}
+		}
+	}
+
+	// 4. Cold-cache network lookup against the full Printing Press Library.
+	cat, _ := c.Load(ctx, false)
+	if cat != nil {
+		if match, alts := matchCatalogEntry(cat, trimmed, host); match != nil {
+			return catalogRouteDecision(trimmed, host, match, alts, fallback), nil
 		}
 	}
 
@@ -515,12 +550,8 @@ func splitIntentTokens(s string) []string {
 }
 
 var (
-	groceryCartActionVerbs = []string{"add", "cart", "buy", "restock", "reorder"}
-	instacartRetailerSlugs = []string{
-		"costco", "safeway", "qfc", "kroger", "aldi", "sprouts",
-		"publix", "wegmans", "heb", "pcc", "meijer", "target",
-		"walgreens", "cvs", "bjs", "ralphs", "fred-meyer", "whole-foods",
-	}
+	shoppingCartActionVerbs = []string{"add", "cart", "buy", "restock", "reorder"}
+	shoppingCartTopics      = []string{"grocery", "groceries"}
 )
 
 func matchCatalogEntry(cat *Catalog, input, host string) (*Entry, []string) {
@@ -565,19 +596,11 @@ func matchCatalogEntry(cat *Catalog, input, host string) (*Entry, []string) {
 		}
 	}
 
-	// Shopping/cart action intent (e.g. "add 2% milk to Costco"): route to
-	// instacart over a retailer receipt-history CLI when instacart is available,
-	// and surface the retailer CLI in alternatives for zero-turn disambiguation.
-	if hasAnyToken(tokens, groceryCartActionVerbs) && (hasAnyToken(tokens, instacartRetailerSlugs) || slices.Contains(tokens, "grocery") || slices.Contains(tokens, "groceries")) {
-		if insta := findCatalogEntryByName(cat, "instacart"); insta != nil {
-			var alts []string
-			for _, m := range tokenMatches {
-				if !strings.EqualFold(m.Name, "instacart") {
-					alts = append(alts, m.Name)
-				}
-			}
-			return insta, alts
-		}
+	// Route shopping/cart action intents to catalog entries that declare the
+	// shopping_cart capability and cover the named retailer or shopping topic,
+	// surfacing matched retailer CLIs in alternatives for disambiguation.
+	if match, alts := matchShoppingCapabilityEntry(cat, tokens, tokenMatches); match != nil {
+		return match, alts
 	}
 
 	if len(tokenMatches) == 0 {
@@ -602,6 +625,116 @@ func matchCatalogEntry(cat *Catalog, input, host string) (*Entry, []string) {
 	return best, alts
 }
 
+func matchShoppingCapabilityEntry(cat *Catalog, tokens []string, tokenMatches []*Entry) (*Entry, []string) {
+	if !hasAnyToken(tokens, shoppingCartActionVerbs) {
+		return nil, nil
+	}
+	var matches []*Entry
+	for i := range cat.Entries {
+		e := &cat.Entries[i]
+		if !entryHasCapability(e, CapabilityShoppingCart) {
+			continue
+		}
+		if matchesAnySlugOrPhrase(e.Retailers, tokens) {
+			matches = append(matches, e)
+			continue
+		}
+		// Only fall back to topic/search-term matching when the query does not
+		// name an unrelated catalog app that this entry does not cover.
+		if !hasUnrelatedTokenMatch(e, tokenMatches) &&
+			(hasAnyToken(tokens, shoppingCartTopics) || matchesAnySlugOrPhrase(e.SearchTerms, tokens)) {
+			matches = append(matches, e)
+		}
+	}
+	if len(matches) == 0 {
+		return nil, nil
+	}
+	bestIdx := 0
+	for i, m := range matches {
+		if _, ok := InstalledBinaryPath(m.Name); ok {
+			bestIdx = i
+			break
+		}
+	}
+	best := matches[bestIdx]
+	seenAlt := map[string]bool{strings.ToLower(best.Name): true}
+	var alts []string
+	for _, m := range tokenMatches {
+		key := strings.ToLower(m.Name)
+		if !seenAlt[key] {
+			seenAlt[key] = true
+			alts = append(alts, m.Name)
+		}
+	}
+	for i, m := range matches {
+		if i == bestIdx {
+			continue
+		}
+		key := strings.ToLower(m.Name)
+		if !seenAlt[key] {
+			seenAlt[key] = true
+			alts = append(alts, m.Name)
+		}
+	}
+	return best, alts
+}
+
+func entryHasCapability(e *Entry, capability string) bool {
+	for _, c := range e.Capabilities {
+		if strings.EqualFold(strings.TrimSpace(c), capability) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUnrelatedTokenMatch(entry *Entry, tokenMatches []*Entry) bool {
+	for _, m := range tokenMatches {
+		if !strings.EqualFold(m.Name, entry.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesAnySlugOrPhrase(candidates, tokens []string) bool {
+	for _, c := range candidates {
+		if matchSlugOrPhrase(c, tokens) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchSlugOrPhrase(candidate string, tokens []string) bool {
+	s := strings.ToLower(strings.TrimSpace(candidate))
+	if s == "" {
+		return false
+	}
+	if slices.Contains(tokens, s) {
+		return true
+	}
+	if strings.ContainsAny(s, "- ") {
+		phrase := splitIntentTokens(strings.ReplaceAll(s, "-", " "))
+		if len(phrase) > 1 {
+			return containsTokenSequence(tokens, phrase)
+		}
+	}
+	return false
+}
+
+func containsTokenSequence(tokens, seq []string) bool {
+	if len(seq) == 0 || len(seq) > len(tokens) {
+		return false
+	}
+	for i := 0; i <= len(tokens)-len(seq); i++ {
+		if slices.Equal(tokens[i:i+len(seq)], seq) {
+			return true
+		}
+	}
+	return false
+}
+
 func hasAnyToken(tokens, candidates []string) bool {
 	for _, c := range candidates {
 		if slices.Contains(tokens, c) {
@@ -609,15 +742,6 @@ func hasAnyToken(tokens, candidates []string) bool {
 		}
 	}
 	return false
-}
-
-func findCatalogEntryByName(cat *Catalog, name string) *Entry {
-	for i := range cat.Entries {
-		if strings.EqualFold(cat.Entries[i].Name, name) {
-			return &cat.Entries[i]
-		}
-	}
-	return nil
 }
 
 // ExtractSkillExamples parses up to max diverse, actionable CLI examples from
@@ -664,23 +788,20 @@ func ExtractSkillExamples(app string, max int) []string {
 		if matchedPrefix == "" {
 			return false
 		}
-		rest := strings.TrimSpace(strings.TrimPrefix(trimmed, matchedPrefix))
-		// Strip inline shell comments and pipes so the example stays single-command.
-		if idx := strings.Index(rest, " #"); idx >= 0 {
-			rest = strings.TrimSpace(rest[:idx])
-		}
-		if idx := strings.Index(rest, " |"); idx >= 0 {
-			rest = strings.TrimSpace(rest[:idx])
-		}
+		rest := stripShellCommentAndPipe(strings.TrimSpace(strings.TrimPrefix(trimmed, matchedPrefix)))
 		if rest == "" || strings.Contains(rest, "<command>") {
 			return false
 		}
-		fields := strings.Fields(rest)
-		if len(fields) == 0 {
+		fields, err := shellargs.Split(rest)
+		if err != nil || len(fields) == 0 {
 			return false
 		}
 		sub := strings.ToLower(fields[0])
 		if skipSubcmds[sub] || strings.HasPrefix(sub, "-") || seenSub[sub] {
+			return false
+		}
+		// Never emit examples carrying --yes/-y since pp_run blocks them via MCP.
+		if hasYesFlag(fields[1:]) {
 			return false
 		}
 		seenSub[sub] = true
@@ -726,6 +847,103 @@ func ExtractSkillExamples(app string, max int) []string {
 		flushLine(pending)
 	}
 	return out
+}
+
+// stripShellCommentAndPipe returns the first command in s before any unquoted,
+// unescaped shell comment (# at word start) or pipe (|). Single quotes, double
+// quotes, and POSIX backslash escapes are respected.
+func stripShellCommentAndPipe(s string) string {
+	var quote byte
+	escaped := false
+	wordStart := true
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if escaped {
+			escaped = false
+			wordStart = false
+			continue
+		}
+		if quote == '\'' {
+			if ch == '\'' {
+				quote = 0
+			}
+			wordStart = false
+			continue
+		}
+		if quote == '"' {
+			switch ch {
+			case '\\':
+				escaped = true
+			case '"':
+				quote = 0
+			}
+			wordStart = false
+			continue
+		}
+		switch ch {
+		case '\\':
+			escaped = true
+			wordStart = false
+		case '\'', '"':
+			quote = ch
+			wordStart = false
+		case ' ', '\t':
+			wordStart = true
+		case '#':
+			if wordStart {
+				return strings.TrimSpace(s[:i])
+			}
+			wordStart = false
+		case '|':
+			return strings.TrimSpace(s[:i])
+		default:
+			wordStart = false
+		}
+	}
+	return strings.TrimSpace(s)
+}
+
+func hasYesFlag(tokens []string) bool {
+	for _, tok := range tokens {
+		if tok == "--" {
+			break
+		}
+		s := strings.TrimSpace(tok)
+		if len(s) < 2 || !strings.HasPrefix(s, "-") {
+			continue
+		}
+		if strings.HasPrefix(s, "--") {
+			name, _, _ := strings.Cut(strings.ToLower(s[2:]), "=")
+			if name == "yes" {
+				return true
+			}
+			continue
+		}
+		shortSpec, _, _ := strings.Cut(s[1:], "=")
+		if shortSpec == "" || (shortSpec[0] >= '0' && shortSpec[0] <= '9') {
+			continue
+		}
+		lowerSpec := strings.ToLower(shortSpec)
+		if lowerSpec == "yes" || lowerSpec[0] == 'y' {
+			return true
+		}
+		if isPlainShortCluster(lowerSpec) && strings.ContainsRune(lowerSpec, 'y') {
+			return true
+		}
+	}
+	return false
+}
+
+func isPlainShortCluster(s string) bool {
+	if len(s) < 2 || len(s) > 4 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 'a' || s[i] > 'z' {
+			return false
+		}
+	}
+	return true
 }
 
 func extractHost(raw string) string {
@@ -795,15 +1013,12 @@ func (c *Client) Install(ctx context.Context, slug string) (*InstallResult, erro
 		return nil, fmt.Errorf("app %q not found in catalog (try `pp search %s` or `pp record <url>`)", clean, clean)
 	}
 
+	// Releases in printing-press-library publish binaries named `<slug>-pp-cli`,
+	// even when entry.Release.CLIName omits a suffix from the slug.
 	cliName := clean + "-pp-cli"
 	version := "current"
-	if entry.Release != nil {
-		if entry.Release.CLIName != "" {
-			cliName = entry.Release.CLIName
-		}
-		if entry.Release.Version != "" {
-			version = entry.Release.Version
-		}
+	if entry.Release != nil && entry.Release.Version != "" {
+		version = entry.Release.Version
 	}
 
 	assetName := releaseAssetName(cliName, runtime.GOOS, runtime.GOARCH)
@@ -839,20 +1054,31 @@ func (c *Client) Install(ctx context.Context, slug string) (*InstallResult, erro
 		localName += ".exe"
 	}
 	destPath := filepath.Join(binDir, localName)
-	tmpPath := destPath + ".tmp"
-	if err := os.WriteFile(tmpPath, binBytes, 0o755); err != nil {
-		return nil, err
+
+	// Best-effort focused SKILL.md download (network, outside the app lock).
+	var skillBytes []byte
+	if c.SkillBaseURL != "" {
+		skillURL := fmt.Sprintf("%s/pp-%s/SKILL.md", strings.TrimRight(c.SkillBaseURL, "/"), clean)
+		if b, err := c.downloadBytes(ctx, skillURL, 2<<20); err == nil && len(b) > 0 {
+			skillBytes = b
+		}
 	}
-	if err := os.Rename(tmpPath, destPath); err != nil {
-		_ = os.Remove(tmpPath)
+
+	lockPath, err := cartridge.LockfilePath()
+	if err != nil {
 		return nil, err
 	}
 
-	// Best-effort focused SKILL.md download.
+	// Hold a per-app lock while publishing the binary, its skill and its pin so
+	// concurrent installs of the same app cannot interleave: the binary on disk
+	// and the lockfile pin always come from the same install.
 	skillPath := ""
-	if c.SkillBaseURL != "" {
-		skillURL := fmt.Sprintf("%s/pp-%s/SKILL.md", strings.TrimRight(c.SkillBaseURL, "/"), clean)
-		if skillBytes, err := c.downloadBytes(ctx, skillURL, 2<<20); err == nil && len(skillBytes) > 0 {
+	installLock := filepath.Join(home, "locks", "install-"+clean+".lock")
+	err = cartridge.WithFileLock(installLock, 2*time.Minute, func() error {
+		if err := writeExecutableAtomic(binDir, destPath, binBytes); err != nil {
+			return err
+		}
+		if len(skillBytes) > 0 {
 			skillDir := filepath.Join(home, "skills", "pp-"+clean)
 			if os.MkdirAll(skillDir, 0o700) == nil {
 				target := filepath.Join(skillDir, "SKILL.md")
@@ -861,23 +1087,19 @@ func (c *Client) Install(ctx context.Context, slug string) (*InstallResult, erro
 				}
 			}
 		}
-	}
-
-	lockPath, err := cartridge.LockfilePath()
-	if err != nil {
-		return nil, err
-	}
-	if err := cartridge.UpdateLockfile(lockPath, func(lf *cartridge.Lockfile) error {
-		lf.Pin(cartridge.LockEntry{
-			Kind:    "binary",
-			Name:    clean,
-			Version: version,
-			SHA256:  actualHash,
-			Path:    destPath,
-			Source:  assetURL,
+		return cartridge.UpdateLockfile(lockPath, func(lf *cartridge.Lockfile) error {
+			lf.Pin(cartridge.LockEntry{
+				Kind:    "binary",
+				Name:    clean,
+				Version: version,
+				SHA256:  actualHash,
+				Path:    destPath,
+				Source:  assetURL,
+			})
+			return nil
 		})
-		return nil
-	}); err != nil {
+	})
+	if err != nil {
 		return nil, err
 	}
 
@@ -890,6 +1112,35 @@ func (c *Client) Install(ctx context.Context, slug string) (*InstallResult, erro
 		SkillPath: skillPath,
 		ZeroGo:    true,
 	}, nil
+}
+
+// writeExecutableAtomic writes data to a uniquely named temp file in dir and
+// renames it over destPath, so a concurrent writer never shares the temp path.
+func writeExecutableAtomic(dir, destPath string, data []byte) error {
+	f, err := os.CreateTemp(dir, "."+filepath.Base(destPath)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := f.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		cleanup()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0o755); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
 }
 
 // InstalledBinaryPath locates a previously installed prebuilt PPL binary under ~/.pp/bin/.

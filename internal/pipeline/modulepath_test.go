@@ -4,6 +4,7 @@ import (
 	"go/format"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -323,4 +324,34 @@ var _ = root.X
 	// reformatted; assert on the path token rather than the exact form.
 	assert.Contains(t, string(out2), `"newmod"`, "single-line grouped import path must be rewritten")
 	assert.NotContains(t, string(out2), `"oldmod"`, "old module path must not survive the rewrite")
+}
+
+func TestNormalizePublishCompareContentIgnoresModulePathRewriteAndGofmt(t *testing.T) {
+	t.Parallel()
+
+	const (
+		oldPath = "test-pp-cli"
+		newPath = "github.com/mvanhorn/printing-press-library/library/other/test"
+	)
+	messy := "package client\nimport (\n\"test-pp-cli/internal/cli\"\n\"fmt\"\n)\nfunc CatalogNeutral() {\nfmt.Println(\"neutral\")\n}\n"
+	published := NormalizePublishCompareContent("internal/client/neutral.go", []byte(messy), oldPath, newPath)
+	staged := NormalizePublishCompareContent("internal/client/neutral.go", published, oldPath, newPath)
+	assert.Equal(t, string(published), string(staged), "normalizing an already rewritten file is stable")
+	assert.Contains(t, string(published), `"github.com/mvanhorn/printing-press-library/library/other/test/internal/cli"`)
+	assert.NotContains(t, string(published), `"test-pp-cli/internal/cli"`)
+
+	useChanged := strings.Replace(string(published), `fmt.Println("neutral")`, `fmt.Println("fleet")`, 1)
+	fleet := NormalizePublishCompareContent("internal/client/neutral.go", []byte(useChanged), oldPath, newPath)
+	assert.NotEqual(t, string(published), string(fleet))
+
+	commandUse := "package cli\n\nfunc New() {}\n\nvar use = \"test-pp-cli\"\n"
+	rewrittenUse := NormalizePublishCompareContent("internal/cli/root.go", []byte(commandUse), oldPath, newPath)
+	assert.Contains(t, string(rewrittenUse), `"test-pp-cli"`, "command literals are not module-path rewrites")
+
+	oldMod := NormalizePublishCompareContent("go.mod", []byte("module test-pp-cli\n\ngo 1.24\n"), oldPath, newPath)
+	newMod := NormalizePublishCompareContent("go.mod", []byte("module github.com/mvanhorn/printing-press-library/library/other/test\n\ngo 1.24\n"), oldPath, newPath)
+	assert.Equal(t, string(newMod), string(oldMod))
+
+	invalid := NormalizePublishCompareContent("internal/client/broken.go", []byte("package client\nfunc {\n"), oldPath, newPath)
+	assert.Contains(t, string(invalid), "func {")
 }

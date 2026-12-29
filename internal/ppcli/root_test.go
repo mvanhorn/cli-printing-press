@@ -10,11 +10,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/mvanhorn/cli-printing-press/v4/internal/cartridge"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/pressauth"
+	"github.com/mvanhorn/cli-printing-press/v4/internal/registry"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	_ "modernc.org/sqlite"
@@ -414,4 +416,90 @@ func TestPPAuthDoctorReportsInstalledBinaries(t *testing.T) {
 	assert.Contains(t, string(rawSkill), "confirm_mutation")
 	assert.Contains(t, string(rawSkill), "## Installed Apps Cheat Sheet")
 	assert.Contains(t, string(rawSkill), "`okapp list --json`")
+}
+
+func TestPPSetupReadOnlyDoesNotWriteArdiaPlugin(t *testing.T) {
+	home := isolateHome(t)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+
+	require.NoError(t, os.MkdirAll(filepath.Join(home, ".config", "ardia"), 0o700))
+	pluginDir := filepath.Join(home, ".config", "ardia", "plugins", "printing-press")
+
+	out, err := runPP(t, "setup", "--json")
+	require.NoError(t, err)
+	assert.Contains(t, out, `"ardia_detected": true`)
+	_, statErr := os.Stat(pluginDir)
+	assert.True(t, os.IsNotExist(statErr), "read-only setup must not create ardia plugin directory")
+
+	_, err = runPP(t, "setup", "--apply", "--json")
+	require.NoError(t, err)
+	_, statErr = os.Stat(filepath.Join(pluginDir, "plugin.json"))
+	assert.NoError(t, statErr, "setup --apply must install ardia plugin.json")
+	_, statErr = os.Stat(filepath.Join(pluginDir, "bin", "pp-ardia-bridge"))
+	assert.NoError(t, statErr, "setup --apply must install pp-ardia-bridge")
+}
+
+func TestEntryMayUseCookiesRequiresMCPMetadataAndCookieEnvVar(t *testing.T) {
+	cases := []struct {
+		name  string
+		entry *registry.Entry
+		want  bool
+	}{
+		{name: "nil entry", entry: nil, want: false},
+		{name: "nil mcp", entry: &registry.Entry{Name: "instacart", MCP: nil}, want: false},
+		{name: "cookie without cookie env", entry: &registry.Entry{Name: "x", MCP: &registry.MCPInfo{AuthType: "cookie", EnvVars: []string{"API_TOKEN"}}}, want: false},
+		{name: "cookie with cookie env", entry: &registry.Entry{Name: "y", MCP: &registry.MCPInfo{AuthType: "cookie", EnvVars: []string{"APP_COOKIE"}}}, want: true},
+		{name: "composed with cookie env", entry: &registry.Entry{Name: "z", MCP: &registry.MCPInfo{AuthType: "composed", EnvVars: []string{"SESSION_COOKIE", "BEARER_TOKEN"}}}, want: true},
+		{name: "bearer with cookie env", entry: &registry.Entry{Name: "w", MCP: &registry.MCPInfo{AuthType: "bearer", EnvVars: []string{"SESSION_COOKIE"}}}, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, entryMayUseCookies(tc.entry))
+		})
+	}
+}
+
+func TestWriteDefaultPPSkillMatchesMCPConfirmationAndOmitsYesExamples(t *testing.T) {
+	tmp := isolateHome(t)
+	binDir := filepath.Join(tmp, ".pp", "bin")
+	require.NoError(t, os.MkdirAll(binDir, 0o700))
+
+	binSuffix := "-pp-cli"
+	if runtime.GOOS == "windows" {
+		binSuffix += ".exe"
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "mixedapp"+binSuffix), []byte("#!/bin/sh\n"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "yesonly"+binSuffix), []byte("#!/bin/sh\n"), 0o755))
+
+	mixedSkillDir := filepath.Join(tmp, ".pp", "skills", "pp-mixedapp")
+	require.NoError(t, os.MkdirAll(mixedSkillDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(mixedSkillDir, "SKILL.md"), []byte(
+		"```bash\nmixedapp delete 1 --yes\nmixedapp add item --dry-run --json\nmixedapp purge 2 -y\n```\n",
+	), 0o600))
+
+	yesOnlySkillDir := filepath.Join(tmp, ".pp", "skills", "pp-yesonly")
+	require.NoError(t, os.MkdirAll(yesOnlySkillDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(yesOnlySkillDir, "SKILL.md"), []byte(
+		"```bash\nyesonly wipe --yes --json\n```\n",
+	), 0o600))
+
+	outSkill := filepath.Join(tmp, "printing-press-pp", "SKILL.md")
+	require.NoError(t, writeDefaultPPSkill(outSkill))
+	rawSkill, err := os.ReadFile(outSkill)
+	require.NoError(t, err)
+	text := string(rawSkill)
+
+	assert.NotContains(t, text, "which appends `--yes`")
+	assert.Contains(t, text, "never appends `--yes`")
+	assert.Contains(t, text, "blocks `--yes`/`-y`")
+
+	_, cheatSheet, found := strings.Cut(text, "## Installed Apps Cheat Sheet")
+	require.True(t, found, "expected Installed Apps Cheat Sheet section")
+	assert.Contains(t, cheatSheet, "`mixedapp add item --dry-run --json`")
+	assert.NotContains(t, cheatSheet, "--yes")
+	assert.NotContains(t, cheatSheet, "purge 2 -y")
+	assert.Contains(t, cheatSheet, `- `+"`yesonly`"+`: call `+"`pp_run`"+` with `+"`{\"app\": \"yesonly\", \"command\": \"--help\"}`")
 }

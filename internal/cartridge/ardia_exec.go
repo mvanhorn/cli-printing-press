@@ -92,13 +92,14 @@ func buildHTTPRequestSpec(c *Cartridge, driver, rawURLTmpl, rawMethod string, qu
 		}
 		headers["Content-Type"] = "application/json"
 	} else if strings.TrimSpace(bodyTmpl) != "" {
-		trimmedBody := strings.TrimSpace(bodyTmpl)
-		if strings.HasPrefix(trimmedBody, "{") || strings.HasPrefix(trimmedBody, "[") {
-			bodyStr = renderJSONTemplate(bodyTmpl, params)
-		} else {
-			bodyStr = renderTemplate(bodyTmpl, params, false)
+		renderedBody, berr := renderJSONBodyTemplate(bodyTmpl, params)
+		if berr != nil {
+			return nil, &ExecError{Code: ExitUsage, Class: ClassUsage, Message: berr.Error()}
 		}
-		headers["Content-Type"] = "application/json"
+		if renderedBody != "" {
+			bodyStr = renderedBody
+			headers["Content-Type"] = "application/json"
+		}
 	}
 	for k, v := range headerTmpl {
 		headers[k] = renderTemplate(v, params, false)

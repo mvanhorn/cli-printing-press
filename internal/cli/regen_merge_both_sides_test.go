@@ -48,4 +48,20 @@ func TestPrintHumanRegenReportShowsBothSides(t *testing.T) {
 	assert.Contains(t, got, "base-line")
 	assert.Contains(t, got, "fresh-line")
 	assert.Contains(t, got, "published-line")
+	assert.NotContains(t, got, "removed_files")
+}
+
+func TestPrintHumanRegenReportWarnsOnReemittedRemovedFile(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	report := &regenmerge.MergeReport{
+		CLIDir:                "/cli",
+		FreshDir:              "/fresh",
+		ReemittedRemovedFiles: []string{"internal/cli/import.go"},
+	}
+	require.NoError(t, printHumanRegenReport(&buf, report, false))
+	got := buf.String()
+	assert.Contains(t, got, "warning: generator re-emitted files a patch record lists in removed_files:")
+	assert.Contains(t, got, "internal/cli/import.go")
 }

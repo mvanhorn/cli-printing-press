@@ -1,0 +1,19 @@
+{
+  "files": [
+    {
+      "path": "REVIEW.md",
+      "scope": [
+        "internal/**",
+        "cmd/**",
+        ".github/workflows/**"
+      ]
+    },
+    {
+      "path": "docs/GOLDEN.md",
+      "scope": [
+        "internal/generator/**",
+        "testdata/golden/**"
+      ]
+    }
+  ]
+}

@@ -55,16 +55,16 @@ func TestNoLocalDataForcesLiveReadsAndBlocksStoreWrites(t *testing.T) {
 	if matches, _ := filepath.Glob(filepath.Join(home, "data", "data*.db")); len(matches) != 0 {
 		t.Fatalf("mutation write-through created %v under the switch", matches)
 	}
-	if err := runRoot(t, &rootFlags{}, "version", "--data-source", "auto"); err == nil || !strings.Contains(err.Error(), noLocalDataEnvVar) {
-		t.Fatalf("explicit --data-source auto under the switch: err=%v", err)
+	if err := runRoot(t, &rootFlags{}, "version", "--data-source", "auto"); err == nil || !strings.Contains(err.Error(), noLocalDataEnvVar) || ExitCode(err) != 1 {
+		t.Fatalf("explicit --data-source auto under the switch: err=%v exit=%d", err, ExitCode(err))
 	}
 	flags = &rootFlags{}
 	if err := runRoot(t, flags, "version", "--data-source", "local"); err != nil || flags.dataSource != "local" {
 		t.Fatalf("explicit local read under the switch: dataSource=%q err=%v", flags.dataSource, err)
 	}
 	for _, args := range [][]string{{"sync"}, {"workflow", "archive"}} {
-		if err := runRoot(t, &rootFlags{}, args...); err == nil || !strings.Contains(err.Error(), "is disabled while") {
-			t.Fatalf("%v under the switch: err=%v", args, err)
+		if err := runRoot(t, &rootFlags{}, args...); err == nil || !strings.Contains(err.Error(), "is disabled while") || ExitCode(err) != 1 {
+			t.Fatalf("%v under the switch: err=%v exit=%d", args, err, ExitCode(err))
 		}
 	}
 	root := &cobra.Command{Use: "local-env-pp-cli"}
@@ -87,8 +87,8 @@ func TestDataSourceEnvSetsDefault(t *testing.T) {
 		t.Fatalf("explicit flag lost to env: dataSource=%q err=%v", flags.dataSource, err)
 	}
 	t.Setenv(dataSourceEnvVar, "remote")
-	if err := runRoot(t, &rootFlags{}, "version"); err == nil || !strings.Contains(err.Error(), dataSourceEnvVar) {
-		t.Fatalf("invalid env value accepted: err=%v", err)
+	if err := runRoot(t, &rootFlags{}, "version"); err == nil || !strings.Contains(err.Error(), dataSourceEnvVar) || ExitCode(err) != 2 {
+		t.Fatalf("invalid env value: err=%v exit=%d", err, ExitCode(err))
 	}
 }
 `
