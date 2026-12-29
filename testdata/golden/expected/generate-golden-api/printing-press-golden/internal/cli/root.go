@@ -1108,7 +1108,10 @@ func (f *rootFlags) newClient() (*client.Client, error) {
 		c.SetTimeoutExplicit(true)
 	}
 	c.DryRun = f.dryRun
-	c.NoCache = f.noCache
+	// --data-source live is the API-only mode: every read must reach the
+	// API and report live provenance, so the five-minute response cache is
+	// bypassed (both read and write) just like --no-cache.
+	c.NoCache = f.noCache || f.dataSource == "live"
 	if err := bindPlatformClient(c, f); err != nil {
 		return nil, err
 	}
