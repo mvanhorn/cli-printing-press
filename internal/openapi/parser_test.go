@@ -15619,6 +15619,13 @@ paths:
               - type: array
                 items: {type: string}
               - type: string
+        - name: nullable_scalar_enum
+          in: query
+          schema:
+            enum: [1, 2]
+            anyOf:
+              - type: integer
+              - type: "null"
       responses:
         "200":
           description: ok
@@ -15653,4 +15660,6 @@ paths:
 	assert.Equal(t, "array", byName["nested_nullable_array"].Type)
 	assert.Equal(t, "string", byName["negative_two_scalars"].Type)
 	assert.Equal(t, "string", byName["negative_array_or_string"].Type)
+	assert.Equal(t, "string", byName["nullable_scalar_enum"].Type)
+	assert.Equal(t, []string{"1", "2"}, byName["nullable_scalar_enum"].Enum)
 }

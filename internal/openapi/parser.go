@@ -4681,15 +4681,14 @@ func mapParameters(pathItem *openapi3.PathItem, op *openapi3.Operation) ([]spec.
 			description = humanizeFieldName(paramName)
 		}
 		param := spec.Param{
-			Name:              paramName,
-			In:                string(parameter.In),
-			Type:              mapSchemaType(schema),
-			Required:          parameter.Required,
-			Positional:        parameter.In == openapi3.ParameterInPath,
-			Description:       description,
-			Enum:              schemaEnum(schema),
-			EnumUnsatisfiable: schemaEnumUnsatisfiable(schema),
-			Format:            schemaFormat(schema),
+			Name:        paramName,
+			In:          string(parameter.In),
+			Type:        mapSchemaType(schema),
+			Required:    parameter.Required,
+			Positional:  parameter.In == openapi3.ParameterInPath,
+			Description: description,
+			Enum:        schemaEnum(schema),
+			Format:      schemaFormat(schema),
 		}
 		param.Example = parameterExample(parameter, schema)
 		if parameter.In == openapi3.ParameterInQuery {
@@ -5530,10 +5529,10 @@ func singleScalarUnionBranch(schema *openapi3.Schema) *openapi3.Schema {
 }
 
 // Non-body parameters cannot pass an anyOf/oneOf wrapper to mapSchemaType, so
-// unwrap single nullable scalar or array unions while leaving multi-type unions
-// as strings.
+// unwrap single nullable array unions while leaving scalar and multi-type unions
+// unchanged so existing string flag enum checks still apply.
 func unwrapNullableParameterSchema(schema *openapi3.Schema) *openapi3.Schema {
-	if unwrapped := singleUnionBranchVisited(schema, isNonNullArrayOrScalarSchema, map[*openapi3.Schema]struct{}{}); unwrapped != nil {
+	if unwrapped := singleUnionBranchVisited(schema, isNonNullArraySchema, map[*openapi3.Schema]struct{}{}); unwrapped != nil {
 		return unwrapped
 	}
 	return schema
@@ -5579,10 +5578,7 @@ func singleUnionBranchVisited(schema *openapi3.Schema, accept func(*openapi3.Sch
 	return overlayUnionScalar(schema, match)
 }
 
-func isNonNullArrayOrScalarSchema(schema *openapi3.Schema) bool {
-	if isNonNullScalarSchema(schema) {
-		return true
-	}
+func isNonNullArraySchema(schema *openapi3.Schema) bool {
 	if schema == nil || schema.Type == nil || schema.Type.IsEmpty() {
 		return false
 	}
