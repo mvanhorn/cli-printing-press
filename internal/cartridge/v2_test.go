@@ -309,6 +309,10 @@ exit 0
 	assert.True(t, os.IsNotExist(statErr), "Chrome fallback must never replay a mutating write after Ardia eval ran")
 }
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 func TestExecuteViaArdiaMockAndBrowserFallback(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell mock")
@@ -368,12 +372,19 @@ exit 0
 	}
 	require.NoError(t, c.Validate())
 
-	res, err := Execute(context.Background(), c, "orders", RunOptions{})
+	var preflights []string
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		preflights = append(preflights, r.Method+" "+r.URL.String())
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
+	})}
+
+	res, err := Execute(context.Background(), c, "orders", RunOptions{HTTPClient: client})
 	require.NoError(t, err)
 	assert.Equal(t, "ardia-browse", res.AuthSource)
 	assert.Equal(t, 1, res.RowCount)
 	rows := res.Data.([]any)
 	assert.Equal(t, "Ardia Order", rows[0].(map[string]any)["name"])
+	assert.Equal(t, []string{"HEAD https://www.shop.example/robots.txt"}, preflights)
 }
 
 func TestAutoHealTriggersOnceOnReadOnlyDriftAndSkipsAuthOrMutations(t *testing.T) {
