@@ -67,3 +67,38 @@ func TestCompileFromTraceFileProducesV2CartridgeAndStripsSecrets(t *testing.T) {
 	assert.Contains(t, gqlCmd.Body, "costco")
 	assert.Equal(t, 2, res.CommandCount)
 }
+
+func TestCompileFromTraceRequiresConfirmationForUnprovenGraphQL(t *testing.T) {
+	const hash = `"extensions":{"persistedQuery":{"version":1,"sha256Hash":"abc123hash"}}`
+	for name, tc := range map[string]struct {
+		body    string
+		mutates bool
+	}{
+		"persisted hash only":           {`{"operationName":"AddCartItem",` + hash + `}`, true},
+		"mutation document":             {`{"operationName":"AddCartItem","query":"mutation AddCartItem { add { id } }"}`, true},
+		"mutation behind a comment":     {`{"operationName":"AddCartItem","query":"# cart\nmutation AddCartItem { add { id } }"}`, true},
+		"mutation after a fragment":     {`{"operationName":"AddCartItem","query":"fragment F on Cart { id } mutation AddCartItem { add { ...F } }"}`, true},
+		"query document":                {`{"operationName":"Carts","query":"query Carts { carts { id } }"}`, false},
+		"shorthand query":               {`{"operationName":"Carts","query":"{ carts { id } }"}`, false},
+		"query naming mutation in text": {`{"operationName":"Carts","query":"query Carts { search(text: \"mutation\") { id } }"}`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			res, err := CompileFromTrace(&PassiveTrace{
+				PageURL: "https://shop.example.com/cart",
+				Entries: []PassiveTraceEntry{{
+					Method:       "POST",
+					URL:          "https://api.shop.example.com/graphql",
+					Status:       200,
+					ContentType:  "application/json",
+					RequestBody:  tc.body,
+					ResponseBody: `{"data":{"ok":true}}`,
+				}},
+			}, "shop", "trace.json")
+			require.NoError(t, err)
+			require.Len(t, res.Cartridge.Commands, 1)
+			for command := range res.Cartridge.Commands {
+				assert.Equal(t, tc.mutates, res.Cartridge.IsMutating(command))
+			}
+		})
+	}
+}

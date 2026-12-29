@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -143,8 +144,7 @@ func CompileFromTrace(trace *PassiveTrace, nameOverride, source string) (*Compil
 			isMut = true
 		}
 		if driver == cartridge.DriverGraphQL &&
-			(strings.Contains(strings.ToLower(persistedOp), "mutation") ||
-				strings.HasPrefix(strings.ToLower(strings.TrimSpace(gqlQuery)), "mutation")) {
+			(strings.Contains(strings.ToLower(persistedOp), "mutation") || !graphQLReadOnly(gqlQuery)) {
 			isMut = true
 		}
 		if isMut {
@@ -340,4 +340,17 @@ func isSensitiveTraceKey(lowerKey string) bool {
 		}
 	}
 	return false
+}
+
+var (
+	graphQLIgnoredText = regexp.MustCompile(`"""(?s:.*?)"""|"(?:\\.|[^"\\\n])*"|#[^\n]*`)
+	graphQLReadStart   = regexp.MustCompile(`^(?:\{|(?:query|fragment)\b)`)
+	graphQLWriteWord   = regexp.MustCompile(`\b(?:mutation|subscription)\b`)
+)
+
+// graphQLReadOnly reports whether the captured document itself shows a read.
+// A persisted query sends only a hash, so it stays unknown and needs --yes.
+func graphQLReadOnly(document string) bool {
+	text := strings.TrimSpace(graphQLIgnoredText.ReplaceAllString(document, " "))
+	return graphQLReadStart.MatchString(text) && !graphQLWriteWord.MatchString(text)
 }
