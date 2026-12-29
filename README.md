@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/github/license/mvanhorn/cli-printing-press)](LICENSE)
 [![X @ppressdev](https://img.shields.io/badge/X-@ppressdev-000?style=flat&logo=x)](https://x.com/ppressdev)
 [![Built by @mvanhorn](https://img.shields.io/badge/Built%20by-@mvanhorn-000?style=flat&logo=x)](https://x.com/mvanhorn)
-[![Built with @trevin](https://img.shields.io/badge/Built%20with-@trevin-000?style=flat&logo=x)](https://x.com/trevin)
+[![Built by @trevin](https://img.shields.io/badge/Built%20by-@trevin-000?style=flat&logo=x)](https://x.com/trevin)
 
 Nothing is more valuable than time and money. In a world of AI agents, that's speed and token spend. A well-designed CLI is muscle memory for an agent: no hunting through docs, no wrong turns, no wasted tokens. We built the Printing Press to print the best CLIs in the world for agents.
 
