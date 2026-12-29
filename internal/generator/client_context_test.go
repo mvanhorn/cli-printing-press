@@ -65,4 +65,6 @@ func TestClientThreadsCallContextThroughHTTPRequestsAndRetryWaits(t *testing.T) 
 	assert.NotContains(t, doBody, "http.NewRequest(method, targetURL, bodyReader)")
 	assert.NotContains(t, doBody, "time.Sleep(wait)")
 	assert.NotContains(t, doBody, "c.limiter.Wait()")
+
+	requireGeneratedCompiles(t, outputDir)
 }
