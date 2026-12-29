@@ -452,6 +452,11 @@ func transportWithoutKeepAlives(base http.RoundTripper) http.RoundTripper {
 		clone.DisableKeepAlives = true
 		return clone
 	}
+	if d, ok := base.(interface {
+		withoutKeepAlives() http.RoundTripper
+	}); ok {
+		return d.withoutKeepAlives()
+	}
 	if closer, ok := base.(interface{ CloseIdleConnections() }); ok {
 		closer.CloseIdleConnections()
 	}
@@ -1024,6 +1029,15 @@ func (t *chromeAllowTripper) RoundTrip(req *http.Request) (*http.Response, error
 		}
 	}
 	return t.next.RoundTrip(req)
+}
+
+func (t *chromeAllowTripper) withoutKeepAlives() http.RoundTripper {
+	if t == nil {
+		return t
+	}
+	clone := *t
+	clone.next = transportWithoutKeepAlives(t.next)
+	return &clone
 }
 
 func guardHTTPClient(c *http.Client, baseURL string) {
