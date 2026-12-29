@@ -246,6 +246,9 @@ func TestMultiWordResourceRefreshes(t *testing.T) {
 			t.Setenv("XDG_STATE_HOME", filepath.Join(home, ".local", "state"))
 			t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
 			t.Setenv("MULTI_WORD_REFRESH_BASE_URL", srv.URL)
+			t.Setenv("MULTI_WORD_REFRESH_NO_AUTO_REFRESH", "")
+			t.Setenv("MULTI_WORD_REFRESH_NO_LOCAL_DATA", "")
+			t.Setenv("MULTI_WORD_REFRESH_DATA_SOURCE", "")
 
 			root := RootCmd()
 			cmd, _, err := root.Find(tc.args)
