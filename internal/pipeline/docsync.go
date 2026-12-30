@@ -930,6 +930,9 @@ func skillTLSOptionsStart(content string) int {
 	if blank := strings.LastIndex(prefix, "\n\n"); blank >= 0 {
 		start = blank + 2
 	}
+	if blank := strings.LastIndex(prefix, "\n\r\n"); blank >= 0 && blank+3 > start {
+		start = blank + 3
+	}
 	paragraph := prefix[start:]
 	if strings.HasPrefix(paragraph, "`--ca-cert`, ") && strings.Contains(paragraph, "`--tls-server-name`") {
 		return start

@@ -62,12 +62,17 @@ func TestSyncCLITranscendenceDocsPreservesTLSOptions(t *testing.T) {
 		require.True(t, strings.Contains(original, flag), "generated docs lack %s", flag)
 	}
 
-	_, err := SyncCLITranscendenceDocs(dir, nil)
-	require.NoError(t, err)
-	skill := readContractFile(t, skillPath)
-	require.NotContains(t, skill, "\n## Unique Capabilities\n")
-	for _, flag := range []string{"--ca-cert", "--tls-server-name"} {
-		require.Contains(t, skill, flag)
+	for _, tc := range []struct{ name, eol string }{{"LF", "\n"}, {"CRLF", "\r\n"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(skillPath, []byte(strings.ReplaceAll(original, "\n", tc.eol)), 0o644))
+			_, err := SyncCLITranscendenceDocs(dir, nil)
+			require.NoError(t, err)
+			skill := readContractFile(t, skillPath)
+			require.NotContains(t, skill, "## Unique Capabilities")
+			for _, flag := range []string{"--ca-cert", "--tls-server-name"} {
+				require.Contains(t, skill, flag)
+			}
+		})
 	}
 }
 
