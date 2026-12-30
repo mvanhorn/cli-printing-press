@@ -46,6 +46,31 @@ func TestGeneratedOutputContractSupportsClaimedDirs(t *testing.T) {
 	assert.FileExists(t, report.Binary)
 }
 
+func TestSyncCLITranscendenceDocsPreservesTLSOptions(t *testing.T) {
+	setPressTestEnv(t)
+	dir := t.TempDir()
+	apiSpec := loadContractPetstoreSpec(t)
+	gen := generator.New(apiSpec, dir)
+	gen.NovelFeatures = []generator.NovelFeature{{Name: "Example capability", Command: "petstore-pp-cli pets list", Description: "List pets"}}
+	require.NoError(t, gen.Generate())
+	skillPath := filepath.Join(dir, "SKILL.md")
+	original := readContractFile(t, skillPath)
+	require.True(t, strings.Contains(original, "\n## Unique Capabilities\n"), "expected a generated capabilities section")
+	require.False(t, strings.Contains(original, "\n## HTTP Transport\n"))
+	require.False(t, strings.Contains(original, "\n## Discovery Signals\n"))
+	for _, flag := range []string{"--ca-cert", "--tls-server-name"} {
+		require.True(t, strings.Contains(original, flag), "generated docs lack %s", flag)
+	}
+
+	_, err := SyncCLITranscendenceDocs(dir, nil)
+	require.NoError(t, err)
+	skill := readContractFile(t, skillPath)
+	require.NotContains(t, skill, "\n## Unique Capabilities\n")
+	for _, flag := range []string{"--ca-cert", "--tls-server-name"} {
+		require.Contains(t, skill, flag)
+	}
+}
+
 func TestSkillSetupBlocksMatchWorkspaceContract(t *testing.T) {
 	tests := []struct {
 		path               string

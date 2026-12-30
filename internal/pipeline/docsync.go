@@ -156,6 +156,7 @@ func syncCLITranscendenceDocs(dir string, features []NovelFeature, overwriteComm
 		"## Unique Capabilities",
 		renderNovelFeatureDocSection("## Unique Capabilities", features, hasListedAlternatives),
 		[]string{"## HTTP Transport", "## Discovery Signals", "## Command Reference", "## Auth Setup"},
+		skillTLSOptionsStart,
 	)
 	if err != nil {
 		return nil, err
@@ -488,9 +489,9 @@ func SyncCLIRootHighlights(dir string, features []NovelFeature) (bool, error) {
 	return true, nil
 }
 
-func syncMarkdownFeatureSection(path, heading, replacement string, insertBefore []string) (bool, error) {
+func syncMarkdownFeatureSection(path, heading, replacement string, insertBefore []string, boundaries ...func(string) int) (bool, error) {
 	return syncMarkdownFile(path, func(content string) string {
-		return replaceMarkdownSection(content, heading, replacement, insertBefore)
+		return replaceMarkdownSection(content, heading, replacement, insertBefore, boundaries...)
 	})
 }
 
@@ -917,10 +918,35 @@ func groupNovelFeaturesForDocs(features []NovelFeature) []novelFeatureDocGroup {
 	return out
 }
 
-func replaceMarkdownSection(content, heading, replacement string, insertBefore []string) string {
+// skillTLSOptionsStart locates the unheaded template paragraph immediately
+// before Command Reference. It belongs to the skill, not to generated features.
+func skillTLSOptionsStart(content string) int {
+	commandRef := findMarkdownHeading(content, "## Command Reference")
+	if commandRef < 0 {
+		return -1
+	}
+	prefix := strings.TrimRight(content[:commandRef], " 	\r\n")
+	start := 0
+	if blank := strings.LastIndex(prefix, "\n\n"); blank >= 0 {
+		start = blank + 2
+	}
+	paragraph := prefix[start:]
+	if strings.HasPrefix(paragraph, "`--ca-cert`, ") && strings.Contains(paragraph, "`--tls-server-name`") {
+		return start
+	}
+	return -1
+}
+
+func replaceMarkdownSection(content, heading, replacement string, insertBefore []string, boundaries ...func(string) int) string {
 	start := findMarkdownHeading(content, heading)
 	if start >= 0 {
-		end := findNextLevelTwoHeading(content, start+len(heading))
+		afterHeading := start + len(heading)
+		end := findNextLevelTwoHeading(content, afterHeading)
+		for _, boundary := range boundaries {
+			if idx := boundary(content); idx > afterHeading && idx < end {
+				end = idx
+			}
+		}
 		return joinMarkdownParts(content[:start], replacement, content[end:])
 	}
 
@@ -928,14 +954,16 @@ func replaceMarkdownSection(content, heading, replacement string, insertBefore [
 		return content
 	}
 
-	insertAt := -1
+	insertAt := len(content)
 	for _, anchor := range insertBefore {
-		if idx := findMarkdownHeading(content, anchor); idx >= 0 && (insertAt == -1 || idx < insertAt) {
+		if idx := findMarkdownHeading(content, anchor); idx >= 0 && idx < insertAt {
 			insertAt = idx
 		}
 	}
-	if insertAt == -1 {
-		return joinMarkdownParts(content, replacement, "")
+	for _, boundary := range boundaries {
+		if idx := boundary(content); idx >= 0 && idx < insertAt {
+			insertAt = idx
+		}
 	}
 	return joinMarkdownParts(content[:insertAt], replacement, content[insertAt:])
 }
