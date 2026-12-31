@@ -1653,7 +1653,7 @@ func TestPublishSkillOffersRetroForPolishHandoff(t *testing.T) {
 func TestPublishSkillPRBodyIncludesStableNovelCommands(t *testing.T) {
 	skill := readContractFile(t, filepath.Join("..", "..", "skills", "printing-press-publish", "SKILL.md"))
 
-	snapshotState := strings.Index(skill, "PREEXISTING_MERGED_PATHS=$(git -C")
+	snapshotState := strings.Index(skill, "PREEXISTING_MERGED_PATHS=$(")
 	packageCopy := strings.Index(skill, `cp -R "$STAGED_CLI_DIR/." "$PUBLISH_SWAP_DIR/"`)
 	require.NotEqual(t, -1, snapshotState)
 	require.NotEqual(t, -1, packageCopy)
@@ -1674,95 +1674,141 @@ func TestPublishSkillPRBodyIncludesStableNovelCommands(t *testing.T) {
 	assert.NotContains(t, skill, "--body \"<constructed PR body>\"")
 }
 
-func TestPublishSkillCommitStageForceAddsIgnoredPackageArtifactsAndRejectsOutOfScopeStaging(t *testing.T) {
-	repo := t.TempDir()
-	runGit := func(args ...string) string {
-		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = repo
-		out, err := cmd.CombinedOutput()
-		require.NoError(t, err, "git %v failed:\n%s", args, out)
-		return string(out)
+func newPublishSkillRepo(t *testing.T) string {
+	t.Helper()
+	for key, value := range scopedConfigHomeOverrides(t.TempDir()) {
+		t.Setenv(key, value)
 	}
-	runStageScript := func(env ...string) (string, error) {
-		t.Helper()
-		const script = `set -euo pipefail
-PREEXISTING_MERGED_PATHS="${PREEXISTING_MERGED_PATHS:-}"
-git add -A library/
-git add -f "library/other/acme/"
-EXPECTED_STAGE_PREFIXES=$(printf '%s\n' "library/other/acme/" "$PREEXISTING_MERGED_PATHS" | sed '/^$/d; s#/*$#/#' | sort -u)
-UNEXPECTED_STAGED=$(git diff --cached --name-only | awk -v prefixes="$EXPECTED_STAGE_PREFIXES" '
-BEGIN { n = split(prefixes, p, "\n") }
-{
-  matched = 0
-  for (i = 1; i <= n; i++) {
-    if (p[i] != "" && ($0 == p[i] || index($0, p[i]) == 1)) {
-      matched = 1
-      break
-    }
-  }
-  if (!matched) print
-}')
-if [ -n "$UNEXPECTED_STAGED" ]; then
-  echo "ERROR: publish staged paths outside the expected CLI scope:" >&2
-  printf '%s\n' "$UNEXPECTED_STAGED" | sed 's/^/- /' >&2
-  exit 1
-fi
-`
-		cmd := exec.Command("bash", "-c", script)
-		cmd.Dir = repo
-		cmd.Env = append(os.Environ(), env...)
-		out, err := cmd.CombinedOutput()
-		return string(out), err
-	}
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	return t.TempDir()
+}
 
-	runGit("init")
-	runGit("config", "user.email", "test@example.com")
-	runGit("config", "user.name", "Test User")
-	require.NoError(t, os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("*-pp-cli\n*-pp-mcp\n.manuscripts/\nworkflow-verify-report.json\n"), 0o644))
-	require.NoError(t, os.WriteFile(filepath.Join(repo, "README.md"), []byte("# fixture\n"), 0o644))
-	runGit("add", ".gitignore", "README.md")
-	runGit("commit", "-m", "base")
+func runPublishSkillScript(t *testing.T, shell, repo, script, mergedPaths string) (string, error) {
+	t.Helper()
+	cmd := exec.Command(shell, "-c", script)
+	cmd.Dir = repo
+	cmd.Env = applyScopedConfigHome([]string{
+		"PATH=" + os.Getenv("PATH"),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"PUBLISH_REPO_DIR=" + repo,
+		"PREEXISTING_MERGED_PATHS=" + mergedPaths,
+	}, os.Getenv("HOME"))
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func TestPublishSkillAlongside(t *testing.T) {
+	skill := readContractFile(t, filepath.Join("..", "..", "skills", "printing-press-publish", "SKILL.md"))
+	original := strings.NewReplacer("<category>", "other", "<api-slug>", "acme")
+	snapshot := original.Replace(firstBashBlockAfter(t, skill, "### Pre-package publication-state snapshot"))
+	swap, _, found := strings.Cut(firstBashBlockAfter(t, skill, "Then copy the staged CLI"), "# Reprints must preserve")
+	require.True(t, found)
+	restore := firstBashBlockAfter(t, skill, "Restore the original CLI")
+	commit := strings.NewReplacer("<category>", "other", "<api-slug>", "acme-2").Replace(firstBashBlockAfter(t, skill, "### Commit and push"))
+
+	t.Run("failed restore stops before commit", func(t *testing.T) {
+		repo := newPublishSkillRepo(t)
+		writeTreeFile(t, filepath.Join(repo, "README.md"), "base\n")
+		base := initGitRepository(t, repo)
+		writeTreeFile(t, filepath.Join(repo, "library/other/acme-2/main.go"), "new\n")
+		out, err := runPublishSkillScript(t, "bash", repo, restore+"\n"+commit, "library/tools/missing")
+		require.Error(t, err, out)
+		assert.Equal(t, base, runGit(t, repo, "rev-parse", "HEAD"))
+	})
+
+	for _, shell := range []string{"bash", "zsh"} {
+		if _, err := exec.LookPath(shell); err != nil {
+			continue
+		}
+		for _, tc := range []struct {
+			name       string
+			categories []string
+			after      string
+			wantError  string
+		}{
+			{name: "same category", categories: []string{"other"}},
+			{name: "across categories", categories: []string{"other", "tools"}},
+			{name: "open PR only"},
+			{
+				name:       "original no longer in scope",
+				categories: []string{"tools"},
+				after:      "mv library/tools/acme/main.go library/other/acme-2/copied.go",
+				wantError:  "library/tools/acme/main.go",
+			},
+		} {
+			t.Run(shell+"/"+tc.name, func(t *testing.T) {
+				repo := newPublishSkillRepo(t)
+				writeTreeFile(t, filepath.Join(repo, "README.md"), "base\n")
+				for _, category := range tc.categories {
+					writeTreeFile(t, filepath.Join(repo, "library", category, "acme", "main.go"), category+" original\n")
+				}
+				base := initGitRepository(t, repo)
+				runGit(t, repo, "sparse-checkout", "set", "--cone", "library/other")
+
+				// Run the skill's swap up to the build checks, then use the same
+				// rename implementation as the publish command.
+				setup := `set -eu
+STAGING_DIR="$HOME/staging"
+mkdir -p "$STAGING_DIR/library/other/acme"
+echo new > "$STAGING_DIR/library/other/acme/main.go"
+` + snapshot + "\n" + original.Replace(swap) + `printf '%s' "$PREEXISTING_MERGED_PATHS"`
+				paths, err := runPublishSkillScript(t, shell, repo, setup, "")
+				require.NoError(t, err, paths)
+				_, err = RenameCLI(filepath.Join(repo, "library", "other", "acme"), "acme-pp-cli", "acme-2-pp-cli", "")
+				require.NoError(t, err)
+
+				out, err := runPublishSkillScript(t, shell, repo, restore+"\n"+tc.after+"\n"+commit, paths)
+				if tc.wantError != "" {
+					require.Error(t, err, out)
+					assert.Contains(t, out, "publish staged paths outside the expected CLI scope")
+					assert.Contains(t, out, tc.wantError)
+					assert.Equal(t, base, runGit(t, repo, "rev-parse", "HEAD"))
+					return
+				}
+				require.NoError(t, err, out)
+				assert.Equal(t, "A\tlibrary/other/acme-2/main.go", runGit(t, repo, "diff", "--no-renames", "--name-status", base, "HEAD"))
+				assert.Empty(t, runGit(t, repo, "status", "--porcelain"))
+			})
+		}
+	}
+}
+
+func TestPublishSkillCommitStageForceAddsIgnoredPackageArtifactsAndRejectsOutOfScopeStaging(t *testing.T) {
+	skill := readContractFile(t, filepath.Join("..", "..", "skills", "printing-press-publish", "SKILL.md"))
+	commit := strings.NewReplacer("<category>", "other", "<api-slug>", "acme").Replace(firstBashBlockAfter(t, skill, "### Commit and push"))
+	repo := newPublishSkillRepo(t)
+	writeTreeFile(t, filepath.Join(repo, ".gitignore"), "*-pp-cli\n*-pp-mcp\n.manuscripts/\nworkflow-verify-report.json\n")
+	// A category change needs two allowed paths. macOS awk rejected the
+	// old guard's multiline -v argument and let every staged file through.
+	const oldPath = "library/tools/acme"
+	writeTreeFile(t, filepath.Join(repo, oldPath, "main.go"), "old\n")
+	base := initGitRepository(t, repo)
+	require.NoError(t, os.RemoveAll(filepath.Join(repo, oldPath)))
 
 	packageDir := filepath.Join(repo, "library", "other", "acme")
-	require.NoError(t, os.MkdirAll(filepath.Join(packageDir, "cmd", "acme-pp-cli"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(packageDir, "cmd", "acme-pp-cli", "main.go"), []byte("package main\n"), 0o644))
-	require.NoError(t, os.MkdirAll(filepath.Join(packageDir, "cmd", "acme-pp-mcp"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(packageDir, "cmd", "acme-pp-mcp", "main.go"), []byte("package main\n"), 0o644))
-	require.NoError(t, os.MkdirAll(filepath.Join(packageDir, ".manuscripts", "run-1", "research"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(packageDir, ".manuscripts", "run-1", "research", "brief.md"), []byte("# research\n"), 0o644))
-	require.NoError(t, os.WriteFile(filepath.Join(packageDir, "workflow-verify-report.json"), []byte("{}\n"), 0o644))
+	writeTreeFile(t, filepath.Join(packageDir, "cmd", "acme-pp-cli", "main.go"), "package main\n")
+	writeTreeFile(t, filepath.Join(packageDir, "cmd", "acme-pp-mcp", "main.go"), "package main\n")
+	writeTreeFile(t, filepath.Join(packageDir, ".manuscripts", "run-1", "research", "brief.md"), "# research\n")
+	writeTreeFile(t, filepath.Join(packageDir, "workflow-verify-report.json"), "{}\n")
 
-	stalePath := filepath.Join(repo, "library", "other", "stale-fragment", "README.md")
-	require.NoError(t, os.MkdirAll(filepath.Dir(stalePath), 0o755))
-	require.NoError(t, os.WriteFile(stalePath, []byte("# stale\n"), 0o644))
+	for _, stray := range []string{"library/other/stale-fragment", "library/other/acme-extra", "library/tools/acme-extra"} {
+		writeTreeFile(t, filepath.Join(repo, stray, "README.md"), "stray\n")
+		out, err := runPublishSkillScript(t, "bash", repo, commit, oldPath)
+		require.Error(t, err, out)
+		assert.Contains(t, out, "publish staged paths outside the expected CLI scope")
+		assert.Contains(t, out, stray+"/README.md")
+		runGit(t, repo, "reset")
+		require.NoError(t, os.RemoveAll(filepath.Join(repo, stray)))
+	}
 
-	out, err := runStageScript()
-	require.Error(t, err)
-	assert.Contains(t, out, "publish staged paths outside the expected CLI scope")
-	assert.Contains(t, out, "library/other/stale-fragment/README.md")
-
-	runGit("reset")
-	require.NoError(t, os.RemoveAll(filepath.Join(repo, "library", "other", "stale-fragment")))
-	siblingPath := filepath.Join(repo, "library", "other", "acme-extra", "README.md")
-	require.NoError(t, os.MkdirAll(filepath.Dir(siblingPath), 0o755))
-	require.NoError(t, os.WriteFile(siblingPath, []byte("# sibling\n"), 0o644))
-	out, err = runStageScript("PREEXISTING_MERGED_PATHS=library/other/acme")
-	require.Error(t, err)
-	assert.Contains(t, out, "publish staged paths outside the expected CLI scope")
-	assert.Contains(t, out, "library/other/acme-extra/README.md")
-
-	runGit("reset")
-	require.NoError(t, os.RemoveAll(filepath.Join(repo, "library", "other", "acme-extra")))
-	out, err = runStageScript()
+	out, err := runPublishSkillScript(t, "bash", repo, commit, oldPath)
 	require.NoError(t, err, out)
-
-	staged := runGit("diff", "--cached", "--name-only")
-	assert.Contains(t, staged, "library/other/acme/cmd/acme-pp-cli/main.go")
-	assert.Contains(t, staged, "library/other/acme/cmd/acme-pp-mcp/main.go")
-	assert.Contains(t, staged, "library/other/acme/.manuscripts/run-1/research/brief.md")
-	assert.Contains(t, staged, "library/other/acme/workflow-verify-report.json")
-	assert.NotContains(t, staged, "library/other/stale-fragment/README.md")
+	changed := runGit(t, repo, "diff", "--no-renames", "--name-only", base, "HEAD")
+	assert.Contains(t, changed, oldPath+"/main.go")
+	assert.Contains(t, changed, "library/other/acme/cmd/acme-pp-cli/main.go")
+	assert.Contains(t, changed, "library/other/acme/cmd/acme-pp-mcp/main.go")
+	assert.Contains(t, changed, "library/other/acme/.manuscripts/run-1/research/brief.md")
+	assert.Contains(t, changed, "library/other/acme/workflow-verify-report.json")
 }
 
 func TestREADMEOutputContract(t *testing.T) {

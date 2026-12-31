@@ -866,8 +866,11 @@ after packaging must use this pre-package snapshot, not a fresh `ls`.
 ```bash
 # Read from the git tree, not the working dir: the sparse checkout only
 # materializes the target category, but a slug can collide in any category.
-PREEXISTING_MERGED_PATHS=$(git -C "$PUBLISH_REPO_DIR" ls-tree -r --name-only HEAD \
-  | sed -n 's#^\(library/[^/]*/<api-slug>\)/.*#\1#p' | sort -u || true)
+PREEXISTING_MERGED_PATHS=$(
+  set -o pipefail
+  git -C "$PUBLISH_REPO_DIR" ls-tree -r --name-only HEAD \
+    | sed -n 's#^\(library/[^/]*/<api-slug>\)/.*#\1#p' | sort -u
+) || exit 1
 PREEXISTING_MERGED_COLLISION=false
 if [ -n "$PREEXISTING_MERGED_PATHS" ]; then
   PREEXISTING_MERGED_COLLISION=true
@@ -877,7 +880,7 @@ if [ -n "$PREEXISTING_MERGED_PATHS" ]; then
     while IFS= read -r EXISTING_MERGED_PATH; do
       [ -n "$EXISTING_MERGED_PATH" ] || continue
       if [ "$EXISTING_MERGED_PATH" != "library/<category>/<api-slug>" ]; then
-        git -C "$PUBLISH_REPO_DIR" sparse-checkout add "$EXISTING_MERGED_PATH"
+        git -C "$PUBLISH_REPO_DIR" sparse-checkout add "$EXISTING_MERGED_PATH" || exit 1
       fi
     done <<EOF
 $PREEXISTING_MERGED_PATHS
@@ -973,7 +976,7 @@ done
 # Copy staged CLI into a same-category swap dir before deleting the current
 # public-library entry. This keeps a failed copy from leaving the publish repo
 # with the old CLI removed.
-cp -R "$STAGED_CLI_DIR/." "$PUBLISH_SWAP_DIR/"
+cp -R "$STAGED_CLI_DIR/." "$PUBLISH_SWAP_DIR/" || exit 1
 
 for LEDGER_FILE in CHANGELOG.md .printing-press-release.json dogfood-results.json workflow-verify-report.json; do
   if [ -f "$RELEASE_LEDGER_TMP/$LEDGER_FILE" ]; then
@@ -981,10 +984,18 @@ for LEDGER_FILE in CHANGELOG.md .printing-press-release.json dogfood-results.jso
   fi
 done
 
-# Remove existing version (handles category changes), then atomically install
-# the prepared replacement within the destination category.
-rm -rf "$PUBLISH_REPO_DIR/library"/*/"<api-slug>"
-mv "$PUBLISH_SWAP_DIR" "$DEST_CLI_DIR"
+# Remove only entries we can restore from HEAD if the user picks Alongside.
+while IFS= read -r EXISTING_MERGED_PATH; do
+  [ -n "$EXISTING_MERGED_PATH" ] || continue
+  rm -rf "$PUBLISH_REPO_DIR/$EXISTING_MERGED_PATH" || exit 1
+done <<EOF
+$PREEXISTING_MERGED_PATHS
+EOF
+if [ -e "$DEST_CLI_DIR" ] || [ -L "$DEST_CLI_DIR" ]; then
+  echo "Unexpected destination in managed clone: $DEST_CLI_DIR" >&2
+  exit 1
+fi
+mv "$PUBLISH_SWAP_DIR" "$DEST_CLI_DIR" || exit 1
 rm -rf "$RELEASE_LEDGER_TMP"
 trap - EXIT
 
@@ -1389,7 +1400,23 @@ cli-printing-press publish rename \
 
 Parse the JSON result. Verify `"success": true`. Note that `new_dir` should now be `$PUBLISH_REPO_DIR/library/<category>/$NEW_API_SLUG`.
 
-**5. Update all downstream references for Step 8:**
+5. Restore the original CLI before creating the branch.
+
+Step 6 removed every merged copy of the original slug. After the rename
+succeeds, restore those paths from the same commit Step 5 inspected. A
+collision with only an open PR has no merged paths to restore. Stop on any
+restore error. Only the renamed CLI belongs in the Alongside commit.
+
+```bash
+if [ -n "$PREEXISTING_MERGED_PATHS" ]; then
+  git -C "$PUBLISH_REPO_DIR" checkout HEAD --pathspec-from-file=- <<EOF || exit 1
+$PREEXISTING_MERGED_PATHS
+EOF
+  PREEXISTING_MERGED_PATHS=""
+fi
+```
+
+6. Use `$NEW_API_SLUG` for every `<api-slug>` in Step 8, including staging.
 
 - Branch name: `feat/$NEW_API_SLUG` (not the old slug)
 - PR title: `feat($NEW_API_SLUG): add $NEW_API_SLUG`
@@ -1531,34 +1558,27 @@ git checkout -B feat/<api-slug>
 ### Commit and push
 
 ```bash
-cd "$PUBLISH_REPO_DIR"
-git add -A library/
+cd "$PUBLISH_REPO_DIR" || exit 1
+git add -A library/ || exit 1
 # The staged package has already stripped local binaries and passed the
 # mandatory secret/PII scans, so it is the source of truth for this publish.
 # Force-add the whole CLI directory after the broad add: destination-repo or
 # package-local .gitignore rules such as `*-pp-cli`, `*-pp-mcp`,
 # `/.manuscripts/`, or report filenames must not silently suppress required
 # publish artifacts under cmd/, .manuscripts/, or metadata files.
-git add -f "library/<category>/<api-slug>/"
+git add -f "library/<category>/<api-slug>/" || exit 1
 
-# Pre-commit scope guard: only this CLI's replacement plus any pre-existing
-# merged paths for the same slug may be staged. This catches stale untracked
-# fragments from previous publish branches before they leak into the wrong PR.
-EXPECTED_STAGE_PREFIXES=$(printf '%s\n' "library/<category>/<api-slug>/" "$PREEXISTING_MERGED_PATHS" | sed '/^$/d; s#/*$#/#' | sort -u)
-UNEXPECTED_STAGED=$(git diff --cached --name-only | awk -v prefixes="$EXPECTED_STAGE_PREFIXES" '
-BEGIN {
-  n = split(prefixes, p, "\n")
-  while ((getline line) > 0) {
-    matched = 0
-    for (i = 1; i <= n; i++) {
-      if (p[i] != "" && (line == p[i] || index(line, p[i]) == 1)) {
-        matched = 1
-        break
-      }
-    }
-    if (!matched) print line
-  }
-}')
+# Exclude the target and any old locations of the same CLI on a category
+# change. Alongside cleared the old paths. Show both sides of a move so an
+# allowed destination cannot hide an out-of-scope deletion.
+STAGE_EXCLUDES=(":(exclude,literal)library/<category>/<api-slug>/")
+while IFS= read -r EXISTING_MERGED_PATH; do
+  [ -n "$EXISTING_MERGED_PATH" ] || continue
+  STAGE_EXCLUDES+=(":(exclude,literal)$EXISTING_MERGED_PATH/")
+done <<EOF
+$PREEXISTING_MERGED_PATHS
+EOF
+UNEXPECTED_STAGED=$(git diff --cached --no-renames --name-only -- "${STAGE_EXCLUDES[@]}") || exit 1
 if [ -n "$UNEXPECTED_STAGED" ]; then
   echo "ERROR: publish staged paths outside the expected CLI scope:" >&2
   printf '%s\n' "$UNEXPECTED_STAGED" | sed 's/^/- /' >&2
@@ -1900,7 +1920,7 @@ provide.
 - **Validation fails:** Show per-check results in Step 4, stop
 - **Repo unreachable:** Report clearly in Step 5
 - **Fork creation fails:** `gh repo fork` may fail if the user already has a fork with a different name, or if the org restricts forking. Report the error and suggest the user fork manually via the GitHub web UI.
-- **Collision check fails:** If `gh pr list` or `ls` commands fail (network, auth), warn but don't block — proceed as if no collision exists
+- Stop if Step 5 cannot read the merged paths or Alongside cannot restore them. If `gh pr list` fails, warn and continue with the merged paths from Step 5.
 - **Rename fails:** Show the error from `publish rename --json`. Offer to retry with a different qualifier or bail. If the publish repo is in a partial state, reset with `git checkout -- . && git clean -fd` before retrying
 - **Branch conflict (no existing PR):** Ask user in Step 8 (overwrite or timestamp)
 - **Push fails:** For fork users, ensure they're pushing to their fork (origin), not upstream. Report the error, suggest checking `gh auth status` and `git remote -v`
