@@ -190,6 +190,11 @@ func WriteToolsManifestWithDescription(dir string, parsed *spec.APISpec, manifes
 		return fmt.Errorf("parsed spec is nil")
 	}
 	parsed.ApplyLargeMCPSurfaceDefault()
+	overrides, err := mcpoverrides.LoadFromDirs(dir)
+	if err != nil {
+		return fmt.Errorf("loading mcp description overrides: %w", err)
+	}
+	parsed, _ = overrides.ApplyCopy(parsed)
 
 	endpoints := manifestEndpointRecords(parsed)
 	total, public := manifestToolCounts(endpoints)

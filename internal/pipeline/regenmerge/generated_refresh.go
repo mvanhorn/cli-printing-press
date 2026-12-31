@@ -9,17 +9,19 @@ import (
 )
 
 // generatedInputRefreshPaths are framework files that re-render from the
-// current spec or research on every print. Same-spec --force used to keep
-// a still-compiling older copy whenever value-drift fired, so a research-only
-// or learn-block edit never replaced which.go, tools.go, or learn_init.go.
-// Fresh wins while the generated marker is present; a markerless replacement
-// stays on the ordinary authored path.
+// current spec, research, or MCP description overrides on every print.
+// Same-spec --force used to keep a still-compiling older copy whenever
+// value-drift fired, so a research-only, learn-block, or override edit never
+// replaced which.go, tools.go, code_orch.go, or learn_init.go. Fresh wins
+// only while the existing file carries the generated marker; a markerless
+// replacement stays on the ordinary authored path.
 var generatedInputRefreshPaths = map[string]struct{}{
 	"internal/cli/which.go":           {},
 	"internal/cli/which_test.go":      {},
 	"internal/cli/learn_init.go":      {},
 	"internal/cli/learn_init_test.go": {},
 	"internal/mcp/tools.go":           {},
+	"internal/mcp/code_orch.go":       {},
 }
 
 func isGeneratedInputRefreshPath(rel string) bool {

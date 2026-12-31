@@ -24,6 +24,7 @@ import (
 	"github.com/mvanhorn/cli-printing-press/v4/internal/artifacts"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/browsersniff"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/mcpdesc"
+	"github.com/mvanhorn/cli-printing-press/v4/internal/mcpoverrides"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/naming"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/piiplaceholders"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/profiler"
@@ -189,7 +190,11 @@ type Generator struct {
 	htmlSyncStubSelected bool
 	learnStorePromoted   bool
 
-	mcpParamDescriptions *mcpdesc.ParamDescriptionCompactor
+	mcpParamDescriptions          *mcpdesc.ParamDescriptionCompactor
+	mcpDescriptionOverrides       mcpoverrides.Overrides
+	mcpDescriptionOverridesLoaded bool
+	mcpSpec                       *spec.APISpec
+	unmatchedMCPOverrideKeys      []string
 }
 
 func New(s *spec.APISpec, outputDir string) *Generator {
@@ -4363,6 +4368,9 @@ func (g *Generator) resolveCursorRequestParams() error {
 }
 
 func (g *Generator) Generate() error {
+	if err := g.loadMCPDescriptionOverrides(); err != nil {
+		return err
+	}
 	SanitizeCapturedResourceIDsForGenerate(g.Spec)
 	if err := g.resolveCursorRequestParams(); err != nil {
 		return err
@@ -4668,6 +4676,9 @@ func cobratreeWalkerTemplateFiles() map[string]string {
 // client) stay in renderOptionalSupportFiles so they don't get emitted
 // when the spec opts out.
 func (g *Generator) GenerateMCPSurface() error {
+	if err := g.loadMCPDescriptionOverrides(); err != nil {
+		return err
+	}
 	SanitizeCapturedResourceIDsForGenerate(g.Spec)
 	if err := g.resolveCursorRequestParams(); err != nil {
 		return err
@@ -6791,13 +6802,58 @@ func (g *Generator) renderInsightFiles(visionData visionRenderData) []string {
 	return renderedInsightConstructors
 }
 
+// loadMCPDescriptionOverrides loads mcp-descriptions.json from PreservedCLIDir
+// (the pre-force tree) first, then OutputDir (direct regen over an existing
+// tree). Loading before prepareOutput ensures malformed JSON aborts before any
+// generated files are written.
+func (g *Generator) loadMCPDescriptionOverrides() error {
+	overrides, err := mcpoverrides.LoadFromDirs(g.PreservedCLIDir, g.OutputDir)
+	if err != nil {
+		return fmt.Errorf("loading mcp description overrides: %w", err)
+	}
+	g.mcpDescriptionOverrides = overrides
+	g.mcpDescriptionOverridesLoaded = true
+	return nil
+}
+
+// MCPSpec returns the spec with mcp-descriptions.json overrides applied for
+// MCP surfaces (tools.go, code_orch.go, tools-manifest.json), or g.Spec when
+// no overrides apply.
+func (g *Generator) MCPSpec() *spec.APISpec {
+	if g == nil {
+		return nil
+	}
+	if g.mcpSpec != nil {
+		return g.mcpSpec
+	}
+	return g.Spec
+}
+
+// UnmatchedMCPOverrideKeys returns sorted keys from mcp-descriptions.json
+// that did not match any endpoint in the generated spec.
+func (g *Generator) UnmatchedMCPOverrideKeys() []string {
+	if g == nil || len(g.unmatchedMCPOverrideKeys) == 0 {
+		return nil
+	}
+	return append([]string(nil), g.unmatchedMCPOverrideKeys...)
+}
+
 func (g *Generator) renderMCPToolFiles(schema []TableDef) error {
+	if !g.mcpDescriptionOverridesLoaded {
+		if err := g.loadMCPDescriptionOverrides(); err != nil {
+			return err
+		}
+	}
+	mcpSpec, unmatched := g.mcpDescriptionOverrides.ApplyCopy(g.Spec)
+	g.mcpSpec = mcpSpec
+	g.unmatchedMCPOverrideKeys = unmatched
+
 	// Render MCP tools registration (needs VisionSet + store data + tool counts for annotations)
 	if g.VisionSet.MCP {
-		mcpTotal, mcpPublic := g.Spec.CountMCPTools()
+		mcpTotal, mcpPublic := mcpSpec.CountMCPTools()
 		domainCtx := g.buildDomainContext()
-		reservedIntentNames := reservedMCPToolNames(g.Spec, g.VisionSet, g.NovelFeatures)
-		recipeIntents := buildRecipeIntents(g.Spec.Name, g.Narrative, reservedIntentNames)
+		reservedIntentNames := reservedMCPToolNames(mcpSpec, g.VisionSet, g.NovelFeatures)
+		recipeIntents := buildRecipeIntents(mcpSpec.Name, g.Narrative, reservedIntentNames)
 		mcpData := struct {
 			*spec.APISpec
 			SyncableResources             []profiler.SyncableResource
@@ -6814,7 +6870,7 @@ func (g *Generator) renderMCPToolFiles(schema []TableDef) error {
 			PreserveMCPIntentFile         bool
 			SharesCLIStorePath            bool
 		}{
-			APISpec:                       g.Spec,
+			APISpec:                       mcpSpec,
 			SyncableResources:             g.profile.SyncableResources,
 			SearchableFields:              g.profile.SearchableFields,
 			Tables:                        schema,
@@ -6824,7 +6880,7 @@ func (g *Generator) renderMCPToolFiles(schema []TableDef) error {
 			NovelFeatures:                 g.NovelFeatures,
 			DomainContext:                 domainCtx,
 			RecipeIntents:                 recipeIntents,
-			HasMCPIntents:                 len(g.Spec.MCP.Intents) > 0 || len(recipeIntents) > 0 || g.PreserveMCPIntentRegistration,
+			HasMCPIntents:                 len(mcpSpec.MCP.Intents) > 0 || len(recipeIntents) > 0 || g.PreserveMCPIntentRegistration,
 			PreserveMCPIntentRegistration: g.PreserveMCPIntentRegistration,
 			PreserveMCPIntentFile:         g.PreserveMCPIntentFile,
 			SharesCLIStorePath:            g.hasDataLayer() || g.VisionSet.Store,

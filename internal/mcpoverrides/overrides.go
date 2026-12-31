@@ -1,13 +1,13 @@
 // Package mcpoverrides reads the per-CLI MCP description override file
 // (mcp-descriptions.json at the cli-dir root) and applies it to a parsed
-// spec before generation. The override file is the sanctioned path for
-// hand-authored MCP tool descriptions on typed endpoint tools: direct
-// edits to internal/mcp/tools.go and tools-manifest.json are wiped on
-// the next regen because both files carry the generator's DO-NOT-EDIT
+// spec before MCP surface generation. The override file is the sanctioned
+// path for hand-authored MCP tool descriptions on typed endpoint tools:
+// direct edits to internal/mcp/tools.go and tools-manifest.json are wiped
+// on the next regen because both files carry the generator's DO-NOT-EDIT
 // header. The override file is hand-editable and survives regeneration
-// because it lives outside the generator's emit set; mcp-sync calls
-// Apply on the parsed spec so both the manifest writer and the
-// mcp_tools.go template see the overridden descriptions.
+// because it lives outside the generator's emit set; both generate and
+// mcp-sync load and apply it so the manifest writer and MCP templates see
+// the overridden descriptions.
 package mcpoverrides
 
 import (
@@ -15,8 +15,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"sort"
 
 	"github.com/mvanhorn/cli-printing-press/v4/internal/naming"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/spec"
@@ -40,19 +42,50 @@ type Overrides struct {
 // have one and that's the expected steady state. Malformed JSON
 // returns a wrapped error so the caller can decide whether to abort.
 func Load(cliDir string) (Overrides, error) {
-	path := filepath.Join(cliDir, Filename)
+	o, _, err := loadFile(filepath.Join(cliDir, Filename))
+	return o, err
+}
+
+// LoadFromDirs returns the overrides from the first candidate directory
+// containing mcp-descriptions.json. Empty directory arguments are skipped
+// without modifying non-empty filesystem paths. Read or JSON parse errors
+// fail immediately instead of falling through.
+func LoadFromDirs(dirs ...string) (Overrides, error) {
+	seen := make(map[string]struct{}, len(dirs))
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		clean := filepath.Clean(dir)
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+
+		o, found, err := loadFile(filepath.Join(clean, Filename))
+		if err != nil {
+			return Overrides{}, err
+		}
+		if found {
+			return o, nil
+		}
+	}
+	return Overrides{}, nil
+}
+
+func loadFile(path string) (Overrides, bool, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return Overrides{}, nil
+			return Overrides{}, false, nil
 		}
-		return Overrides{}, fmt.Errorf("reading %s: %w", path, err)
+		return Overrides{}, true, fmt.Errorf("reading %s: %w", path, err)
 	}
 	var o Overrides
 	if err := json.Unmarshal(data, &o); err != nil {
-		return Overrides{}, fmt.Errorf("parsing %s: %w", path, err)
+		return Overrides{}, true, fmt.Errorf("parsing %s: %w", path, err)
 	}
-	return o, nil
+	return o, true, nil
 }
 
 // Apply mutates parsed.Resources in place: for each endpoint whose
@@ -61,8 +94,8 @@ func Load(cliDir string) (Overrides, error) {
 // the mcp_tools.go template read from the same parsed spec, so this
 // single in-place patch flows through to both surfaces.
 //
-// Returns the override keys that did not match any endpoint. A typo in
-// the override file (`tags_creat` instead of `tags_create`, or a stale
+// Returns the sorted override keys that did not match any endpoint. A typo
+// in the override file (`tags_creat` instead of `tags_create`, or a stale
 // key from before a spec rename) would otherwise silently no-op; the
 // caller should surface unmatched keys so the user can debug them.
 //
@@ -80,6 +113,7 @@ func (o Overrides) Apply(parsed *spec.APISpec) []string {
 			name := ToolName(rName, "", eName)
 			if override, ok := o.Descriptions[name]; ok {
 				endpoint.Description = override
+				endpoint.DescriptionSynthesized = false
 				resource.Endpoints[eName] = endpoint
 				matched[name] = true
 			}
@@ -89,6 +123,7 @@ func (o Overrides) Apply(parsed *spec.APISpec) []string {
 				name := ToolName(rName, subName, eName)
 				if override, ok := o.Descriptions[name]; ok {
 					endpoint.Description = override
+					endpoint.DescriptionSynthesized = false
 					sub.Endpoints[eName] = endpoint
 					matched[name] = true
 				}
@@ -103,7 +138,40 @@ func (o Overrides) Apply(parsed *spec.APISpec) []string {
 			unmatched = append(unmatched, name)
 		}
 	}
+	sort.Strings(unmatched)
 	return unmatched
+}
+
+// ApplyCopy returns a shallow copy of parsed whose Resources, SubResources,
+// and Endpoints maps are cloned and patched with o, leaving parsed intact.
+// This lets full CLI generation apply MCP-only description overrides without
+// altering Cobra command Shorts, README, or SKILL output.
+func (o Overrides) ApplyCopy(parsed *spec.APISpec) (*spec.APISpec, []string) {
+	if len(o.Descriptions) == 0 || parsed == nil {
+		return parsed, nil
+	}
+	cp := *parsed
+	if parsed.Resources != nil {
+		cp.Resources = make(map[string]spec.Resource, len(parsed.Resources))
+		for rName, resource := range parsed.Resources {
+			if resource.Endpoints != nil {
+				resource.Endpoints = maps.Clone(resource.Endpoints)
+			}
+			if resource.SubResources != nil {
+				subs := make(map[string]spec.Resource, len(resource.SubResources))
+				for subName, sub := range resource.SubResources {
+					if sub.Endpoints != nil {
+						sub.Endpoints = maps.Clone(sub.Endpoints)
+					}
+					subs[subName] = sub
+				}
+				resource.SubResources = subs
+			}
+			cp.Resources[rName] = resource
+		}
+	}
+	unmatched := o.Apply(&cp)
+	return &cp, unmatched
 }
 
 // ToolName composes the snake_case MCP tool name from a resource +
