@@ -16,10 +16,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -2296,17 +2298,28 @@ func (s *Store) upsertGenericResourceTx(tx *sql.Tx, resourceType, id string, dat
 		return err
 	}
 
-	ftsRowid := ftsRowID(resourceType, id)
-	// Use explicit rowid for FTS5 compatibility with modernc.org/sqlite.
-	// Standard DELETE WHERE column=? may not work on FTS5 virtual tables.
-	if _, err = tx.Exec(`DELETE FROM resources_fts WHERE rowid = ?`, ftsRowid); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: FTS index cleanup failed: %v\n", err)
+	// Replacing an identical row still appends trigram segments. Check the
+	// index itself so a replay also repairs missing or stale entries.
+	rowID := ftsRowID(resourceType, id)
+	content := searchableResourceContent(data)
+	var indexed bool
+	err = tx.QueryRow(
+		`SELECT EXISTS (
+		     SELECT 1 FROM "resources_fts"
+		     WHERE "rowid" = ? AND "id" = ? AND "resource_type" = ? AND "content" = ?
+		 )`,
+		rowID, id, resourceType, content,
+	).Scan(&indexed)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: FTS index lookup failed: %v\n", err)
+	} else if indexed {
+		return nil
 	}
 
 	if _, err = tx.Exec(
-		`INSERT INTO resources_fts (rowid, id, resource_type, content)
+		`INSERT OR REPLACE INTO "resources_fts" ("rowid", "id", "resource_type", "content")
 		 VALUES (?, ?, ?, ?)`,
-		ftsRowid, id, resourceType, searchableResourceContent(data),
+		rowID, id, resourceType, content,
 	); err != nil {
 		// FTS insert failure is non-fatal
 		fmt.Fprintf(os.Stderr, "warning: FTS index update failed: %v\n", err)
@@ -2654,8 +2667,9 @@ func searchableResourceContent(data json.RawMessage) string {
 func collectSearchableStrings(parts *[]string, key string, value any) {
 	switch v := value.(type) {
 	case map[string]any:
-		for childKey, child := range v {
-			collectSearchableStrings(parts, childKey, child)
+		// Keep the indexed text stable across map iterations and JSON key order.
+		for _, childKey := range slices.Sorted(maps.Keys(v)) {
+			collectSearchableStrings(parts, childKey, v[childKey])
 		}
 	case []any:
 		for _, child := range v {

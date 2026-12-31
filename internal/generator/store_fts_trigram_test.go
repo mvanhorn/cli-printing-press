@@ -1,11 +1,23 @@
 package generator
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestGenerateStoreTrigramFTS_BatchReplay(t *testing.T) {
+	t.Parallel()
+
+	_, outputDir := generateLearnStore(t, "fts-batch-replay", false)
+	src, err := os.ReadFile("testdata/store_fts_replay_test.go")
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(outputDir, "internal", "store", "fts_replay_test.go"), src, 0o644))
+	requireGeneratedCompiles(t, outputDir)
+	runGoCommandRequired(t, outputDir, "test", "./internal/store", "-run", "^TestGenericFTS", "-count=1")
+}
 
 func TestGenerateStoreTrigramFTS_EmitsTokenizerAndVersionPin(t *testing.T) {
 	t.Parallel()
