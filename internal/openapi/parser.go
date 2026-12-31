@@ -4654,7 +4654,7 @@ func mapParameters(pathItem *openapi3.PathItem, op *openapi3.Operation) ([]spec.
 			continue
 		}
 
-		schema := schemaRefValue(parameter.Schema)
+		schema := unwrapNullableParameterSchema(schemaRefValue(parameter.Schema))
 		// Skip parameters with names that can't be Go identifiers.
 		// A leading $ on a query name is an OData key ($top): keep the
 		// original as the wire name and the remainder as the flag when
@@ -5525,10 +5525,20 @@ func hasDirectObjectShape(schema *openapi3.Schema) bool {
 // Keep multiple non-null branches and object/array alternatives as unions so
 // polymorphic bodies retain --body-json / json_or_scalar.
 func singleScalarUnionBranch(schema *openapi3.Schema) *openapi3.Schema {
-	return singleScalarUnionBranchVisited(schema, map[*openapi3.Schema]struct{}{})
+	return singleUnionBranchVisited(schema, isNonNullScalarSchema, map[*openapi3.Schema]struct{}{})
 }
 
-func singleScalarUnionBranchVisited(schema *openapi3.Schema, visited map[*openapi3.Schema]struct{}) *openapi3.Schema {
+// Non-body parameters cannot pass an anyOf/oneOf wrapper to mapSchemaType, so
+// unwrap single nullable array unions while leaving scalar and multi-type unions
+// unchanged so existing string flag enum checks still apply.
+func unwrapNullableParameterSchema(schema *openapi3.Schema) *openapi3.Schema {
+	if unwrapped := singleUnionBranchVisited(schema, isNonNullArraySchema, map[*openapi3.Schema]struct{}{}); unwrapped != nil {
+		return unwrapped
+	}
+	return schema
+}
+
+func singleUnionBranchVisited(schema *openapi3.Schema, accept func(*openapi3.Schema) bool, visited map[*openapi3.Schema]struct{}) *openapi3.Schema {
 	if schema == nil || schemaDeclaresNonNullType(schema) {
 		return nil
 	}
@@ -5542,7 +5552,7 @@ func singleScalarUnionBranchVisited(schema *openapi3.Schema, visited map[*openap
 	visited[schema] = struct{}{}
 	defer delete(visited, schema)
 
-	var scalar *openapi3.Schema
+	var match *openapi3.Schema
 	for _, ref := range branches {
 		value := schemaRefValue(ref)
 		if value == nil {
@@ -5551,21 +5561,41 @@ func singleScalarUnionBranchVisited(schema *openapi3.Schema, visited map[*openap
 		if isNullSchema(value) {
 			continue
 		}
-		if nested := singleScalarUnionBranchVisited(value, visited); nested != nil {
+		if nested := singleUnionBranchVisited(value, accept, visited); nested != nil {
 			value = nested
 		}
-		if !isNonNullScalarSchema(value) {
+		if !accept(value) {
 			return nil
 		}
-		if scalar != nil {
+		if match != nil {
 			return nil
 		}
-		scalar = value
+		match = value
 	}
-	if scalar == nil {
+	if match == nil {
 		return nil
 	}
-	return overlayUnionScalar(schema, scalar)
+	return overlayUnionScalar(schema, match)
+}
+
+func isNonNullArraySchema(schema *openapi3.Schema) bool {
+	if schema == nil || schema.Type == nil || schema.Type.IsEmpty() {
+		return false
+	}
+	if len(schema.Properties) > 0 {
+		return false
+	}
+	sawArray := false
+	for _, typ := range schema.Type.Slice() {
+		if typ == openapi3.TypeNull {
+			continue
+		}
+		if typ != openapi3.TypeArray {
+			return false
+		}
+		sawArray = true
+	}
+	return sawArray
 }
 
 func scalarUnionBranches(schema *openapi3.Schema) openapi3.SchemaRefs {
