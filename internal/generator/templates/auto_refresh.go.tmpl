@@ -26,13 +26,11 @@ import (
 // Populated from generated syncable resource commands and any custom
 // command-path coverage declared in spec.Cache.Commands.
 var readCommandResources = map[string][]string{
-{{- range .SyncableResources}}
-{{- if not .SkipAutoRefresh}}
-	"{{$.Name}}-pp-cli {{.Name}}":        {"{{.Name}}"},
-	"{{$.Name}}-pp-cli {{.Name}} list":   {"{{.Name}}"},
-	"{{$.Name}}-pp-cli {{.Name}} get":    {"{{.Name}}"},
-	"{{$.Name}}-pp-cli {{.Name}} search": {"{{.Name}}"},
-{{- end}}
+{{- range .ResourceCommands}}
+	"{{$.Name}}-pp-cli {{.Name}}":        { {{- .ResourcesLiteral -}} },
+	"{{$.Name}}-pp-cli {{.Name}} list":   { {{- .ResourcesLiteral -}} },
+	"{{$.Name}}-pp-cli {{.Name}} get":    { {{- .ResourcesLiteral -}} },
+	"{{$.Name}}-pp-cli {{.Name}} search": { {{- .ResourcesLiteral -}} },
 {{- end}}
 {{- range .Cache.Commands}}
 	"{{$.Name}}-pp-cli {{.Name}}": {
