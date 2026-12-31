@@ -5,9 +5,10 @@
 // edits to internal/mcp/tools.go and tools-manifest.json are wiped on
 // the next regen because both files carry the generator's DO-NOT-EDIT
 // header. The override file is hand-editable and survives regeneration
-// because it lives outside the generator's emit set; mcp-sync calls
-// Apply on the parsed spec so both the manifest writer and the
-// mcp_tools.go template see the overridden descriptions.
+// because it lives outside the generator's emit set; generate and
+// mcp-sync call Apply so the manifest writer and mcp_tools.go template
+// see the overridden descriptions. Generate applies after CLI emission
+// so command help keeps the spec text.
 package mcpoverrides
 
 import (
@@ -53,6 +54,33 @@ func Load(cliDir string) (Overrides, error) {
 		return Overrides{}, fmt.Errorf("parsing %s: %w", path, err)
 	}
 	return o, nil
+}
+
+// LoadFromDirs reads mcp-descriptions.json from the first directory that
+// contains the file. A missing file in every directory is the empty
+// steady state; a present but unreadable or malformed file is an error.
+func LoadFromDirs(dirs ...string) (Overrides, error) {
+	seen := make(map[string]struct{}, len(dirs))
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		key := filepath.Clean(dir)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		path := filepath.Join(dir, Filename)
+		_, err := os.Stat(path)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return Overrides{}, fmt.Errorf("reading %s: %w", path, err)
+		}
+		return Load(dir)
+	}
+	return Overrides{}, nil
 }
 
 // Apply mutates parsed.Resources in place: for each endpoint whose
@@ -104,6 +132,63 @@ func (o Overrides) Apply(parsed *spec.APISpec) []string {
 		}
 	}
 	return unmatched
+}
+
+// descriptionSnapshotKey identifies one endpoint by its original spec names.
+// MCP tool names are not unique: foo.bar_baz and foo.bar.baz both become
+// foo_bar_baz, so restore cannot key off ToolName.
+type descriptionSnapshotKey struct {
+	resource string
+	sub      string
+	endpoint string
+}
+
+type DescriptionSnapshot map[descriptionSnapshotKey]string
+
+// SnapshotDescriptions copies endpoint descriptions keyed by the original
+// resource, sub-resource, and endpoint names. Generate uses this so Apply
+// can feed the MCP surface without leaving override text on the spec that
+// multi-spec generate later archives.
+func SnapshotDescriptions(parsed *spec.APISpec) DescriptionSnapshot {
+	if parsed == nil {
+		return nil
+	}
+	snap := make(DescriptionSnapshot)
+	for rName, resource := range parsed.Resources {
+		for eName, endpoint := range resource.Endpoints {
+			snap[descriptionSnapshotKey{resource: rName, endpoint: eName}] = endpoint.Description
+		}
+		for subName, sub := range resource.SubResources {
+			for eName, endpoint := range sub.Endpoints {
+				snap[descriptionSnapshotKey{resource: rName, sub: subName, endpoint: eName}] = endpoint.Description
+			}
+		}
+	}
+	return snap
+}
+
+func RestoreDescriptions(parsed *spec.APISpec, snap DescriptionSnapshot) {
+	if parsed == nil || len(snap) == 0 {
+		return
+	}
+	for rName, resource := range parsed.Resources {
+		for eName, endpoint := range resource.Endpoints {
+			if desc, ok := snap[descriptionSnapshotKey{resource: rName, endpoint: eName}]; ok {
+				endpoint.Description = desc
+				resource.Endpoints[eName] = endpoint
+			}
+		}
+		for subName, sub := range resource.SubResources {
+			for eName, endpoint := range sub.Endpoints {
+				if desc, ok := snap[descriptionSnapshotKey{resource: rName, sub: subName, endpoint: eName}]; ok {
+					endpoint.Description = desc
+					sub.Endpoints[eName] = endpoint
+				}
+			}
+			resource.SubResources[subName] = sub
+		}
+		parsed.Resources[rName] = resource
+	}
 }
 
 // ToolName composes the snake_case MCP tool name from a resource +

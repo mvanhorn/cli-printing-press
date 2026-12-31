@@ -48,6 +48,144 @@ func TestLoad_RoundtripsDescriptions(t *testing.T) {
 	}
 }
 
+func TestLoadFromDirs_PrefersFirstPresentFile(t *testing.T) {
+	first := t.TempDir()
+	second := t.TempDir()
+	if err := os.WriteFile(filepath.Join(second, Filename), []byte(`{"descriptions":{"tags_create":"from second"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	o, err := LoadFromDirs(first, second)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := o.Descriptions["tags_create"]; got != "from second" {
+		t.Errorf("tags_create = %q, want from second", got)
+	}
+
+	if err := os.WriteFile(filepath.Join(first, Filename), []byte(`{"descriptions":{"tags_create":"from first"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	o, err = LoadFromDirs(first, second)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := o.Descriptions["tags_create"]; got != "from first" {
+		t.Errorf("tags_create = %q, want from first", got)
+	}
+}
+
+func TestLoadFromDirs_MalformedJSONReturnsError(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, Filename), []byte("{not json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadFromDirs(t.TempDir(), dir); err == nil {
+		t.Fatal("expected error for malformed JSON")
+	}
+}
+
+func TestLoadFromDirs_AllAbsentReturnsEmpty(t *testing.T) {
+	o, err := LoadFromDirs("", t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatalf("expected nil error when file absent, got %v", err)
+	}
+	if len(o.Descriptions) != 0 {
+		t.Fatalf("expected empty Descriptions, got %v", o.Descriptions)
+	}
+}
+
+func TestLoadFromDirs_DoesNotTrimDirectoryNames(t *testing.T) {
+	root := t.TempDir()
+	plain := filepath.Join(root, "app")
+	spaced := filepath.Join(root, "app ")
+	if err := os.Mkdir(plain, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(spaced, 0o755); err != nil {
+		t.Skipf("filesystem rejected trailing-space directory: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(plain, Filename), []byte(`{"descriptions":{"tags_create":"from plain"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spaced, Filename), []byte(`{"descriptions":{"tags_create":"from spaced"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	o, err := LoadFromDirs(spaced, plain)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := o.Descriptions["tags_create"]; got != "from spaced" {
+		t.Errorf("tags_create = %q, want from spaced", got)
+	}
+}
+
+func TestRestoreDescriptions_UndoesApply(t *testing.T) {
+	parsed := &spec.APISpec{
+		Resources: map[string]spec.Resource{
+			"tags": {
+				Endpoints: map[string]spec.Endpoint{
+					"create": {Description: "Create a tag"},
+				},
+				SubResources: map[string]spec.Resource{
+					"items": {
+						Endpoints: map[string]spec.Endpoint{
+							"list": {Description: "List tag items"},
+						},
+					},
+				},
+			},
+		},
+	}
+	snap := SnapshotDescriptions(parsed)
+	o := Overrides{Descriptions: map[string]string{
+		"tags_create":     "Overridden create",
+		"tags_items_list": "Overridden list",
+	}}
+	o.Apply(parsed)
+	RestoreDescriptions(parsed, snap)
+	if got := parsed.Resources["tags"].Endpoints["create"].Description; got != "Create a tag" {
+		t.Errorf("create description = %q, want original", got)
+	}
+	if got := parsed.Resources["tags"].SubResources["items"].Endpoints["list"].Description; got != "List tag items" {
+		t.Errorf("list description = %q, want original", got)
+	}
+}
+
+func TestRestoreDescriptions_KeepsCollidingToolNamesDistinct(t *testing.T) {
+	if ToolName("foo", "", "bar_baz") != ToolName("foo", "bar", "baz") {
+		t.Fatalf("fixture tool names diverged: %q vs %q", ToolName("foo", "", "bar_baz"), ToolName("foo", "bar", "baz"))
+	}
+	parsed := &spec.APISpec{
+		Resources: map[string]spec.Resource{
+			"foo": {
+				Endpoints: map[string]spec.Endpoint{
+					"bar":     {Description: "Get bar"},
+					"bar_baz": {Description: "Top-level bar baz"},
+				},
+				SubResources: map[string]spec.Resource{
+					"bar": {
+						Endpoints: map[string]spec.Endpoint{
+							"baz": {Description: "Sub-resource baz"},
+						},
+					},
+				},
+			},
+		},
+	}
+	snap := SnapshotDescriptions(parsed)
+	o := Overrides{Descriptions: map[string]string{
+		"unrelated_tool": "does not match",
+	}}
+	o.Apply(parsed)
+	RestoreDescriptions(parsed, snap)
+	if got := parsed.Resources["foo"].Endpoints["bar_baz"].Description; got != "Top-level bar baz" {
+		t.Errorf("top-level bar_baz description = %q, want original", got)
+	}
+	if got := parsed.Resources["foo"].SubResources["bar"].Endpoints["baz"].Description; got != "Sub-resource baz" {
+		t.Errorf("sub-resource baz description = %q, want original", got)
+	}
+}
+
 func TestApply_TopLevelEndpoint(t *testing.T) {
 	parsed := &spec.APISpec{
 		Resources: map[string]spec.Resource{
