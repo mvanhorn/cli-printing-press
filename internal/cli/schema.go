@@ -135,6 +135,7 @@ const trafficAnalysisSchemaJSON = `{
         "size_class": {"type": "string"},
         "request_shape": {"$ref": "#/$defs/shape_summary"},
         "response_shape": {"$ref": "#/$defs/shape_summary"},
+        "observed_auth": {"type": "array", "items": {"type": "string"}},
         "evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence_ref"}}
       }
     },

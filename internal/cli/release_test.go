@@ -87,6 +87,7 @@ func TestInternalSkillMinimumBinaryVersions(t *testing.T) {
 	const phase5SkipWriterFloor = "4.35.4"
 	const polishRetryReceiptFloor = "4.36.3"
 	const baseDirDriftFloor = "4.36.3"
+	const appSniffFloor = "4.37.0"
 	paths := []struct {
 		frontmatter string
 		setup       string
@@ -125,6 +126,8 @@ func TestInternalSkillMinimumBinaryVersions(t *testing.T) {
 					"printing-press min-binary-version must cover read-only shipcheck verify after a valid phase5 acceptance marker (%s)", postAcceptanceShipcheckFloor)
 				assert.False(t, semver.Compare("v"+frontmatter[1], "v"+phase5SkipWriterFloor) < 0,
 					"printing-press min-binary-version must cover dogfood --write-skip (%s)", phase5SkipWriterFloor)
+				assert.False(t, semver.Compare("v"+frontmatter[1], "v"+appSniffFloor) < 0,
+					"printing-press min-binary-version must cover app-sniff (%s)", appSniffFloor)
 				assert.False(t, semver.Compare("v"+frontmatter[1], "v"+polishRetryReceiptFloor) < 0,
 					"printing-press min-binary-version must cover the polish retry handoff (%s)", polishRetryReceiptFloor)
 				assign := assignRe.FindStringSubmatch(string(setupData))

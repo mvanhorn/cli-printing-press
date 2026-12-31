@@ -103,7 +103,7 @@ func TestSkillSetupBlocksMatchWorkspaceContract(t *testing.T) {
 	}
 }
 
-const setupBinaryFloor = "4.36.3"
+const setupBinaryFloor = "4.37.0"
 
 func TestPrintingPressSetupContractRebuildsStaleRepoLocalBinary(t *testing.T) {
 	t.Parallel()
