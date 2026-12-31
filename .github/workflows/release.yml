@@ -88,11 +88,13 @@ jobs:
             extension=tar.gz
             if [ "$os" = windows ]; then extension=zip; fi
             for arch in amd64 arm64; do
-              expected="cli-printing-press_${os}_${arch}.${extension}"
-              if ! printf '%s\n' "$assets" | grep -Fxq "$expected"; then
-                echo "::error::Release $RELEASE_TAG is missing non-empty asset $expected"
-                exit 1
-              fi
+              for bin in cli-printing-press pp; do
+                expected="${bin}_${os}_${arch}.${extension}"
+                if ! printf '%s\n' "$assets" | grep -Fxq "$expected"; then
+                  echo "::error::Release $RELEASE_TAG is missing non-empty asset $expected"
+                  exit 1
+                fi
+              done
             done
           done
           printf '%s\n' "$assets" | grep -Fx checksums.txt
