@@ -1,12 +1,16 @@
 package generator
 
 import (
+	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/mvanhorn/cli-printing-press/v4/internal/naming"
@@ -16,8 +20,16 @@ import (
 
 func TestBinaryResponseHonorsDeliverAndDryRun(t *testing.T) {
 	payload := []byte("%PDF-1.7\nbinary fixture")
+	var hookMu sync.Mutex
+	var hookBody []byte
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.URL.Path == "/hook" && r.Method == http.MethodPost:
+			body, _ := io.ReadAll(r.Body)
+			hookMu.Lock()
+			hookBody = body
+			hookMu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
 		case r.URL.Path == "/reports/export" && r.Method == http.MethodGet:
 			w.Header().Set("Content-Type", "application/pdf")
 			_, _ = w.Write(payload)
@@ -128,6 +140,8 @@ func TestBinaryResponseHonorsDeliverAndDryRun(t *testing.T) {
 	require.Contains(t, endpointSrc, `handleBinaryResponseDelivery(cmd, flags, data)`)
 	require.NotContains(t, endpointSrc, `deliverSinkIsNonStdout`)
 	require.Contains(t, endpointSrc, `binary response cannot be rendered as structured output`)
+	require.Contains(t, endpointSrc, `return writeBinaryStdout(cmd.OutOrStdout(), data)`)
+	require.NotContains(t, endpointSrc, `cmd.OutOrStdout().Write(data)`)
 
 	audioSrc := readGeneratedFile(t, outputDir, "internal", "cli", "audio_create-speech.go")
 	require.Contains(t, audioSrc, `handleBinaryResponseDelivery(cmd, flags, data)`)
@@ -135,11 +149,14 @@ func TestBinaryResponseHonorsDeliverAndDryRun(t *testing.T) {
 
 	promotedSrc := readGeneratedFile(t, outputDir, "internal", "cli", "promoted_certificate.go")
 	require.Contains(t, promotedSrc, `handleBinaryResponseDelivery(cmd, flags, data)`)
+	require.Contains(t, promotedSrc, `return writeBinaryStdout(cmd.OutOrStdout(), data)`)
+	require.NotContains(t, promotedSrc, `cmd.OutOrStdout().Write(data)`)
 
 	deliverSrc := readGeneratedFile(t, outputDir, "internal", "cli", "deliver.go")
 	require.Contains(t, deliverSrc, `unwrapBinaryDeliverBody(body)`)
 	require.Contains(t, deliverSrc, `client.UnwrapBinaryResponse`)
 	require.NotContains(t, deliverSrc, `func deliverSinkIsNonStdout`)
+	require.Contains(t, deliverSrc, `func writeBinaryStdout(w io.Writer, data []byte) error`)
 	require.NotContains(t, deliverSrc, `if raw, _, ok := unwrapBinaryDeliverBody(body); ok {`)
 
 	clientSrc := readGeneratedFile(t, outputDir, "internal", "client", "client.go")
@@ -266,6 +283,43 @@ func TestBinaryResponseHonorsDeliverAndDryRun(t *testing.T) {
 		require.NotContains(t, string(got), `_pp_binary`)
 	})
 
+	redirected := map[string][]string{
+		"endpoint": {"reports", "export", "report-year"},
+		"post":     {"audio", "create-speech", "--input", "hello"},
+		"promoted": {"certificate"},
+	}
+	for name, args := range redirected {
+		t.Run(name+"-redirected-stdout-writes-raw-bytes", func(t *testing.T) {
+			stdout, err := runGeneratedCLIStdout(t, binaryPath, baseEnv, args...)
+			require.NoError(t, err)
+			require.Equal(t, payload, stdout)
+			require.NotContains(t, string(stdout), `_pp_binary`)
+		})
+	}
+
+	t.Run("webhook-deliver-keeps-envelope-and-stdout-gets-raw-bytes", func(t *testing.T) {
+		hookMu.Lock()
+		hookBody = nil
+		hookMu.Unlock()
+		stdout, err := runGeneratedCLIStdout(t, binaryPath, baseEnv, "reports", "export", "report-year", "--deliver", "webhook:"+server.URL+"/hook")
+		require.NoError(t, err)
+		require.Equal(t, payload, stdout)
+		hookMu.Lock()
+		captured := hookBody
+		hookMu.Unlock()
+		var envelope struct {
+			PPBinary bool   `json:"_pp_binary"`
+			Encoding string `json:"encoding"`
+			Data     string `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(captured, &envelope), string(captured))
+		require.True(t, envelope.PPBinary)
+		require.Equal(t, "base64", envelope.Encoding)
+		decoded, decodeErr := base64.StdEncoding.DecodeString(envelope.Data)
+		require.NoError(t, decodeErr)
+		require.Equal(t, payload, decoded)
+	})
+
 	t.Run("json-items-deliver-stays-json", func(t *testing.T) {
 		dest := filepath.Join(t.TempDir(), "items.json")
 		out, err := runGeneratedCLI(t, binaryPath, baseEnv, "items", "--json", "--deliver", "file:"+dest)
@@ -311,4 +365,18 @@ func firstJSONObject(out string) string {
 		i += next + 1
 	}
 	return out
+}
+
+// runGeneratedCLIStdout captures stdout alone, as a shell `> file` redirect does.
+func runGeneratedCLIStdout(t *testing.T, binaryPath string, env []string, args ...string) ([]byte, error) {
+	t.Helper()
+	cmd := exec.Command(binaryPath, args...)
+	cmd.Env = env
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		t.Logf("stderr: %s", stderr.String())
+	}
+	return out, err
 }
