@@ -41,7 +41,7 @@ Rules that code in this repository follows. Each rule names a defect class that 
 - **Happy-path work is bounded.** Migrations and renames process rows in batches. Budgets do not reset per argument. Hot paths do not sweep the whole cache.
 - **Errors keep their class.** A read error other than not-found is not treated as empty input. A configuration or transport error is not reported as an auth or session error. Exit codes match the documented failure.
 - **Credential getters do not rewrite provenance** that `Load()` established.
-- **A billed or paid mutation is never replayed after an ambiguous failure** unless it is marked replay-safe or carries an idempotency key. Per-request deadlines are set on a copy of the client, never on the shared one.
+- **A write or mutation is never replayed after an ambiguous transport or 5xx failure** unless it is explicitly marked replay-safe; HTTP method conventions (`PUT`/`DELETE`) and caller-supplied idempotency keys do not establish provider-side deduplication, and bounded `429` rate-limit recovery stays on a separate predicate. Per-request deadlines are set on a copy of the client, never on the shared one.
 - **A successful non-GET request evicts cached responses** on final success only, not on dry-run.
 - **Response transforms run before item extraction on every path** (direct, flat sync, dependent sync), and the profiler's envelope heuristics match the sync extraction.
 - **Upstream 4xx responses become exit 0 only behind an explicit opt-in flag.**

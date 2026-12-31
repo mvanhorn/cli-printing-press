@@ -1669,13 +1669,16 @@ ambiguous failure (a transport error or a 5xx, where the server may already
 have accepted the request). `true` lets the client retry it with backoff.
 `false` forbids replay, even for verbs that are normally retried.
 
-Without this extension, POST and PATCH never replay unless the request
-carries an `Idempotency-Key`. One default is inferred: an endpoint whose body
-is a file (a multipart binary part or an opaque raw body) and whose path has
-an `upload`/`uploads` segment is treated as replay-safe, because a free
-upload can be repeated and each attempt yields an independent object. File
-uploads also get a per-attempt deadline of `--timeout` plus
-size / 128 KiB/s.
+Without this extension, mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`)
+never replay after an ambiguous transport or 5xx failure — even when an
+`Idempotency-Key` is configured, because HTTP method conventions and
+caller-supplied keys do not establish provider-side deduplication. Bounded
+`429` rate-limit rejection recovery remains separate. One default is inferred:
+an endpoint whose body is a file (a multipart binary part or an opaque raw
+body) and whose path has an `upload`/`uploads` segment is treated as
+replay-safe, because a free upload can be repeated and each attempt yields an
+independent object. File uploads also get a per-attempt deadline of
+`--timeout` plus size / 128 KiB/s.
 
 Parsed field: `Endpoint.ReplaySafe`
 
