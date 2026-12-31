@@ -24,7 +24,12 @@ func TestGeneratedClientRetrySafety(t *testing.T) {
 	require.Contains(t, clientSrc, "func (c *Client) bindOperationDeadline(ctx context.Context) (context.Context, context.CancelFunc)")
 	require.Contains(t, clientSrc, "timed out waiting %s for rate-limit budget to refill")
 	require.Contains(t, clientSrc, "const maxRateLimitRefills = 1")
-	require.Contains(t, clientSrc, "if canRetryAmbiguousFailure && maxRetries > 0 && attempt >= maxRetries && rateLimitRefills < maxRateLimitRefills {")
+	require.Contains(t, clientSrc, "canRetryAmbiguousFailure := readOnlyIntent || (!mutationIntent && (method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions))")
+	require.Contains(t, clientSrc, "httpClient = clientWithoutAmbiguousTransportReplay(httpClient)")
+	require.Contains(t, clientSrc, "canRetryRejectedRequest := readOnlyIntent || (!mutationIntent && platform.CanRetryRequest(method, requestIdempotencyKey(c.Config, headerOverrides)))")
+	require.Contains(t, clientSrc, "if canRetryRejectedRequest && maxRetries > 0 && attempt >= maxRetries && rateLimitRefills < maxRateLimitRefills {")
+	require.NotContains(t, clientSrc, "canRetryAmbiguousFailure = true")
+	require.NotContains(t, clientSrc, "canRetryAmbiguousFailure = requestIdempotencyKey")
 	require.Contains(t, clientSrc, "if err := c.limiter.Wait(opCtx); err != nil {")
 	require.NotContains(t, clientSrc, "c.limiter.Wait()")
 	refillStart := strings.Index(clientSrc, "func (c *Client) waitForRateLimitRefill(ctx context.Context, wait time.Duration) error")
@@ -44,8 +49,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -71,6 +78,9 @@ func retryResponse(req *http.Request, status int) *http.Response {
 
 func newRetrySafetyClient(t *testing.T, transport http.RoundTripper) *Client {
 	t.Helper()
+	t.Setenv("PRINTING_PRESS_VERIFY", "")
+	t.Setenv("PRINTING_PRESS_VERIFY_LIVE_HTTP", "")
+	t.Setenv("PRINTING_PRESS_DOGFOOD", "")
 	c := New(&config.Config{
 		BaseURL: "https://api.example.invalid",
 		Path:    filepath.Join(t.TempDir(), "config.toml"),
@@ -81,17 +91,17 @@ func newRetrySafetyClient(t *testing.T, transport http.RoundTripper) *Client {
 }
 
 func TestRetrySafety_MutatingMethodsDoNotRetryServerError(t *testing.T) {
-	for _, method := range []string{http.MethodPost, http.MethodPatch} {
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
 		t.Run(method, func(t *testing.T) {
 			var calls int
 			c := newRetrySafetyClient(t, retryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 				calls++
-				return retryResponse(req, http.StatusInternalServerError), nil
+				return retryResponse(req, http.StatusServiceUnavailable), nil
 			}))
 
 			_, status, err := c.do(context.Background(), method, "/items", nil, map[string]string{"name": "one"}, nil)
-			if err == nil || status != http.StatusInternalServerError {
-				t.Fatalf("do(%s) = status %d, error %v; want HTTP 500 error", method, status, err)
+			if err == nil || status != http.StatusServiceUnavailable {
+				t.Fatalf("do(%s) = status %d, error %v; want HTTP 503 error", method, status, err)
 			}
 			if calls != 1 {
 				t.Fatalf("%s calls = %d, want 1", method, calls)
@@ -100,14 +110,242 @@ func TestRetrySafety_MutatingMethodsDoNotRetryServerError(t *testing.T) {
 	}
 }
 
+func TestRetrySafety_POSTWithIdempotencyKeyDoesNotRetryServerError(t *testing.T) {
+	var calls int
+	c := newRetrySafetyClient(t, retryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		return retryResponse(req, http.StatusServiceUnavailable), nil
+	}))
+	c.Config.Headers = map[string]string{"Idempotency-Key": "synthetic-operation"}
+
+	_, status, err := c.Post(context.Background(), "/items", map[string]string{"name": "one"})
+	if err == nil || status != http.StatusServiceUnavailable {
+		t.Fatalf("Post() = status %d, error %v; want HTTP 503 error", status, err)
+	}
+	if calls != 1 {
+		t.Fatalf("POST with idempotency key calls = %d, want 1", calls)
+	}
+}
+
+func TestRetrySafety_PATCHWithIdempotencyKeyDoesNotRetryServerError(t *testing.T) {
+	var calls int
+	c := newRetrySafetyClient(t, retryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		return retryResponse(req, http.StatusServiceUnavailable), nil
+	}))
+	c.Config.Headers = map[string]string{"Idempotency-Key": "synthetic-operation"}
+
+	_, status, err := c.do(context.Background(), http.MethodPatch, "/items", nil, map[string]string{"name": "one"}, nil)
+	if err == nil || status != http.StatusServiceUnavailable {
+		t.Fatalf("PATCH = status %d, error %v; want HTTP 503 error", status, err)
+	}
+	if calls != 1 {
+		t.Fatalf("PATCH with idempotency key calls = %d, want 1", calls)
+	}
+}
+
+func TestRetrySafety_ReplaySafeTrueDoesNotRetryPOSTServerError(t *testing.T) {
+	var calls int
+	c := newRetrySafetyClient(t, retryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		return retryResponse(req, http.StatusServiceUnavailable), nil
+	}))
+
+	_, status, err := c.do(context.Background(), http.MethodPost, "/items", nil, map[string]string{"name": "one"}, map[string]string{ReplaySafeHeader: "true"})
+	if err == nil || status != http.StatusServiceUnavailable {
+		t.Fatalf("POST replay-safe=true = status %d, error %v; want HTTP 503 error", status, err)
+	}
+	if calls != 1 {
+		t.Fatalf("POST replay-safe=true calls = %d, want 1", calls)
+	}
+}
+
+func TestRetrySafety_ReplaySafeFalseBlocksGETServerError(t *testing.T) {
+	var calls int
+	c := newRetrySafetyClient(t, retryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		return retryResponse(req, http.StatusServiceUnavailable), nil
+	}))
+
+	_, status, err := c.do(context.Background(), http.MethodGet, "/items", nil, nil, map[string]string{ReplaySafeHeader: "false"})
+	if err == nil || status != http.StatusServiceUnavailable {
+		t.Fatalf("GET replay-safe=false = status %d, error %v; want HTTP 503 error", status, err)
+	}
+	if calls != 1 {
+		t.Fatalf("GET replay-safe=false calls = %d, want 1", calls)
+	}
+}
+
+func TestRetrySafety_KeyedPOSTNotResentOnReusedConnection(t *testing.T) {
+	t.Setenv("PRINTING_PRESS_VERIFY", "")
+	t.Setenv("PRINTING_PRESS_VERIFY_LIVE_HTTP", "")
+	t.Setenv("PRINTING_PRESS_DOGFOOD", "")
+	var mu sync.Mutex
+	posts := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/warm" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(` + "`{}`" + `))
+			return
+		}
+		mu.Lock()
+		posts++
+		mu.Unlock()
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Errorf("response writer cannot hijack")
+			return
+		}
+		conn, _, err := hj.Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		_ = conn.Close()
+	}))
+	defer srv.Close()
+
+	c := New(&config.Config{
+		BaseURL: srv.URL,
+		Path:    filepath.Join(t.TempDir(), "config.toml"),
+		Headers: map[string]string{"Idempotency-Key": "synthetic-operation"},
+	}, 2*time.Second, 0)
+	c.NoCache = true
+	c.HTTPClient = srv.Client()
+
+	if _, _, err := c.do(context.Background(), http.MethodGet, "/warm", nil, nil, nil); err != nil {
+		t.Fatalf("warm GET: %v", err)
+	}
+	if _, _, err := c.do(context.Background(), http.MethodPost, "/write", nil, map[string]string{"name": "one"}, nil); err == nil {
+		t.Fatal("POST = nil error; want transport failure after the server closed the connection")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if posts != 1 {
+		t.Fatalf("keyed POST calls = %d, want 1", posts)
+	}
+}
+
+func TestRetrySafety_GETOptOutNotResentOnReusedConnection(t *testing.T) {
+	t.Setenv("PRINTING_PRESS_VERIFY", "")
+	t.Setenv("PRINTING_PRESS_VERIFY_LIVE_HTTP", "")
+	t.Setenv("PRINTING_PRESS_DOGFOOD", "")
+	var mu sync.Mutex
+	reads := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/warm" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(` + "`{}`" + `))
+			return
+		}
+		mu.Lock()
+		reads++
+		mu.Unlock()
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Errorf("response writer cannot hijack")
+			return
+		}
+		conn, _, err := hj.Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		_ = conn.Close()
+	}))
+	defer srv.Close()
+
+	c := New(&config.Config{
+		BaseURL: srv.URL,
+		Path:    filepath.Join(t.TempDir(), "config.toml"),
+	}, 2*time.Second, 0)
+	c.NoCache = true
+	c.HTTPClient = srv.Client()
+
+	if _, _, err := c.do(context.Background(), http.MethodGet, "/warm", nil, nil, nil); err != nil {
+		t.Fatalf("warm GET: %v", err)
+	}
+	if _, _, err := c.do(context.Background(), http.MethodGet, "/items", nil, nil, map[string]string{ReplaySafeHeader: "false"}); err == nil {
+		t.Fatal("GET replay-safe=false = nil error; want transport failure")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if reads != 1 {
+		t.Fatalf("GET replay-safe=false calls = %d, want 1", reads)
+	}
+}
+
+func TestRetrySafety_BodylessKeyedPOSTKeepsLengthAndIsSentOnce(t *testing.T) {
+	t.Setenv("PRINTING_PRESS_VERIFY", "")
+	t.Setenv("PRINTING_PRESS_VERIFY_LIVE_HTTP", "")
+	t.Setenv("PRINTING_PRESS_DOGFOOD", "")
+	var mu sync.Mutex
+	posts := 0
+	var contentLength int64
+	var transferEncoding []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/warm" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(` + "`{}`" + `))
+			return
+		}
+		mu.Lock()
+		posts++
+		contentLength = r.ContentLength
+		transferEncoding = append([]string(nil), r.TransferEncoding...)
+		mu.Unlock()
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Errorf("response writer cannot hijack")
+			return
+		}
+		conn, _, err := hj.Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		_ = conn.Close()
+	}))
+	defer srv.Close()
+
+	c := New(&config.Config{
+		BaseURL: srv.URL,
+		Path:    filepath.Join(t.TempDir(), "config.toml"),
+		Headers: map[string]string{"Idempotency-Key": "synthetic-operation"},
+	}, 2*time.Second, 0)
+	c.NoCache = true
+	c.HTTPClient = srv.Client()
+
+	if _, _, err := c.do(context.Background(), http.MethodGet, "/warm", nil, nil, nil); err != nil {
+		t.Fatalf("warm GET: %v", err)
+	}
+	if _, _, err := c.do(context.Background(), http.MethodPost, "/write", nil, nil, nil); err == nil {
+		t.Fatal("bodyless POST = nil error; want transport failure after the server closed the connection")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if posts != 1 {
+		t.Fatalf("bodyless keyed POST calls = %d, want 1", posts)
+	}
+	if contentLength != 0 {
+		t.Fatalf("bodyless POST ContentLength = %d, want 0", contentLength)
+	}
+	if len(transferEncoding) != 0 {
+		t.Fatalf("bodyless POST TransferEncoding = %v, want none", transferEncoding)
+	}
+}
+
 func TestRetrySafety_SafeMethodsRetryServerError(t *testing.T) {
-	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodPut, http.MethodDelete} {
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions} {
 		t.Run(method, func(t *testing.T) {
 			var calls int
 			c := newRetrySafetyClient(t, retryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 				calls++
 				if calls == 1 {
-					return retryResponse(req, http.StatusBadGateway), nil
+					return retryResponse(req, http.StatusServiceUnavailable), nil
 				}
 				return retryResponse(req, http.StatusOK), nil
 			}))
@@ -177,8 +415,25 @@ func TestRetrySafety_POSTRetriesRateLimitWithIdempotencyKey(t *testing.T) {
 	}
 }
 
+func TestRetrySafety_PUTRetriesRateLimit(t *testing.T) {
+	var calls int
+	c := newRetrySafetyClient(t, retryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if calls == 1 {
+			resp := retryResponse(req, http.StatusTooManyRequests)
+			resp.Header.Set("Retry-After", "0")
+			return resp, nil
+		}
+		return retryResponse(req, http.StatusOK), nil
+	}))
+	_, status, err := c.do(context.Background(), http.MethodPut, "/items", nil, map[string]string{"name": "one"}, nil)
+	if err != nil || status != http.StatusOK || calls != 2 {
+		t.Fatalf("PUT 429 = calls %d status %d error %v; want two calls and HTTP 200", calls, status, err)
+	}
+}
+
 func TestRetrySafety_TransportErrorsRespectMethodSafety(t *testing.T) {
-	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodPut, http.MethodDelete} {
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions} {
 		t.Run(method+" retries with backoff", func(t *testing.T) {
 			var calls int
 			c := newRetrySafetyClient(t, retryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -203,7 +458,7 @@ func TestRetrySafety_TransportErrorsRespectMethodSafety(t *testing.T) {
 		})
 	}
 
-	for _, method := range []string{http.MethodPost, http.MethodPatch} {
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
 		t.Run(method+" does not retry", func(t *testing.T) {
 			var calls int
 			c := newRetrySafetyClient(t, retryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -220,6 +475,23 @@ func TestRetrySafety_TransportErrorsRespectMethodSafety(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("POST with idempotency key does not retry", func(t *testing.T) {
+		var calls int
+		c := newRetrySafetyClient(t, retryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			calls++
+			return nil, errors.New("connection reset")
+		}))
+		c.Config.Headers = map[string]string{"Idempotency-Key": "synthetic-operation"}
+
+		_, _, err := c.Post(context.Background(), "/items", map[string]string{"name": "one"})
+		if err == nil {
+			t.Fatal("Post() error = nil, want transport error")
+		}
+		if calls != 1 {
+			t.Fatalf("POST with idempotency key calls = %d, want 1", calls)
+		}
+	})
 }
 
 func TestRetrySafety_DNSFailureClassification(t *testing.T) {
@@ -618,8 +890,6 @@ func TestRetrySafety_CancelDuringRefillIsNotRateLimited(t *testing.T) {
 }
 
 func TestRetrySafety_VerifyDoesNotRefillPersistent429(t *testing.T) {
-	t.Setenv("PRINTING_PRESS_VERIFY", "1")
-	t.Setenv("PRINTING_PRESS_VERIFY_LIVE_HTTP", "")
 	var calls int
 	c := newRetrySafetyClient(t, retryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 		calls++
@@ -627,6 +897,8 @@ func TestRetrySafety_VerifyDoesNotRefillPersistent429(t *testing.T) {
 		resp.Header.Set("Retry-After", "0")
 		return resp, nil
 	}))
+	t.Setenv("PRINTING_PRESS_VERIFY", "1")
+	t.Setenv("PRINTING_PRESS_VERIFY_LIVE_HTTP", "")
 
 	started := time.Now()
 	_, err := c.Get(context.Background(), "/items", nil)
@@ -673,8 +945,117 @@ func TestRetrySafety_LimiterWaitHonorsTimeout(t *testing.T) {
 }
 `
 	require.NoError(t, os.WriteFile(filepath.Join(outputDir, "internal", "client", "retry_safety_test.go"), []byte(runtimeTest), 0o644))
-
+	requireGeneratedCompiles(t, outputDir)
 	runGoCommand(t, outputDir, "test", "./internal/client", "-run", "^TestRetrySafety_", "-count=1")
+}
+
+func TestGeneratedGETReplaySafeFalseEmitsMarker(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := minimalSpec("get-replay-opt-out")
+	list := apiSpec.Resources["items"].Endpoints["list"]
+	list.ReplaySafe = new(false)
+	apiSpec.Resources["items"].Endpoints["list"] = list
+
+	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
+	require.NoError(t, New(apiSpec, outputDir).Generate())
+
+	commandSrc := readGeneratedCLIFileContaining(t, outputDir, `"pp:path": "/items"`)
+	require.Contains(t, commandSrc, `"X-Printing-Press-Replay-Safe": "false"`)
+	mcpSrc := readGeneratedFile(t, outputDir, "internal", "mcp", "tools.go")
+	require.Contains(t, mcpSrc, `client.ReplaySafeHeader: "false"`)
+	requireGeneratedCompiles(t, outputDir)
+}
+
+func TestGeneratedBrowserBodylessWriteDoesNotReplayOnHTTP1(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := minimalSpec("browser-bodyless-write")
+	apiSpec.SpecSource = "community"
+	apiSpec.Auth = spec.AuthConfig{Type: "none"}
+	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
+	require.NoError(t, New(apiSpec, outputDir).Generate())
+
+	clientTest := `package client
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"browser-bodyless-write-pp-cli/internal/config"
+)
+
+func TestBrowserBodylessKeyedPOSTSentOnce(t *testing.T) {
+	t.Setenv("PRINTING_PRESS_VERIFY", "")
+	t.Setenv("PRINTING_PRESS_VERIFY_LIVE_HTTP", "")
+	t.Setenv("PRINTING_PRESS_DOGFOOD", "")
+	var mu sync.Mutex
+	posts := 0
+	var contentLength int64
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 1 {
+			t.Errorf("request proto = %d, want 1", r.ProtoMajor)
+		}
+		if r.URL.Path == "/warm" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		mu.Lock()
+		posts++
+		contentLength = r.ContentLength
+		mu.Unlock()
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Errorf("response writer cannot hijack")
+			return
+		}
+		conn, _, err := hj.Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		_ = conn.Close()
+	}))
+	srv.EnableHTTP2 = false
+	srv.StartTLS()
+	defer srv.Close()
+
+	c := New(&config.Config{
+		BaseURL: srv.URL,
+		Path:    filepath.Join(t.TempDir(), "config.toml"),
+		Headers: map[string]string{"Idempotency-Key": "synthetic-operation"},
+	}, 5*time.Second, 0)
+	c.NoCache = true
+	httpClient, err := newHTTPClient(5*time.Second, nil, tlsSettings{Insecure: true})
+	if err != nil {
+		t.Fatalf("newHTTPClient: %v", err)
+	}
+	c.HTTPClient = httpClient
+
+	if _, _, err := c.do(context.Background(), http.MethodGet, "/warm", nil, nil, nil); err != nil {
+		t.Fatalf("warm GET: %v", err)
+	}
+	if _, _, err := c.do(context.Background(), http.MethodPost, "/write", nil, nil, nil); err == nil {
+		t.Fatal("bodyless POST = nil error; want transport failure")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if posts != 1 {
+		t.Fatalf("browser bodyless keyed POST calls = %d, want 1", posts)
+	}
+	if contentLength != 0 {
+		t.Fatalf("browser bodyless POST ContentLength = %d, want 0", contentLength)
+	}
+}
+`
+	require.NoError(t, os.WriteFile(filepath.Join(outputDir, "internal", "client", "browser_bodyless_write_test.go"), []byte(clientTest), 0o644))
+	requireGeneratedCompiles(t, outputDir)
+	runGoCommand(t, outputDir, "test", "./internal/client", "-run", "TestBrowserBodylessKeyedPOSTSentOnce", "-count=1")
 }
 
 func TestGeneratedReadOnlyPutPatchDispatchUsesQueryHelpers(t *testing.T) {
@@ -836,6 +1217,9 @@ func sessionRetryResponse(req *http.Request, status int, body string) *http.Resp
 
 func newSessionRetrySafetyClient(t *testing.T, transport http.RoundTripper) (*Client, *int) {
 	t.Helper()
+	t.Setenv("PRINTING_PRESS_VERIFY", "")
+	t.Setenv("PRINTING_PRESS_VERIFY_LIVE_HTTP", "")
+	t.Setenv("PRINTING_PRESS_DOGFOOD", "")
 	c := New(&config.Config{
 		BaseURL: "https://api.example.invalid",
 		Path:    filepath.Join(t.TempDir(), "config.toml"),

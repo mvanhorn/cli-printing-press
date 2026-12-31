@@ -170,6 +170,8 @@ func TestEndpointReplaySafeClassification(t *testing.T) {
 	optedOut.ReplaySafe = new(false)
 	optedIn := jsonSubmit
 	optedIn.ReplaySafe = new(true)
+	getOptOut := uploaderRead
+	getOptOut.ReplaySafe = new(false)
 
 	cases := map[string]struct {
 		endpoint spec.Endpoint
@@ -182,6 +184,7 @@ func TestEndpointReplaySafeClassification(t *testing.T) {
 		"GET keeps default":                   {uploaderRead, ""},
 		"explicit opt-out wins over upload":   {optedOut, "false"},
 		"explicit opt-in wins for JSON POSTs": {optedIn, "true"},
+		"explicit GET opt-out is emitted":     {getOptOut, "false"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -240,7 +243,8 @@ func TestParserReadsReplaySafeExtension(t *testing.T) {
 
 // TestGeneratedPaidSubmitUploadRetryAndRecovery compiles a printed CLI and
 // exercises the emitted client and command behavior against httptest:
-// paid submits never replay, uploads retry with a size-scaled deadline,
+// paid submits and uploads never replay after an ambiguous failure,
+// uploads keep a size-scaled deadline,
 // a submitted job whose wait fails exits 8 with the job ID and recovery
 // command, and body/query scalars keep their declared JSON types.
 func TestGeneratedPaidSubmitUploadRetryAndRecovery(t *testing.T) {
@@ -330,6 +334,9 @@ func paidResponse(req *http.Request, status int) *http.Response {
 
 func newPaidClient(t *testing.T, transport http.RoundTripper) *Client {
 	t.Helper()
+	t.Setenv("PRINTING_PRESS_VERIFY", "")
+	t.Setenv("PRINTING_PRESS_VERIFY_LIVE_HTTP", "")
+	t.Setenv("PRINTING_PRESS_DOGFOOD", "")
 	c := New(&config.Config{BaseURL: "https://api.example.invalid", Path: filepath.Join(t.TempDir(), "config.toml")}, time.Second, 0)
 	c.NoCache = true
 	c.HTTPClient = &http.Client{Transport: transport, Timeout: 5 * time.Second}
@@ -381,7 +388,7 @@ func TestPaid_ReplaySafeFalseWinsOverReadIntent(t *testing.T) {
 	}
 }
 
-func TestPaid_UploadRetriesTransientFailures(t *testing.T) {
+func TestPaid_UploadDoesNotReplayAfterAmbiguousFailure(t *testing.T) {
 	dir := t.TempDir()
 	file := filepath.Join(dir, "in.png")
 	if err := os.WriteFile(file, []byte("png-bytes"), 0o600); err != nil {
@@ -389,29 +396,20 @@ func TestPaid_UploadRetriesTransientFailures(t *testing.T) {
 	}
 	for name, fail := range map[string]func(*http.Request) (*http.Response, error){
 		"socket stall": func(*http.Request) (*http.Response, error) { return nil, errors.New("read tcp: read: operation timed out") },
-		"server error": func(req *http.Request) (*http.Response, error) { return paidResponse(req, http.StatusBadGateway), nil },
+		"server error": func(req *http.Request) (*http.Response, error) { return paidResponse(req, http.StatusServiceUnavailable), nil },
 	} {
 		t.Run(name, func(t *testing.T) {
 			calls := 0
-			var bodies []string
 			c := newPaidClient(t, paidRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 				calls++
 				if req.Header.Get(ReplaySafeHeader) != "" {
 					t.Errorf("internal %s header leaked onto the wire", ReplaySafeHeader)
 				}
-				b, _ := io.ReadAll(req.Body)
-				bodies = append(bodies, string(b))
-				if calls == 1 {
-					return fail(req)
-				}
-				return paidResponse(req, http.StatusOK), nil
+				return fail(req)
 			}))
-			_, status, err := c.PostMultipartWithParamsAndHeaders(context.Background(), "/media/upload", nil, nil, map[string]string{"file": file}, map[string]string{ReplaySafeHeader: "true"})
-			if err != nil || status != http.StatusOK || calls != 2 {
-				t.Fatalf("upload = calls %d status %d err %v; want retry then 200", calls, status, err)
-			}
-			if !strings.Contains(bodies[1], "png-bytes") {
-				t.Fatalf("retried upload body lost the file: %q", bodies[1])
+			_, _, err := c.PostMultipartWithParamsAndHeaders(context.Background(), "/media/upload", nil, nil, map[string]string{"file": file}, map[string]string{ReplaySafeHeader: "true"})
+			if err == nil || calls != 1 {
+				t.Fatalf("upload = calls %d err %v; want one failed attempt", calls, err)
 			}
 		})
 	}
@@ -449,6 +447,9 @@ func TestPaid_UploadDeadlineScalesWithSize(t *testing.T) {
 		_, _ = w.Write([]byte(` + "`{\"ok\":true}`" + `))
 	}))
 	defer slow.Close()
+	t.Setenv("PRINTING_PRESS_VERIFY", "")
+	t.Setenv("PRINTING_PRESS_VERIFY_LIVE_HTTP", "")
+	t.Setenv("PRINTING_PRESS_DOGFOOD", "")
 	c := New(&config.Config{BaseURL: slow.URL, Path: filepath.Join(t.TempDir(), "config.toml")}, time.Second, 0)
 	c.NoCache = true
 	shared := c.HTTPClient
@@ -480,6 +481,9 @@ func TestPaid_UploadDeadlineScalesWithSize(t *testing.T) {
 		"XDG_CONFIG_HOME="+t.TempDir(),
 		"PAID_MEDIA_API_KEY=test-key",
 		"PAID_MEDIA_BASE_URL="+server.URL,
+		"PRINTING_PRESS_VERIFY=",
+		"PRINTING_PRESS_VERIFY_LIVE_HTTP=",
+		"PRINTING_PRESS_DOGFOOD=",
 	)
 
 	out, err := runGeneratedCLI(t, binaryPath, env, "renders", "submit", "--prompt", "cat", "--wait", "--wait-timeout", "4s", "--wait-interval", "200ms", "--json")
