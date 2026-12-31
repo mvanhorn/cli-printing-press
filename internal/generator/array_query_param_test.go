@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/mvanhorn/cli-printing-press/v4/internal/openapi"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/spec"
 	"github.com/stretchr/testify/require"
 )
@@ -187,4 +188,68 @@ func TestGeneratedArrayQueryParamHonorsFormExplodeFalse(t *testing.T) {
 	runGeneratedBinary(t, binaryPath, "foods", "--fdc-ids", "534358,373052")
 
 	require.Contains(t, <-requestURIs, "fdcIds=534358%2C373052")
+}
+
+func TestGeneratedNullableArrayQueryParamMatchesPlain(t *testing.T) {
+	t.Parallel()
+
+	apiSpec, err := openapi.Parse([]byte(`
+openapi: 3.1.0
+info:
+  title: Nullable Query CLI
+  version: 1.0.0
+servers:
+  - url: https://api.example.test
+paths:
+  /recipes:
+    get:
+      operationId: suggestRecipes
+      parameters:
+        - name: plain
+          in: query
+          schema:
+            type: array
+            items: {type: string}
+        - name: nullable
+          in: query
+          schema:
+            anyOf:
+              - type: array
+                items: {type: string}
+              - type: "null"
+        - name: mixed
+          in: query
+          schema:
+            anyOf:
+              - type: string
+              - type: integer
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id: {type: string}
+`))
+	require.NoError(t, err)
+
+	outputDir := filepath.Join(t.TempDir(), "nullable-query-cli-pp-cli")
+	require.NoError(t, New(apiSpec, outputDir).Generate())
+	promotedSrc := readPromotedCommandFile(t, outputDir)
+	require.Contains(t, promotedSrc, `path = appendArrayQueryParam(path, "plain", flagPlain, "form", true)`)
+	require.Contains(t, promotedSrc, `path = appendArrayQueryParam(path, "nullable", flagNullable, "form", true)`)
+	require.NotContains(t, promotedSrc, `appendArrayQueryParam(path, "mixed"`)
+	require.Contains(t, promotedSrc, `formatCLIParamValue(flagMixed)`)
+	mcpSrc := readGeneratedFile(t, outputDir, "internal", "mcp", "tools.go")
+	require.Contains(t, mcpSrc, `mcplib.WithArray("plain", mcplib.Description("Plain"))`)
+	require.Contains(t, mcpSrc, `mcplib.WithArray("nullable", mcplib.Description("Nullable"))`)
+	require.Contains(t, mcpSrc, `mcplib.WithString("mixed", mcplib.Description("Mixed"))`)
+	require.Contains(t, mcpSrc, `{PublicName: "plain", WireName: "plain", Location: "query", QueryArray: true, QueryStyle: "form", QueryExplode: true}`)
+	require.Contains(t, mcpSrc, `{PublicName: "nullable", WireName: "nullable", Location: "query", QueryArray: true, QueryStyle: "form", QueryExplode: true}`)
+	require.Contains(t, mcpSrc, `{PublicName: "mixed", WireName: "mixed", Location: "query"}`)
+	requireGeneratedCompiles(t, outputDir)
 }

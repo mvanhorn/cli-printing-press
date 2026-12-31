@@ -15560,3 +15560,106 @@ func TestSetParamMinimumNormalizesBounds(t *testing.T) {
 		assert.Equal(t, 2.0, *p.Minimum)
 	})
 }
+
+func TestParseNullableAnyOfArrayQueryParams(t *testing.T) {
+	t.Parallel()
+
+	parsed, err := Parse([]byte(`
+openapi: 3.1.0
+info:
+  title: Nullable Array Query Params
+  version: 1.0.0
+servers:
+  - url: https://api.example.test
+paths:
+  /items:
+    get:
+      operationId: listItems
+      parameters:
+        - name: plain
+          in: query
+          schema:
+            type: array
+            items: {type: string}
+        - name: nullable_anyof
+          in: query
+          schema:
+            description: Filter IDs
+            default: ["a"]
+            anyOf:
+              - type: array
+                items: {type: string}
+              - type: "null"
+        - name: nullable_oneof_reversed
+          in: query
+          schema:
+            oneOf:
+              - type: "null"
+              - type: array
+                items: {type: integer}
+        - name: nested_nullable_array
+          in: query
+          schema:
+            anyOf:
+              - anyOf:
+                  - type: array
+                    items: {type: string}
+                  - type: "null"
+              - type: "null"
+        - name: negative_two_scalars
+          in: query
+          schema:
+            anyOf:
+              - type: string
+              - type: integer
+        - name: negative_array_or_string
+          in: query
+          schema:
+            anyOf:
+              - type: array
+                items: {type: string}
+              - type: string
+        - name: nullable_scalar_enum
+          in: query
+          schema:
+            enum: [1, 2]
+            anyOf:
+              - type: integer
+              - type: "null"
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id: {type: string}
+`))
+	require.NoError(t, err)
+
+	endpoint := findParsedEndpointByPath(t, parsed, "GET", "/items")
+	byName := map[string]spec.Param{}
+	for _, param := range endpoint.Params {
+		byName[param.Name] = param
+	}
+
+	plain := byName["plain"]
+	require.Equal(t, "array", plain.Type)
+
+	nullableAnyOf := byName["nullable_anyof"]
+	assert.Equal(t, plain.Type, nullableAnyOf.Type)
+	assert.Equal(t, plain.QueryStyle, nullableAnyOf.QueryStyle)
+	assert.Equal(t, plain.QueryExplode, nullableAnyOf.QueryExplode)
+	assert.Equal(t, []any{"a"}, nullableAnyOf.Default)
+	assert.True(t, nullableAnyOf.ServerDefault)
+
+	assert.Equal(t, "array", byName["nullable_oneof_reversed"].Type)
+	assert.Equal(t, "array", byName["nested_nullable_array"].Type)
+	assert.Equal(t, "string", byName["negative_two_scalars"].Type)
+	assert.Equal(t, "string", byName["negative_array_or_string"].Type)
+	assert.Equal(t, "string", byName["nullable_scalar_enum"].Type)
+	assert.Equal(t, []string{"1", "2"}, byName["nullable_scalar_enum"].Enum)
+}
