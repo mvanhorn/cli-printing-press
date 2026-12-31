@@ -20525,8 +20525,8 @@ func TestGenerateMCPNewClientUsesPoliteRateLimitAndSkipsCache(t *testing.T) {
 		require.NoError(t, err)
 		rootBody := string(rootData)
 
-		assert.Contains(t, rootBody, "c.NoCache = f.noCache",
-			"interactive CLI's newClient must drive cache from --no-cache flag, not statically")
+		assert.Contains(t, rootBody, `c.NoCache = f.noCache || f.dataSource == "live"`,
+			"interactive CLI's newClient must drive cache from --no-cache and --data-source live, not statically")
 	})
 }
 
