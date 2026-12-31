@@ -1545,6 +1545,44 @@ func (g *Generator) skillDescription() string {
 	}
 }
 
+// freshnessResourceCommand is a generated resource command and the synced
+// resources its reads depend on.
+type freshnessResourceCommand struct {
+	Name      string
+	Resources []string
+}
+
+// ResourcesLiteral renders Resources as the elements of a Go string slice.
+func (c freshnessResourceCommand) ResourcesLiteral() string {
+	quoted := make([]string, len(c.Resources))
+	for i, resource := range c.Resources {
+		quoted[i] = strconv.Quote(resource)
+	}
+	return strings.Join(quoted, ", ")
+}
+
+// freshnessResourceCommands names each auto-refreshed resource the way Cobra
+// registers it, because the runtime hook looks commands up by CommandPath().
+// Resources that normalize to the same command share one entry: a repeated
+// key in the emitted map literal would not compile.
+func freshnessResourceCommands(syncable []profiler.SyncableResource) []freshnessResourceCommand {
+	var commands []freshnessResourceCommand
+	index := map[string]int{}
+	for _, resource := range syncable {
+		if resource.SkipAutoRefresh {
+			continue
+		}
+		name := toKebab(resource.Name)
+		if i, ok := index[name]; ok {
+			commands[i].Resources = append(commands[i].Resources, resource.Name)
+			continue
+		}
+		index[name] = len(commands)
+		commands = append(commands, freshnessResourceCommand{Name: name, Resources: []string{resource.Name}})
+	}
+	return commands
+}
+
 // freshnessCommandPaths returns the command paths surfaced in README.md and
 // SKILL.md freshness sections. Keep this in lockstep with
 // auto_refresh.go.tmpl's readCommandResources map so the docs describe the
@@ -1563,11 +1601,8 @@ func (g *Generator) freshnessCommandPaths() []string {
 		paths = append(paths, path)
 	}
 	cliName := naming.CLI(g.Spec.Name)
-	for _, resource := range g.profile.SyncableResources {
-		if resource.SkipAutoRefresh {
-			continue
-		}
-		prefix := cliName + " " + resource.Name
+	for _, command := range freshnessResourceCommands(g.profile.SyncableResources) {
+		prefix := cliName + " " + command.Name
 		add(prefix)
 		for _, subcommand := range []string{"list", "get", "search"} {
 			add(prefix + " " + subcommand)
@@ -3958,11 +3993,13 @@ func (g *Generator) renderOptionalSupportFiles() error {
 			SyncableResources      []profiler.SyncableResource
 			DependentSyncResources []profiler.DependentResource
 			Pagination             profiler.PaginationProfile
+			ResourceCommands       []freshnessResourceCommand
 		}{
 			APISpec:                g.Spec,
 			SyncableResources:      g.profile.SyncableResources,
 			DependentSyncResources: g.profile.DependentSyncResources,
 			Pagination:             g.profile.Pagination,
+			ResourceCommands:       freshnessResourceCommands(g.profile.SyncableResources),
 		}
 		if err := g.renderTemplate("auto_refresh.go.tmpl", filepath.Join("internal", "cli", "auto_refresh.go"), autoRefreshData); err != nil {
 			return fmt.Errorf("rendering auto_refresh: %w", err)
@@ -7131,11 +7168,13 @@ func (g *Generator) validateFreshnessCommandCoverage() error {
 		return nil
 	}
 	syncable := make(map[string]struct{}, len(g.profile.SyncableResources))
+	resourceCommands := make(map[string]struct{}, len(g.profile.SyncableResources))
 	for _, resource := range g.profile.SyncableResources {
 		syncable[resource.Name] = struct{}{}
+		resourceCommands[toKebab(resource.Name)] = struct{}{}
 	}
 	for _, command := range g.Spec.Cache.Commands {
-		if _, collides := generatedFreshnessCommandNames(command.Name, syncable); collides {
+		if _, collides := generatedFreshnessCommandNames(command.Name, resourceCommands); collides {
 			return fmt.Errorf("cache.commands[%s]: command path is already covered by generated resource freshness", command.Name)
 		}
 		for _, resource := range command.Resources {
@@ -7147,12 +7186,12 @@ func (g *Generator) validateFreshnessCommandCoverage() error {
 	return nil
 }
 
-func generatedFreshnessCommandNames(name string, syncable map[string]struct{}) (string, bool) {
+func generatedFreshnessCommandNames(name string, resourceCommands map[string]struct{}) (string, bool) {
 	parts := strings.Fields(name)
 	if len(parts) == 0 {
 		return "", false
 	}
-	if _, ok := syncable[parts[0]]; !ok {
+	if _, ok := resourceCommands[parts[0]]; !ok {
 		return "", false
 	}
 	if len(parts) == 1 {
