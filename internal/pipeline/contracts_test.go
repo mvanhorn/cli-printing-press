@@ -1545,6 +1545,36 @@ func TestPolishSkillGosecHelperFallsBackAndReportsBuildFailures(t *testing.T) {
 	})
 }
 
+func TestPublishSkillScansSecretsBeforeCopyAndPush(t *testing.T) {
+	skill := readContractFile(t, filepath.Join("..", "..", "skills", "printing-press-publish", "SKILL.md"))
+
+	step6 := strings.Index(skill, "## Step 6: Package")
+	secret := strings.Index(skill, "## Secret & PII Protection")
+	copyStart := strings.Index(skill, "Then copy the staged CLI into the publish repo")
+	step8 := strings.Index(skill, "## Step 8: Branch, Commit, and PR")
+	require.NotEqual(t, -1, step6)
+	require.NotEqual(t, -1, secret)
+	require.NotEqual(t, -1, copyStart)
+	require.NotEqual(t, -1, step8)
+	require.Less(t, step6, secret, "the secret/PII checks must be part of the packaging flow")
+	require.Less(t, secret, copyStart, "the secret/PII checks must run before the package is copied into the publish repo")
+	require.Less(t, copyStart, step8)
+
+	secretBlock := skill[secret:copyStart]
+	assert.Contains(t, secretBlock, `grep -rF "$API_KEY_VALUE" "$STAGING_DIR/library/<category>/<api-slug>"`)
+	assert.Contains(t, secretBlock, `gitleaks detect --source "$STAGING_DIR/library" --no-git --verbose`)
+	assert.Contains(t, secretBlock, `trufflehog filesystem "$STAGING_DIR/library"`)
+	assert.NotContains(t, secretBlock, "<staging-dir>/library", "the scan target must be a directory that still exists at this point")
+	assert.NotContains(t, secretBlock, "$PUBLISH_REPO_DIR/library/<category>/<api-slug>", "the publish-repo copy is made after the scan")
+
+	cleanup := substringBetween(t, skill, "## Step 6: Package", "## Step 6.5: Record Customizations")
+	assert.Contains(t, cleanup, `if [ -d "$STAGING_DIR.pre-pii-scrub" ]; then`)
+	assert.Contains(t, cleanup, `RECOVERY_DIR="$PUBLISH_STAGING_ROOT/<api-slug>.pre-pii-scrub.$(date +%Y%m%dT%H%M%S)"`)
+	assert.Contains(t, cleanup, `mv "$STAGING_DIR.pre-pii-scrub" "$RECOVERY_DIR"`)
+	assert.Contains(t, cleanup, `echo "Pre-PII-scrub recovery copy kept at $RECOVERY_DIR"`)
+	assert.NotContains(t, cleanup, `rm -rf "$PUBLISH_STAGING_ROOT/<api-slug>.pre-pii-scrub"`, "a later publish must not delete an earlier recovery copy")
+}
+
 func TestPublishSkillRerunsLiveGateBeforeManagedClone(t *testing.T) {
 	skill := readContractFile(t, filepath.Join("..", "..", "skills", "printing-press-publish", "SKILL.md"))
 	validateStart := strings.Index(skill, "## Step 4: Validate")

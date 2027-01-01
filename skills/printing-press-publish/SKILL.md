@@ -938,6 +938,95 @@ Parse the JSON result. Note the `staged_dir`, `module_path`, `manuscripts_includ
 
 `publish package` performs the mandatory vendor-prefix secret scan over the staged CLI, including copied manuscripts, before returning success. If it reports `vendor-prefix tokens detected`, stop and remove or redact the reported file:line findings before retrying. A SQLite store that still reaches the staged tree is reported as `unscanned SQLite database in staged package` and fails the package the same way; the manuscript filter is supposed to drop those files before the scan. This is a hard gate and does not depend on `gitleaks`, `trufflehog`, or destination-repo push protection.
 
+## Secret & PII Protection
+
+Before copying the staged package into the publish repo — and before Step 8
+creates the branch, commit, push, or PR — verify that no secrets leaked into the
+packaged CLI.
+
+**This matters because the library repo is public.** A leaked API key in a PR is
+a security incident — anyone can see it, even if the PR is later closed.
+
+### What the Printing Press checks (deterministic)
+
+The generation skill (`/printing-press`) runs an exact-value scan during Phase 5.6
+if the user provided an API key. By the time publish runs, the Printing Press's own
+mistakes should already be caught. But the user may have edited files between
+generation and publish.
+
+### What publish checks
+
+Run these checks on the staged package at `$STAGING_DIR` while it still exists
+(Step 6 deletes `$STAGING_PARENT` only after the publish repo copy and build
+verification). Any redaction lands in the staged tree before the copy, so the
+publish repo receives the scrubbed files.
+
+1. **Mandatory binary scan:** `cli-printing-press publish package` scans the staged CLI and manuscripts for live-looking vendor-prefix tokens (`sk-or-v1-*`, `sk_live_*`, `ghp_*`, `ghs_*`, `xoxb-*`, `AKIA*`, and similar). If it fails with `vendor-prefix tokens detected`, treat the package as unpublishable. Do not copy, commit, push, or open a PR until the reported file:line findings are removed or redacted.
+
+2. **If the user's exact API key value is known**, scan the staged tree before copying it into the publish repo. This catches edits or manuscripts added after `/printing-press` Phase 5.6:
+   ```bash
+   if [ -n "$API_KEY_VALUE" ] && [ ${#API_KEY_VALUE} -ge 16 ]; then
+     if grep -rF "$API_KEY_VALUE" "$STAGING_DIR/library/<category>/<api-slug>" 2>/dev/null; then
+       echo "BLOCKING: API key value found in staged publish tree."
+       exit 1
+     fi
+   fi
+   ```
+
+3. **If `gitleaks` or `trufflehog` is installed**, run it as an enrichment pass on the staged directory:
+   ```bash
+   if command -v gitleaks >/dev/null 2>&1; then
+     gitleaks detect --source "$STAGING_DIR/library" --no-git --verbose 2>&1
+   elif command -v trufflehog >/dev/null 2>&1; then
+     trufflehog filesystem "$STAGING_DIR/library" 2>&1
+   fi
+   ```
+   These tools use vendor-specific patterns (Steam keys, Stripe keys, GitHub
+   tokens) with low false-positive rates. Their findings add detector breadth
+   beyond the mandatory floor. Review any finding before proceeding.
+
+4. **Always do the lightweight structural check:**
+   - Verify no `.env` files, `session-state.json`, or `config.toml` with
+     real credentials exist in the staged directory
+   - Check README examples use `"your-key-here"` placeholders, not real values
+   - Check manuscripts (if included) don't contain auth headers or cookie values
+
+5. **Never include** in the staged directory:
+   - `.env` files
+   - `session-state.json`
+   - Config files with real credentials
+   - HAR captures with un-stripped auth headers
+
+If the mandatory binary scan or exact-value scan finds issues, stop. For
+external-tool or lightweight structural findings, warn the user and ask whether
+to proceed. The user makes the final call on those non-mandatory findings.
+
+### PII pattern scanning (mandatory)
+
+Beyond the secret scans above, run the **PII pattern scanning** step defined in
+`references/secret-protection.md` in the printing-press skill, section *PII
+pattern scanning*. It carries the Tier 1 pattern set and the sweep loop. This catches PII captured during live dogfood
+that the prose guidance missed — emails, real attendee names, account
+identifiers — before they ship to the public library repo.
+
+The scan has two tiers:
+- **Tier 1 (auto-redact silently):** vendor-prefix-anchored bearer tokens
+  (`Bearer cal_live_*`, `Bearer sk_live_*`, `Bearer ghp_*`, `xoxp-*`, etc.).
+  Near-zero false-positive rate.
+- **Tier 2 (warn, batched user prompt):** generic emails, generic bearer tokens,
+  capitalized first+last name patterns. Allowlist suppresses spec-derived API
+  vocabulary ("Event Types", "Booking Links") automatically.
+
+A pre-scrub copy of the staging directory is preserved at
+`<staging>.pre-pii-scrub/` so the user can recover from a wrong redaction. Step 6
+moves that copy to a unique per-run path under `$PUBLISH_STAGING_ROOT`
+(`<api-slug>.pre-pii-scrub.<timestamp>`) before deleting the staging parent and
+reports the path; recovery copies from earlier publishes are left in place.
+
+Two prior PII leaks shipped to the public library before this scan existed.
+The scan is the mechanical defense layer the prose guidance alone could not
+provide.
+
 Then copy the staged CLI into the publish repo, replacing any existing version
 while preserving the public library's release ledger files when this is a
 reprint:
@@ -1075,9 +1164,16 @@ a scheduled/reporting workflow, while blocking CI should scan only added or
 changed CLI modules.
 
 After the publish repo copy and build verification are complete, remove the staging
-directory:
+directory. Keep the pre-PII-scrub recovery copy (if the PII scan made one) outside
+the staging parent at a unique per-run path so it survives the cleanup without
+overwriting earlier recovery copies, and report the path to the user:
 
 ```bash
+if [ -d "$STAGING_DIR.pre-pii-scrub" ]; then
+  RECOVERY_DIR="$PUBLISH_STAGING_ROOT/<api-slug>.pre-pii-scrub.$(date +%Y%m%dT%H%M%S)"
+  mv "$STAGING_DIR.pre-pii-scrub" "$RECOVERY_DIR"
+  echo "Pre-PII-scrub recovery copy kept at $RECOVERY_DIR"
+fi
 rm -rf "$STAGING_PARENT"
 ```
 
@@ -1813,85 +1909,6 @@ Present via `AskUserQuestion`:
 > 2. **Yes, run retro now**
 
 If the user picks yes, invoke `/printing-press-retro`.
-
-## Secret & PII Protection
-
-Before creating the PR, verify that no secrets leaked into the packaged CLI.
-
-**This matters because the library repo is public.** A leaked API key in a PR is
-a security incident — anyone can see it, even if the PR is later closed.
-
-### What the Printing Press checks (deterministic)
-
-The generation skill (`/printing-press`) runs an exact-value scan during Phase 5.6
-if the user provided an API key. By the time publish runs, the Printing Press's own
-mistakes should already be caught. But the user may have edited files between
-generation and publish.
-
-### What publish checks
-
-1. **Mandatory binary scan:** `cli-printing-press publish package` scans the staged CLI and manuscripts for live-looking vendor-prefix tokens (`sk-or-v1-*`, `sk_live_*`, `ghp_*`, `ghs_*`, `xoxb-*`, `AKIA*`, and similar). If it fails with `vendor-prefix tokens detected`, treat the package as unpublishable. Do not copy, commit, push, or open a PR until the reported file:line findings are removed or redacted.
-
-2. **If the user's exact API key value is known**, scan the packaged tree before creating the PR. This catches edits or manuscripts added after `/printing-press` Phase 5.6:
-   ```bash
-   if [ -n "$API_KEY_VALUE" ] && [ ${#API_KEY_VALUE} -ge 16 ]; then
-     if grep -rF "$API_KEY_VALUE" "$PUBLISH_REPO_DIR/library/<category>/<api-slug>" 2>/dev/null; then
-       echo "BLOCKING: API key value found in staged publish tree."
-       exit 1
-     fi
-   fi
-   ```
-
-3. **If `gitleaks` or `trufflehog` is installed**, run it as an enrichment pass on the staged directory:
-   ```bash
-   if command -v gitleaks >/dev/null 2>&1; then
-     gitleaks detect --source "<staging-dir>/library" --no-git --verbose 2>&1
-   elif command -v trufflehog >/dev/null 2>&1; then
-     trufflehog filesystem "<staging-dir>/library" 2>&1
-   fi
-   ```
-   These tools use vendor-specific patterns (Steam keys, Stripe keys, GitHub
-   tokens) with low false-positive rates. Their findings add detector breadth
-   beyond the mandatory floor. Review any finding before proceeding.
-
-4. **Always do the lightweight structural check:**
-   - Verify no `.env` files, `session-state.json`, or `config.toml` with
-     real credentials exist in the staged directory
-   - Check README examples use `"your-key-here"` placeholders, not real values
-   - Check manuscripts (if included) don't contain auth headers or cookie values
-
-5. **Never include** in the staged directory:
-   - `.env` files
-   - `session-state.json`
-   - Config files with real credentials
-   - HAR captures with un-stripped auth headers
-
-If the mandatory binary scan or exact-value scan finds issues, stop. For
-external-tool or lightweight structural findings, warn the user and ask whether
-to proceed. The user makes the final call on those non-mandatory findings.
-
-### PII pattern scanning (mandatory)
-
-Beyond the secret scans above, run the **PII pattern scanning** step defined in
-`references/secret-protection.md` in the printing-press skill, section *PII
-pattern scanning*. It carries the Tier 1 pattern set and the sweep loop. This catches PII captured during live dogfood
-that the prose guidance missed — emails, real attendee names, account
-identifiers — before they ship to the public library repo.
-
-The scan has two tiers:
-- **Tier 1 (auto-redact silently):** vendor-prefix-anchored bearer tokens
-  (`Bearer cal_live_*`, `Bearer sk_live_*`, `Bearer ghp_*`, `xoxp-*`, etc.).
-  Near-zero false-positive rate.
-- **Tier 2 (warn, batched user prompt):** generic emails, generic bearer tokens,
-  capitalized first+last name patterns. Allowlist suppresses spec-derived API
-  vocabulary ("Event Types", "Booking Links") automatically.
-
-A pre-scrub copy of the staging directory is preserved at
-`<staging>.pre-pii-scrub/` so the user can recover from a wrong redaction.
-
-Two prior PII leaks shipped to the public library before this scan existed.
-The scan is the mechanical defense layer the prose guidance alone could not
-provide.
 
 ## Error Handling
 
