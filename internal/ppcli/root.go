@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"text/tabwriter"
+	"time"
 
 	"github.com/mvanhorn/cli-printing-press/v4/internal/cartridge"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/compiler"
@@ -73,6 +74,9 @@ func NewRootCommand() *cobra.Command {
 	root.AddCommand(newAuthCmd())
 	root.AddCommand(newBatchCmd())
 	root.AddCommand(newSetupCmd())
+	root.AddCommand(newServeCmd())
+	root.AddCommand(newConvertLibraryCmd())
+	root.AddCommand(newBenchCmd())
 
 	return root
 }
@@ -1097,6 +1101,7 @@ func newHealCmd() *cobra.Command {
 	var backend string
 	var targetURL string
 	var prBundleDir string
+	var contribute bool
 	var asJSON bool
 
 	cmd := &cobra.Command{
@@ -1113,6 +1118,24 @@ func newHealCmd() *cobra.Command {
 				return err
 			}
 			cmdName := args[1]
+			if _, exists := c.Commands[cmdName]; !exists {
+				return fmt.Errorf("unknown command %q on cartridge %q", cmdName, c.Name)
+			}
+
+			if contribute && prBundleDir == "" {
+				home, hErr := cartridge.HomeDir()
+				if hErr != nil {
+					return hErr
+				}
+				contribRoot := filepath.Join(home, "contributions")
+				safeName := sanitizePathSlug(c.Name) + "-" + sanitizePathSlug(cmdName) + "-" + time.Now().UTC().Format("20060102-150405")
+				candidate := filepath.Join(contribRoot, safeName)
+				rel, relErr := filepath.Rel(contribRoot, candidate)
+				if relErr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+					return fmt.Errorf("invalid contribution bundle path for %s.%s", c.Name, cmdName)
+				}
+				prBundleDir = candidate
+			}
 
 			var journal *cartridge.Journal
 			if jp, jerr := cartridge.DefaultJournalPath(); jerr == nil {
@@ -1122,8 +1145,28 @@ func newHealCmd() *cobra.Command {
 				}
 			}
 
-			// If no fresh capture was supplied, run live read-only diagnosis first.
+			// If no fresh capture was supplied: either export a PII-scrubbed
+			// contribution bundle (when --contribute is set) or run live diagnosis.
 			if fromHAR == "" && backend == "" {
+				if contribute {
+					if err := heal.ExportContributionBundle(prBundleDir, c, nil); err != nil {
+						return err
+					}
+					out := map[string]any{
+						"cartridge":     c.Name,
+						"command":       cmdName,
+						"sha256":        c.SHA256,
+						"pr_bundle_dir": prBundleDir,
+						"next_step":     fmt.Sprintf("Inspect %s/cartridge.yaml and open a PR with %s/PR_BODY.md", prBundleDir, prBundleDir),
+					}
+					if wantsJSON(cmd, asJSON) {
+						return writeJSON(cmd.OutOrStdout(), out)
+					}
+					fmt.Fprintf(cmd.OutOrStdout(), "PII-scrubbed contribution bundle ready: %s\n", prBundleDir)
+					fmt.Fprintf(cmd.OutOrStdout(), "  Cartridge: %s/cartridge.yaml\n", prBundleDir)
+					fmt.Fprintf(cmd.OutOrStdout(), "  PR body:   %s/PR_BODY.md\n", prBundleDir)
+					return nil
+				}
 				diag, err := heal.Diagnose(cmd.Context(), c, cmdName, journal, cartridge.RunOptions{Journal: journal})
 				if err != nil {
 					return err
@@ -1193,8 +1236,25 @@ func newHealCmd() *cobra.Command {
 	cmd.Flags().StringVar(&backend, "backend", "", "Capture backend to re-sniff live (ardia)")
 	cmd.Flags().StringVar(&targetURL, "url", "", "Override URL to open when re-sniffing with --backend ardia")
 	cmd.Flags().StringVar(&prBundleDir, "pr-bundle", "", "Directory to write a PII-scrubbed community heal PR bundle")
+	cmd.Flags().BoolVar(&contribute, "contribute", false, "Emit a PII/auth-scrubbed PR bundle under ~/.pp/contributions/ ready to share with the Cartridge Registry")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output as JSON")
 	return cmd
+}
+
+func sanitizePathSlug(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	s := strings.Trim(b.String(), "-_")
+	if s == "" {
+		return "item"
+	}
+	return s
 }
 
 func newArdiaCmd() *cobra.Command {

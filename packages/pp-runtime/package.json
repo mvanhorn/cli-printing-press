@@ -1,0 +1,21 @@
+{
+  "name": "@printing-press/runtime",
+  "version": "2.0.0",
+  "description": "Zero-Go embeddable TypeScript/JavaScript runner for Printing Press pp-cartridge/v1 and pp-cartridge/v2 definitions.",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs"
+    }
+  },
+  "scripts": {
+    "test": "node --test test/conformance.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "license": "MIT"
+}
