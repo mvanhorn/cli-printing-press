@@ -61,6 +61,7 @@ func NewRootCommand() *cobra.Command {
 	root.AddCommand(newRunCmd())
 	root.AddCommand(newInfoCmd())
 	root.AddCommand(newRecordCmd())
+	root.AddCommand(newCompileCmd())
 	root.AddCommand(newLakeCmd())
 	root.AddCommand(newMCPCmd())
 	root.AddCommand(newAuditCmd())
@@ -313,6 +314,7 @@ func newRunCmd() *cobra.Command {
 					dryRun       bool
 					yes          bool
 					via          string
+					noAutoHeal   bool
 					asJSON       bool
 					strictLock   bool
 					showHelp     bool
@@ -329,7 +331,8 @@ func newRunCmd() *cobra.Command {
 				fs.BoolVar(&noBoundaries, "no-content-boundaries", false, "Disable prompt-injection fences")
 				fs.BoolVar(&dryRun, "dry-run", false, "Preview the resolved request without executing")
 				fs.BoolVar(&yes, "yes", false, "Confirm execution of mutating commands")
-				fs.StringVar(&via, "via", "", "HTTP transport: http (default) or browse (execute inside Google Chrome via OpenCode browse)")
+				fs.StringVar(&via, "via", "", "HTTP transport: http, browser (auto Ardia/Chrome), ardia, or browse (Chrome)")
+				fs.BoolVar(&noAutoHeal, "no-auto-heal", false, "Disable automatic single-shot self-healing on read-only drift")
 				fs.BoolVar(&strictLock, "strict-lock", false, "Fail if cartridge is not explicitly pinned in lock.json")
 				fs.BoolVar(&asJSON, "json", false, "Output as JSON (auto-enabled when piped)")
 				fs.BoolVarP(&showHelp, "help", "h", false, "Show help")
@@ -339,12 +342,12 @@ func newRunCmd() *cobra.Command {
 				if showHelp {
 					return printRunUsage(cmd.OutOrStdout())
 				}
-				viaMode := strings.ToLower(strings.TrimSpace(via))
-				if viaMode != "" && viaMode != "http" && viaMode != "browse" {
+				viaMode := cartridge.TransportMode(strings.ToLower(strings.TrimSpace(via)))
+				if !cartridge.IsValidTransport(viaMode) {
 					return &cartridge.ExecError{
 						Code:    cartridge.ExitUsage,
 						Class:   cartridge.ClassUsage,
-						Message: fmt.Sprintf("invalid --via transport %q (expected http or browse)", via),
+						Message: fmt.Sprintf("invalid --via transport %q (expected http, browser, ardia, or browse)", via),
 					}
 				}
 				pos := fs.Args()
@@ -375,6 +378,10 @@ func newRunCmd() *cobra.Command {
 					}
 				}
 
+				var autoHealFn cartridge.AutoHealFunc
+				if !noAutoHeal {
+					autoHealFn = heal.NewAutoHealCallback("auto")
+				}
 				res, execErr := cartridge.Execute(cmd.Context(), cart, cmdName, cartridge.RunOptions{
 					Params:       paramMap,
 					Compact:      compact,
@@ -383,7 +390,10 @@ func newRunCmd() *cobra.Command {
 					DryRun:       dryRun,
 					ConfirmWrite: yes,
 					StrictLock:   strictLock,
-					ViaBrowse:    viaMode == "browse",
+					ViaBrowse:    viaMode == cartridge.TransportBrowse,
+					ViaTransport: viaMode,
+					NoAutoHeal:   noAutoHeal,
+					AutoHeal:     autoHealFn,
 					Journal:      journal,
 				})
 				if execErr != nil {
@@ -564,6 +574,9 @@ func newRecordCmd() *cobra.Command {
 		Use:   "record [url]",
 		Short: "Compile any website (via Ardia background browser, HAR, or OpenAPI spec) into a 15KB local Cartridge",
 		Args:  cobra.MaximumNArgs(1),
+		Annotations: map[string]string{
+			"mcp:read-flags": "from-har,from-spec",
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var (
 				res *compiler.CompileResult
@@ -648,6 +661,116 @@ func newRecordCmd() *cobra.Command {
 	cmd.Flags().StringVar(&backend, "backend", "auto", "Live browser capture backend: auto (Ardia then Chrome browse), ardia, or browse")
 	cmd.Flags().StringVar(&nameOverride, "name", "", "Override generated cartridge slug")
 	cmd.Flags().IntVar(&waitSeconds, "wait", 3, "Seconds to wait for XHR/Fetch calls during live Ardia capture")
+	cmd.Flags().BoolVar(&install, "install", true, "Install and pin compiled cartridge into ~/.pp/cartridges/")
+	cmd.Flags().StringVarP(&outPath, "output", "o", "", "Also write cartridge YAML to this path")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output as JSON")
+	return cmd
+}
+
+func newCompileCmd() *cobra.Command {
+	var fromHAR string
+	var fromTrace string
+	var fromSpec string
+	var backend string
+	var nameOverride string
+	var waitSeconds int
+	var install bool
+	var outPath string
+	var asJSON bool
+
+	cmd := &cobra.Command{
+		Use:   "compile [url]",
+		Short: "Compile a HAR, passive browser trace, OpenAPI spec, or live URL into a 2 KB pp-cartridge/v2",
+		Args:  cobra.MaximumNArgs(1),
+		Annotations: map[string]string{
+			"mcp:read-flags": "from-trace,from-har,from-spec",
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			var (
+				res *compiler.CompileResult
+				err error
+			)
+			switch {
+			case fromTrace != "":
+				res, err = compiler.CompileFromTraceFile(fromTrace, nameOverride)
+			case fromHAR != "":
+				res, err = compiler.CompileFromHAR(fromHAR, nameOverride)
+			case fromSpec != "":
+				res, err = compiler.CompileFromSpecFile(fromSpec, nameOverride)
+			case len(args) == 1 && (backend == "" || strings.EqualFold(backend, "auto")):
+				res, err = compiler.RecordAuto(cmd.Context(), args[0], nameOverride, waitSeconds)
+			case len(args) == 1 && strings.EqualFold(backend, "ardia"):
+				res, err = compiler.RecordWithArdia(cmd.Context(), compiler.ArdiaRecordOptions{
+					TargetURL:    args[0],
+					NameOverride: nameOverride,
+					WaitSeconds:  waitSeconds,
+				})
+			case len(args) == 1 && strings.EqualFold(backend, "browse"):
+				res, err = compiler.RecordWithOpenCodeBrowse(cmd.Context(), compiler.BrowseRecordOptions{
+					TargetURL:    args[0],
+					NameOverride: nameOverride,
+					WaitSeconds:  waitSeconds,
+				})
+			default:
+				return &cartridge.ExecError{
+					Code:    cartridge.ExitUsage,
+					Class:   cartridge.ClassUsage,
+					Message: "provide --from-trace <file>, --from-har <file>, --from-spec <file>, or a target URL",
+				}
+			}
+			if err != nil {
+				return err
+			}
+
+			installedPath := ""
+			if install {
+				_, installedPath, err = cartridge.InstallBytes(res.YAMLBytes, res.Source)
+				if err != nil {
+					return err
+				}
+				if home, herr := cartridge.HomeDir(); herr == nil {
+					skillDir := filepath.Join(home, "skills", "pp-"+res.Cartridge.Name)
+					_ = os.MkdirAll(skillDir, 0o700)
+					_ = os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(res.SkillMD), 0o600)
+				}
+			}
+			if outPath != "" {
+				if err := os.MkdirAll(filepath.Dir(outPath), 0o700); err != nil {
+					return err
+				}
+				if err := os.WriteFile(outPath, res.YAMLBytes, 0o600); err != nil {
+					return err
+				}
+			}
+
+			summary := map[string]any{
+				"name":           res.Cartridge.Name,
+				"schema":         res.Cartridge.Schema,
+				"commands":       res.CommandCount,
+				"allowed_hosts":  res.AllowedHosts,
+				"sha256":         res.Cartridge.SHA256,
+				"compile_ms":     res.ElapsedMS,
+				"installed_path": installedPath,
+				"output_path":    outPath,
+			}
+			if wantsJSON(cmd, asJSON) {
+				return writeJSON(cmd.OutOrStdout(), summary)
+			}
+			w := cmd.OutOrStdout()
+			fmt.Fprintf(w, "Compiled %s (%s, %d commands, %dms, sha256:%s)\n",
+				res.Cartridge.Name, res.Cartridge.Schema, res.CommandCount, res.ElapsedMS, res.Cartridge.SHA256[:12])
+			if installedPath != "" {
+				fmt.Fprintf(w, "  Installed: %s\n", installedPath)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&fromTrace, "from-trace", "", "Compile from a PII-stripped passive browser trace JSON file")
+	cmd.Flags().StringVar(&fromHAR, "from-har", "", "Compile from an existing HAR or EnrichedCapture file")
+	cmd.Flags().StringVar(&fromSpec, "from-spec", "", "Compile from an OpenAPI or Printing Press YAML spec")
+	cmd.Flags().StringVar(&backend, "backend", "auto", "Live browser capture backend: auto, ardia, or browse")
+	cmd.Flags().StringVar(&nameOverride, "name", "", "Override generated cartridge slug")
+	cmd.Flags().IntVar(&waitSeconds, "wait", 3, "Seconds to wait for XHR/Fetch calls during live capture")
 	cmd.Flags().BoolVar(&install, "install", true, "Install and pin compiled cartridge into ~/.pp/cartridges/")
 	cmd.Flags().StringVarP(&outPath, "output", "o", "", "Also write cartridge YAML to this path")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output as JSON")
@@ -980,6 +1103,10 @@ func newHealCmd() *cobra.Command {
 		Use:   "heal <app> <command>",
 		Short: "Diagnose drift on a Cartridge command and apply a surgical patch from fresh Ardia/HAR capture",
 		Args:  cobra.ExactArgs(2),
+		Annotations: map[string]string{
+			"mcp:read-flags":  "from-har",
+			"mcp:write-flags": "pr-bundle",
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c, err := cartridge.Resolve(args[0])
 			if err != nil {

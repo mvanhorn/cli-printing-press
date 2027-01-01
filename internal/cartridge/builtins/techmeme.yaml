@@ -1,0 +1,56 @@
+schema: pp-cartridge/v2
+name: techmeme
+version: "2.0.0"
+description: Techmeme frontpage headlines and RSS news river (zero browser, <200ms)
+category: news
+homepage: https://www.techmeme.com
+domains:
+  - techmeme.com
+  - www.techmeme.com
+trust:
+  allowed_hosts:
+    - www.techmeme.com
+    - techmeme.com
+  read_only: true
+auth:
+  strategy: none
+commands:
+  top:
+    description: Fetch top Techmeme stories via official RSS feed
+    driver: http
+    method: GET
+    url: https://www.techmeme.com/feed.xml
+    parser: rss
+    compact_fields:
+      - title
+      - link
+      - published
+      - summary
+    sync_default: true
+    lake_projection:
+      entity: story
+      key: guid
+      title: title
+      summary: summary
+      url: link
+      timestamp: published
+  frontpage:
+    description: Parse live Techmeme frontpage story clusters from HTML
+    driver: http
+    method: GET
+    url: https://www.techmeme.com/
+    parser: html
+    extract_rules:
+      item_selector: div.clus
+      fields:
+        title:
+          selector: a.ourh
+        url:
+          selector: a.ourh
+          attr: href
+        summary:
+          selector: div.ii
+    compact_fields:
+      - title
+      - url
+      - summary

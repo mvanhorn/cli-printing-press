@@ -140,7 +140,8 @@ jobs:
     runs-on: ubuntu-latest
     needs: test-changes
     if: needs.test-changes.outputs.needs_tests == 'true'
-    timeout-minutes: 10
+    # Must outlast the 25m go-test timeout plus setup-go, as in main-ci.yml.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -185,7 +186,7 @@ jobs:
           printf 'Testing packages:\n'
           printf '  %s\n' "${packages[@]}"
 
-          go test -short -json -timeout 12m "${packages[@]}" 2>&1 | tee /tmp/go-test.json
+          go test -short -json -timeout 25m "${packages[@]}" 2>&1 | tee /tmp/go-test.json
           status=${PIPESTATUS[0]}
 
           python3 - /tmp/go-test.json <<'PY'

@@ -1,0 +1,130 @@
+schema: pp-cartridge/v2
+name: instacart
+version: "2.0.0"
+description: Instacart grocery search, active carts, and cart add via multi-step GraphQL inside your logged-in browser session
+category: commerce
+homepage: https://www.instacart.com
+domains:
+  - instacart.com
+  - www.instacart.com
+transport: browser
+trust:
+  allowed_hosts:
+    - www.instacart.com
+    - instacart.com
+  mutates:
+    - add
+auth:
+  strategy: browser_cookie
+  domains:
+    - .instacart.com
+commands:
+  carts:
+    description: List active Instacart shopping carts across retailers
+    driver: graphql
+    transport: browser
+    method: POST
+    url: https://www.instacart.com/graphql
+    headers:
+      apollographql-client-name: "@instacart/marketplace-web"
+      apollographql-client-version: "unknown"
+    body: '{"operationName":"PersonalActiveCarts","variables":{},"extensions":{"persistedQuery":{"version":1,"sha256Hash":"eac9d17bd45b099fbbdabca2e111acaf2a4fa486f2ce5bc4e8acbab2f31fd8c0"}}}'
+    extract: "$.data.userCarts.carts[*]"
+    compact_fields:
+      - id
+      - itemCount
+      - retailer=retailer.name
+      - slug=retailer.slug
+    sync_default: true
+  search:
+    description: Search products at a retailer (multi-step ShopCollectionScoped -> Autosuggestions -> Items)
+    driver: graphql
+    transport: browser
+    params:
+      store:
+        type: string
+        default: costco
+        description: Retailer slug (e.g. costco, safeway, qfc, target, sprouts)
+      query:
+        type: string
+        required: true
+        description: Product search query (e.g. "2% milk", "organic eggs")
+      postal_code:
+        type: string
+        default: "98004"
+        description: 5-digit delivery ZIP code
+      latitude:
+        type: string
+        default: "47.6101"
+        description: Delivery latitude
+      longitude:
+        type: string
+        default: "-122.2015"
+        description: Delivery longitude
+      zone_id:
+        type: string
+        default: "230"
+        description: Instacart delivery zone ID
+    steps:
+      - name: shop_collection
+        driver: graphql
+        method: POST
+        url: https://www.instacart.com/graphql
+        headers:
+          apollographql-client-name: "@instacart/marketplace-web"
+          apollographql-client-version: "unknown"
+        body: '{"operationName":"ShopCollectionScoped","variables":{"retailerSlug":"{store}","postalCode":"{postal_code}","coordinates":{"latitude":{latitude},"longitude":{longitude}},"allowCanonicalFallback":true},"extensions":{"persistedQuery":{"version":1,"sha256Hash":"c6a0fcb3d1a4a14e5800cc6c38e736e85177f80f0c01a5535646f83238e65bcb"}}}'
+        save:
+          shop_id: "$.data.shopCollection.shops[0].id"
+          inventory_token: "$.data.shopCollection.shops[0].retailerInventorySessionToken"
+        save_regex:
+          location_id: 'v1\.[^.]+\.[^-]+-[^-]+-[^-]+-[^-]+-[^-]+-([0-9]+)-'
+      - name: autosuggestions
+        driver: graphql
+        method: POST
+        url: https://www.instacart.com/graphql
+        headers:
+          apollographql-client-name: "@instacart/marketplace-web"
+          apollographql-client-version: "unknown"
+        body: '{"operationName":"Autosuggestions","variables":{"query":"{query}","retailerInventorySessionToken":"{inventory_token}","autosuggestionSessionId":"11111111-1111-4111-8111-111111111111"},"extensions":{"persistedQuery":{"version":1,"sha256Hash":"c1342d16e457bb75a345baf43866531f8b7543e7a3199c3b56d4911f5d23f79a"}}}'
+        save_regex:
+          product_id: 'image_thing_id=([0-9]+)'
+      - name: items
+        driver: graphql
+        method: POST
+        url: https://www.instacart.com/graphql
+        headers:
+          apollographql-client-name: "@instacart/marketplace-web"
+          apollographql-client-version: "unknown"
+        body: '{"operationName":"Items","variables":{"ids":["items_{location_id}-{product_id}"],"shopId":"{shop_id}","zoneId":"{zone_id}","postalCode":"{postal_code}"},"extensions":{"persistedQuery":{"version":1,"sha256Hash":"5116339819ff07f207fd38f949a8a7f58e52cc62223b535405b087e3076ebf2f"}}}'
+        extract: "$.data.items[*]"
+    compact_fields:
+      - id
+      - productId
+      - name
+      - size
+  add:
+    description: Add a product item ID to an Instacart cart (requires --yes; use --dry-run to preview)
+    driver: graphql
+    transport: browser
+    mutates: true
+    params:
+      item_id:
+        type: string
+        required: true
+        description: Full Instacart item ID (e.g. items_1576-123456 from `pp run instacart search`)
+      quantity:
+        type: string
+        default: "1"
+        description: Quantity to add
+      cart_id:
+        type: string
+        required: true
+        description: Active cart ID from `pp run instacart carts`
+    method: POST
+    url: https://www.instacart.com/graphql
+    headers:
+      apollographql-client-name: "@instacart/marketplace-web"
+      apollographql-client-version: "unknown"
+    body: '{"operationName":"UpdateCartItemsMutation","variables":{"cartId":"{cart_id}","cartType":"grocery","cartItemUpdates":[{"itemId":"{item_id}","quantity":{quantity},"quantityType":"each","trackingParams":{}}]},"extensions":{"persistedQuery":{"version":1,"sha256Hash":"a33745461a4b19f7ae3d65e38d31f96412a352c64a4dbf4ea1c7302de1b85572"}}}'
+    extract: "$.data.updateCartItems"

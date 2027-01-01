@@ -1,0 +1,86 @@
+schema: pp-cartridge/v2
+name: digg
+version: "2.0.0"
+description: Digg (di.gg) top stories and topic feeds parsed directly from Next.js RSC streams
+category: news
+homepage: https://digg.com
+domains:
+  - di.gg
+  - digg.com
+  - www.digg.com
+trust:
+  allowed_hosts:
+    - di.gg
+    - digg.com
+    - www.digg.com
+  read_only: true
+auth:
+  strategy: none
+commands:
+  stories:
+    description: Fetch trending Digg stories for a topic (default ai)
+    driver: http
+    method: GET
+    url: https://digg.com/{topic}
+    parser: rsc
+    params:
+      topic:
+        type: string
+        default: ai
+        description: Topic slug (e.g. ai, technology, science, news)
+    extract_rules:
+      rsc_key: stories
+      fields:
+        id:
+          path: id
+        title:
+          path: title
+        diggs:
+          path: diggScoreLabel
+        posts:
+          path: postCount
+        day:
+          path: dayLabel
+        url:
+          path: href
+          prefix: https://digg.com
+    compact_fields:
+      - title
+      - diggs
+      - posts
+      - day
+      - url
+    sync_default: true
+    lake_projection:
+      entity: story
+      key: id
+      title: title
+      url: url
+  frontpage:
+    description: Fetch Digg homepage stories via Next.js RSC stream
+    driver: http
+    method: GET
+    url: https://digg.com/
+    parser: rsc
+    extract_rules:
+      rsc_key: stories
+      fields:
+        id:
+          path: id
+        title:
+          path: title
+        diggs:
+          path: diggScoreLabel
+        posts:
+          path: postCount
+        day:
+          path: dayLabel
+        url:
+          path: href
+          prefix: https://digg.com
+    compact_fields:
+      - title
+      - diggs
+      - posts
+      - day
+      - url
