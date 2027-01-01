@@ -1019,8 +1019,9 @@ The scan has two tiers:
 
 A pre-scrub copy of the staging directory is preserved at
 `<staging>.pre-pii-scrub/` so the user can recover from a wrong redaction. Step 6
-moves that copy to `$PUBLISH_STAGING_ROOT/<api-slug>.pre-pii-scrub` before
-deleting the staging parent.
+moves that copy to a unique per-run path under `$PUBLISH_STAGING_ROOT`
+(`<api-slug>.pre-pii-scrub.<timestamp>`) before deleting the staging parent and
+reports the path; recovery copies from earlier publishes are left in place.
 
 Two prior PII leaks shipped to the public library before this scan existed.
 The scan is the mechanical defense layer the prose guidance alone could not
@@ -1164,12 +1165,14 @@ changed CLI modules.
 
 After the publish repo copy and build verification are complete, remove the staging
 directory. Keep the pre-PII-scrub recovery copy (if the PII scan made one) outside
-the staging parent so it survives the cleanup:
+the staging parent at a unique per-run path so it survives the cleanup without
+overwriting earlier recovery copies, and report the path to the user:
 
 ```bash
 if [ -d "$STAGING_DIR.pre-pii-scrub" ]; then
-  rm -rf "$PUBLISH_STAGING_ROOT/<api-slug>.pre-pii-scrub"
-  mv "$STAGING_DIR.pre-pii-scrub" "$PUBLISH_STAGING_ROOT/<api-slug>.pre-pii-scrub"
+  RECOVERY_DIR="$PUBLISH_STAGING_ROOT/<api-slug>.pre-pii-scrub.$(date +%Y%m%dT%H%M%S)"
+  mv "$STAGING_DIR.pre-pii-scrub" "$RECOVERY_DIR"
+  echo "Pre-PII-scrub recovery copy kept at $RECOVERY_DIR"
 fi
 rm -rf "$STAGING_PARENT"
 ```

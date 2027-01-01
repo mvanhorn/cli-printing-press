@@ -1569,7 +1569,10 @@ func TestPublishSkillScansSecretsBeforeCopyAndPush(t *testing.T) {
 
 	cleanup := substringBetween(t, skill, "## Step 6: Package", "## Step 6.5: Record Customizations")
 	assert.Contains(t, cleanup, `if [ -d "$STAGING_DIR.pre-pii-scrub" ]; then`)
-	assert.Contains(t, cleanup, `mv "$STAGING_DIR.pre-pii-scrub" "$PUBLISH_STAGING_ROOT/<api-slug>.pre-pii-scrub"`)
+	assert.Contains(t, cleanup, `RECOVERY_DIR="$PUBLISH_STAGING_ROOT/<api-slug>.pre-pii-scrub.$(date +%Y%m%dT%H%M%S)"`)
+	assert.Contains(t, cleanup, `mv "$STAGING_DIR.pre-pii-scrub" "$RECOVERY_DIR"`)
+	assert.Contains(t, cleanup, `echo "Pre-PII-scrub recovery copy kept at $RECOVERY_DIR"`)
+	assert.NotContains(t, cleanup, `rm -rf "$PUBLISH_STAGING_ROOT/<api-slug>.pre-pii-scrub"`, "a later publish must not delete an earlier recovery copy")
 }
 
 func TestPublishSkillRerunsLiveGateBeforeManagedClone(t *testing.T) {
