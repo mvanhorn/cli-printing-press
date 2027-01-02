@@ -24,6 +24,7 @@ readonly GO_MIN_VERSION="1.26.12"
 readonly GO_INSTALL_TARGET="github.com/mvanhorn/cli-printing-press/v4/cmd/cli-printing-press@latest"
 readonly SKILL_SOURCE="mvanhorn/cli-printing-press/skills"
 readonly SKILLS_PACKAGE="skills@latest"
+readonly RELEASES_LATEST_URL="https://github.com/mvanhorn/cli-printing-press/releases/latest"
 readonly DEFAULT_AGENT="claude-code"
 
 INSTALL_CLI=1
@@ -391,8 +392,29 @@ install_cli() {
   fi
 }
 
+# The release tag the binary is installed from. `go install ...@latest` resolves
+# the highest release tag, so skills installed from main can carry a
+# min-binary-version floor above that tag until the next release is cut, which
+# blocks every fresh install at preflight. Installing from the same release tag
+# keeps the skill text and the binary on one version.
+latest_release_tag() {
+  command -v curl >/dev/null 2>&1 || return 0
+  local effective
+  effective="$(curl -fsSL --connect-timeout 5 --max-time 15 ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} -o /dev/null -w '%{url_effective}' "$RELEASES_LATEST_URL" 2>/dev/null || true)"
+  case "$effective" in
+    */releases/tag/v*) printf '%s\n' "${effective##*/}" ;;
+  esac
+}
+
 install_skills() {
-  local cmd=(npx -y "$SKILLS_PACKAGE" add "$SKILL_SOURCE" --skill "*" -g -y)
+  local skill_ref source="$SKILL_SOURCE"
+  skill_ref="$(latest_release_tag)"
+  if [[ -n "$skill_ref" ]]; then
+    source="$SKILL_SOURCE#$skill_ref"
+  else
+    warn "Could not resolve the latest release tag; installing skills from main."
+  fi
+  local cmd=(npx -y "$SKILLS_PACKAGE" add "$source" --skill "*" -g -y)
   local agent
   for agent in "${AGENTS[@]}"; do
     cmd+=(-a "$agent")
